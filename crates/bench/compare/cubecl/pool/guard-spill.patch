@@ -1,0 +1,272 @@
+--- a/src/memory_management/dynamic/adaptive.rs
++++ b/src/memory_management/dynamic/adaptive.rs
+@@ -26,11 +26,13 @@
+ const SMALL_POOL: u8 = 1;
+ /// The pool index of the arena's first slot.
+ const ARENA_POOLS: u8 = 2;
++/// A separate slice pool leaves the existing descriptor indices unchanged.
++const SPILL_POOL: u8 = ARENA_POOLS + ARENA_SLOTS as u8;
+ 
+ // The arena's pools are addressed from `ARENA_POOLS` on, and must stay clear
+ // of the fixed indices the dedicated and persistent pools carry.
+ const _: () = assert!(
+-    ARENA_POOLS as usize + ARENA_SLOTS <= DEDICATED_POOL_POS as usize,
++    ARENA_POOLS as usize + ARENA_SLOTS < DEDICATED_POOL_POS as usize,
+     "the arena's pool indices would reach the fixed ones"
+ );
+ 
+@@ -58,6 +60,10 @@
+     /// slices. Kept off the arena's pages so they neither fragment them nor
+     /// count toward their size.
+     small: SlicedPool,
++    /// A guard can force another page even when there is no demand for
++    /// more capacity. Carve those pages at the arena floor, keeping the
++    /// ordinary page size for unguarded workloads and capacity growth.
++    spill: SlicedPool,
+     /// Everything else.
+     arena: PoolArena,
+     /// When emptying the arena's outdated pools is worth its copies.
+@@ -75,6 +81,12 @@
+     ) -> Self {
+         let alignment = properties.alignment;
+         let sizing = PageSizing::new(MIN_PAGE.min(properties.max_page_size), properties);
++        let small_layout = SlicedLayout {
++            page_size: SMALL_PAGE.next_multiple_of(alignment),
++            max_slice_size: SMALL_SLICE.next_multiple_of(alignment),
++            alignment,
++            pool: SMALL_POOL,
++        };
+         let memory = Self {
+             tiny: ExclusiveMemoryPool::new(ExclusiveLayout {
+                 max_alloc_size: 0,
+@@ -82,14 +94,13 @@
+                 dealloc_period: u64::MAX,
+                 pool: TINY_POOL,
+             }),
+-            small: SlicedPool::new(SlicedLayout {
+-                page_size: SMALL_PAGE.next_multiple_of(alignment),
+-                max_slice_size: SMALL_SLICE.next_multiple_of(alignment),
+-                alignment,
+-                pool: SMALL_POOL,
++            // Leave allocations past the small slice limit to the arena.
++            small: SlicedPool::new(small_layout).up_to_max_slice(),
++            spill: SlicedPool::new(SlicedLayout {
++                page_size: MIN_PAGE.next_multiple_of(alignment),
++                pool: SPILL_POOL,
++                ..small_layout
+             })
+-            // Allocations near its page size belong to the arena, whose
+-            // pages are sized to what they serve.
+             .up_to_max_slice(),
+             arena: PoolArena::new(sizing, ARENA_POOLS, logger.clone(), name.clone()),
+             trigger: RelocationTrigger::new(properties.max_memory()),
+@@ -105,6 +116,7 @@
+         match index {
+             TINY_POOL => Some(&self.tiny),
+             SMALL_POOL => Some(&self.small),
++            SPILL_POOL => Some(&self.spill),
+             _ => Some(self.arena.pool(index)?),
+         }
+     }
+@@ -114,6 +126,7 @@
+         match index {
+             TINY_POOL => Some(&mut self.tiny),
+             SMALL_POOL => Some(&mut self.small),
++            SPILL_POOL => Some(&mut self.spill),
+             _ => Some(self.arena.pool_mut(index)?),
+         }
+     }
+@@ -129,6 +142,7 @@
+         match index {
+             TINY_POOL => self.tiny.materialize(storage, binding),
+             SMALL_POOL => self.small.materialize(storage, binding),
++            SPILL_POOL => self.spill.materialize(storage, binding),
+             _ => match self.arena.pool_mut(index) {
+                 Some(pool) => pool.materialize(storage, binding),
+                 None => Ok(()),
+@@ -155,7 +169,25 @@
+             return self.tiny.reserve(storage, size, mapping, failures);
+         }
+         if self.small.accept(size) {
+-            return self.small.reserve(storage, size, mapping, failures);
++            if let Some(handle) = self.try_small(size, failures) {
++                return Ok(handle);
++            }
++            // Only inspect guards on a miss. A second ordinary page is
++            // evidence of actual capacity pressure: keep ordinary pages
++            // until cleanup drains them. A writable spill page that could
++            // not fit this request is also a capacity miss.
++            let blocked = self.small.pages_held() == 1
++                && self.small.pages().all(|p| p.is_guarded())
++                && self.spill.pages().all(|p| p.is_guarded())
++                && self.spill.pages_held() <= u16::MAX as u64
++                && self.spill.page_size() < self.small.page_size()
++                && self.spill.accept(size);
++            let next = if blocked {
++                &mut self.spill
++            } else {
++                &mut self.small
++            };
++            return next.alloc(storage, size, mapping, failures);
+         }
+         self.arena.reserve(storage, size, mapping, failures)
+     }
+@@ -171,9 +203,19 @@
+             return self.tiny.try_reserve(size, failures);
+         }
+         if self.small.accept(size) {
+-            return self.small.try_reserve(size, failures);
++            return self.try_small(size, failures);
+         }
+         self.arena.try_reserve(size, failures)
++    }
++
++    /// The no-growth path must see both pools populated by warmup.
++    fn try_small(&mut self, size: u64, failures: &mut ErrorGraph) -> Option<ManagedMemoryHandle> {
++        self.small.try_reserve(size, failures).or_else(|| {
++            if self.spill.is_empty() {
++                return None;
++            }
++            self.spill.try_reserve(size, failures)
++        })
+     }
+ 
+     /// Whether a growth left pages behind for a relocation to empty.
+@@ -239,6 +281,7 @@
+     ) {
+         self.tiny.cleanup(storage, alloc_nr, cleanup, failures);
+         self.small.cleanup(storage, alloc_nr, cleanup, failures);
++        self.spill.cleanup(storage, alloc_nr, cleanup, failures);
+         self.arena.cleanup(storage, alloc_nr, cleanup, failures);
+     }
+ 
+@@ -246,8 +289,11 @@
+     /// them, the outdated ones last. The arena's current pool reports how many
+     /// pages the outdated ones hold.
+     pub fn report(&self) -> Vec<MemoryPoolReport> {
++        // Retain the high-water mark even after all spill pages drained.
++        let spill = self.spill.report();
+         [self.tiny.report(), self.small.report()]
+             .into_iter()
++            .chain((spill.pages_peak > 0).then_some(spill))
+             .chain(self.arena.report())
+             .collect()
+     }
+@@ -262,7 +308,11 @@
+ 
+ impl core::fmt::Display for AdaptiveMemory {
+     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+-        write!(f, "{}{}{}", self.tiny, self.small, self.arena)
++        write!(f, "{}{}", self.tiny, self.small)?;
++        if !self.spill.is_empty() {
++            write!(f, "{}", self.spill)?;
++        }
++        write!(f, "{}", self.arena)
+     }
+ }
+ 
+@@ -302,9 +352,7 @@
+         )
+     }
+ 
+-    /// A memory management laid out by the `Adaptive` preset. Every size these
+-    /// tests reserve is past the metadata pool's largest slice, so the arena
+-    /// is what serves them.
++    /// A memory management laid out by the `Adaptive` preset.
+     fn adaptive() -> MemoryManagement<BytesStorage> {
+         MemoryManagement::from_configuration(
+             BytesStorage::default(),
+@@ -769,6 +817,93 @@
+         assert_eq!(place(&neighbour), location);
+     }
+ 
++    #[test]
++    fn guarded_small_pages_leave_room_for_another_recording() {
++        use super::{MIN_PAGE, SMALL_PAGE, SMALL_POOL, SPILL_POOL};
++        use crate::memory_management::Cleanup;
++
++        let mut memory = adaptive();
++        let input = reserve(&mut memory, 32);
++        assert_eq!(place(&input).0, SMALL_POOL);
++        let guard = memory.guard(input.descriptor().location()).unwrap();
++        drop(input);
++        let mut failures = ErrorGraph::default();
++        assert!(
++            memory
++                .reserve(32, PageUpdate::Forbidden, &mut failures)
++                .is_err()
++        );
++
++        let next = memory
++            .reserve(32, PageUpdate::AddOnly, &mut failures)
++            .unwrap();
++        assert_eq!(place(&next).0, SPILL_POOL);
++        fill(&mut memory, &next, 7);
++        let scratch = memory
++            .reserve(32, PageUpdate::Forbidden, &mut failures)
++            .unwrap();
++        assert_eq!(page_of(&scratch), page_of(&next));
++        drop(scratch);
++        let second = memory.guard(next.descriptor().location()).unwrap();
++        let tmp = reserve(&mut memory, 32);
++        assert_eq!(place(&tmp).0, SPILL_POOL);
++        assert_ne!(page_of(&tmp), page_of(&next));
++        assert_eq!(
++            memory.memory_report().usage().bytes_reserved,
++            SMALL_PAGE + 2 * MIN_PAGE
++        );
++        drop(tmp);
++        memory.cleanup(Cleanup::Explicit, &mut failures);
++        assert_eq!(
++            memory.memory_report().usage().bytes_reserved,
++            SMALL_PAGE + MIN_PAGE
++        );
++        assert_eq!(contents(&mut memory, &next), 7);
++
++        drop(guard);
++        let reused = memory
++            .reserve(32, PageUpdate::Forbidden, &mut failures)
++            .unwrap();
++        assert_eq!(place(&reused).0, SMALL_POOL);
++        drop((reused, next, second));
++        memory.cleanup(Cleanup::Explicit, &mut failures);
++        assert_eq!(memory.memory_report().usage().bytes_reserved, 0);
++    }
++
++    #[test]
++    fn capacity_pressure_keeps_ordinary_small_pages() {
++        use super::{MIN_PAGE, SMALL_PAGE, SMALL_POOL, SMALL_SLICE, SPILL_POOL};
++
++        let mut memory = adaptive();
++        let pages = (0..=SMALL_PAGE / SMALL_SLICE)
++            .map(|_| reserve(&mut memory, SMALL_SLICE))
++            .collect::<alloc::vec::Vec<_>>();
++        assert!(pages.iter().all(|p| place(p).0 == SMALL_POOL));
++        assert_eq!(
++            memory.memory_report().usage().bytes_reserved,
++            2 * SMALL_PAGE
++        );
++
++        let mut memory = adaptive();
++        let first = reserve(&mut memory, SMALL_SLICE);
++        let _first = memory.guard(first.descriptor().location()).unwrap();
++        let spill = (0..MIN_PAGE / SMALL_SLICE)
++            .map(|_| reserve(&mut memory, SMALL_SLICE))
++            .collect::<alloc::vec::Vec<_>>();
++        assert!(spill.iter().all(|p| place(p).0 == SPILL_POOL));
++        let more = reserve(&mut memory, SMALL_SLICE);
++        assert_eq!(place(&more).0, SMALL_POOL);
++        assert_ne!(page_of(&more), page_of(&first));
++        let _second = memory.guard(more.descriptor().location()).unwrap();
++        let _third = memory.guard(spill[0].descriptor().location()).unwrap();
++        let later = reserve(&mut memory, 32);
++        assert_eq!(place(&later).0, SMALL_POOL);
++        assert_eq!(
++            memory.memory_report().usage().bytes_reserved,
++            3 * SMALL_PAGE + MIN_PAGE
++        );
++    }
++
+     /// A guarded page hands out nothing new, even where its memory is free.
+     #[test]
+     fn a_guarded_page_serves_no_new_reservation() {

@@ -1,0 +1,11 @@
+--- a/src/memory_management/dynamic/adaptive.rs
++++ b/src/memory_management/dynamic/adaptive.rs
+@@ -35,7 +35,7 @@
+ );
+ 
+ /// The small-allocation pool's page size.
+-const SMALL_PAGE: u64 = 8 * 1024 * 1024;
++const SMALL_PAGE: u64 = MIN_PAGE;
+ /// The largest allocation the small-allocation pool serves.
+ const SMALL_SLICE: u64 = 64 * 1024;
+ /// The smallest page the arena carves, capped by the device's

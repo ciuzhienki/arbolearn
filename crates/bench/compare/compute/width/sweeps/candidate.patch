@@ -1,0 +1,203 @@
+--- a/src/rl/mdp/_lookahead.rs
++++ b/src/rl/mdp/_lookahead.rs
+@@ -7,6 +7,7 @@
+ mod _components;
+ mod _plan;
+ mod _priority;
++mod _rivals;
+ pub use _components::TopologicalIteration;
+ pub use _priority::PrioritizedIteration;
+ #[cfg(test)]
+@@ -454,9 +455,26 @@
+         let mut values = vec![0.; self.model.states()];
+         let mut next = values.clone();
+         let mut sweeps = 0;
++        let mut rivals = None;
+         loop {
+-            let residual = self.apply(&values, gamma, &mut next)?;
++            // Only value_iteration records winning actions. After one accepted sweep, require both a capture and a later check to pay for maintaining rival bounds.
++            if sweeps == 1 && limit > 2 && gamma > 0. && !self.choices.is_empty() {
++                rivals = _rivals::Rivals::new(self.model, &values);
++            }
++            let residual = if let Some(cache) = &mut rivals {
++                cache.apply(self.model, &mut self.choices, &values, gamma, &mut next)?
++            } else {
++                self.apply(&values, gamma, &mut next)?
++            };
+             if sweeps == limit || residual <= tolerance {
++                if rivals.is_some() {
++                    // Cached winners are legal positions, including on a restricted model.
++                    for (choice, row) in self.choices.iter_mut().zip(&*self.model.rows) {
++                        if let Some(slot) = choice {
++                            *slot = row.legal[*slot];
++                        }
++                    }
++                }
+                 return Ok(Iteration {
+                     policy: self.model.policy(gamma, self.readout.clone(), values),
+                     sweeps,
+--- /dev/null
++++ b/src/rl/mdp/_lookahead/_rivals.rs
+@@ -0,0 +1,162 @@
++//! Bound the change of each action score over a single accepted greedy sweep.
++
++use super::{Error, Mdp, Row};
++
++// Keep all equal winners, including any legal slots between them. The first slot lives in the existing choice buffer.
++#[derive(Clone, Copy)]
++struct Bound {
++    last: usize,
++    outside: f64,
++}
++
++pub(super) struct Rivals {
++    bounds: Vec<Bound>,
++    radius: f64,
++    margin: f64,
++    variable: bool,
++    change: f64,
++}
++
++impl Rivals {
++    pub(super) fn new(model: &Mdp, values: &[f64]) -> Option<Self> {
++        if !model.rows.iter().any(|row| row.legal.len() > 1) {
++            return None;
++        }
++        let mut radius = values.iter().fold(f64::MIN_POSITIVE, |r, x| r.max(x.abs()));
++        let mut variable = false;
++        let mut error = f64::EPSILON;
++        for row in &*model.rows {
++            for &a in &row.legal {
++                let law = &row.actions[a];
++                let mut mass = 0.;
++                for edge in law {
++                    mass += edge.probability;
++                    radius = radius.max(edge.reward.abs());
++                    variable |= edge.discount != 1.;
++                }
++                if law.len() > 1 {
++                    // The probability sum and all its prefixes are near or below one. Each addition loses at most one epsilon.
++                    error = error
++                        .max((mass - 1.).abs())
++                        .max(law.len() as f64 * f64::EPSILON);
++                }
++            }
++        }
++        if error >= 1. / 64. || radius > f64::MAX / 16. {
++            return None;
++        }
++        // Compare to real affine returns averaged with the exact normalized weights. Rounding and mass error cost at most (8 * error + 3 * EPSILON) * radius per score. Allow for both sweeps.
++        Some(Self {
++            bounds: vec![
++                Bound {
++                    last: 0,
++                    outside: f64::INFINITY
++                };
++                model.states()
++            ],
++            radius,
++            margin: 32. * error,
++            variable,
++            change: f64::INFINITY,
++        })
++    }
++
++    pub(super) fn apply(
++        &mut self,
++        model: &Mdp,
++        choices: &mut [Option<usize>],
++        values: &[f64],
++        gamma: f64,
++        next: &mut [f64],
++    ) -> Result<f64, Error> {
++        let mut high = if self.variable { 0. } else { f64::NEG_INFINITY };
++        let mut residual = 0_f64;
++        for (s, row) in model.rows.iter().enumerate() {
++            let q = if row.legal.is_empty() {
++                0.
++            } else {
++                self.bounds[s].best(row, &mut choices[s], gamma, values, self.change)?
++            };
++            next[s] = q;
++            self.radius = self.radius.max(q.abs());
++            let delta = q - values[s];
++            residual = residual.max(delta.abs());
++            high = high.max(delta);
++        }
++        // A fixed discount preserves a signed upper bound, even when every value decreases. Otherwise include zero. Round the displacement, affine bound, and rival ceiling outward.
++        self.change = if self.radius <= f64::MAX / 16. {
++            gamma
++                .mul_add(high.next_up(), (self.margin * self.radius).next_up())
++                .next_up()
++        } else {
++            f64::INFINITY
++        };
++        Ok(residual)
++    }
++}
++
++impl Bound {
++    #[inline]
++    fn best(
++        &mut self,
++        row: &Row,
++        choice: &mut Option<usize>,
++        gamma: f64,
++        values: &[f64],
++        change: f64,
++    ) -> Result<f64, Error> {
++        let n = row.legal.len();
++        let (start, end) = if change.is_finite() {
++            (choice.ok_or(Error::Shape)?, self.last + 1)
++        } else {
++            // Start with a complete sweep. Also preserve all error checks if any value crosses the magnitude limit.
++            (0, n)
++        };
++        let mut first = start;
++        let mut best = f64::NEG_INFINITY;
++        let mut outside = f64::NEG_INFINITY;
++        let mut last = start;
++        let score = |i: usize| Mdp::score(&row.actions[row.legal[i]], gamma, values);
++        for i in start..end {
++            let q = score(i)?;
++            if q > best {
++                outside = best;
++                first = i;
++                last = i;
++                best = q;
++            } else if q == best {
++                last = i;
++            } else {
++                outside = outside.max(q);
++            }
++        }
++        if start != 0 || end != n {
++            let ceiling = (self.outside + change).next_up();
++            if best > ceiling {
++                outside = outside.max(ceiling);
++            } else {
++                for i in (0..start).chain(end..n) {
++                    let q = score(i)?;
++                    if q > best {
++                        outside = best;
++                        first = i;
++                        last = i;
++                        best = q;
++                    } else if q == best {
++                        // The earlier score also supplies the sign of zero.
++                        if i < first {
++                            first = i;
++                            best = q;
++                        }
++                        last = last.max(i);
++                    } else {
++                        outside = outside.max(q);
++                    }
++                }
++            }
++        }
++        *choice = Some(first);
++        *self = Self { last, outside };
++        Ok(best)
++    }
++}

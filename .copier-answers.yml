@@ -1,0 +1,17 @@
+# TEMPLATE MANAGED
+# Copier writes this file.
+_commit: v0.3.1
+_src_path: https://github.com/ciuzhienki/template.git
+contributing: true
+data: true
+deploy: false
+description: "A Rust framework combining machine learning and generalized Monte Carlo tree search to make decisions on CPUs and GPUs."
+github: false
+languages:
+- rust
+license: mit
+pandoc: true
+project_name: Arbolearn
+project_slug: arbolearn
+rust_kind: lib
+web: false

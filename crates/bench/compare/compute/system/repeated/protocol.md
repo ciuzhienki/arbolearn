@@ -1,0 +1,23 @@
+# Repeated Rows at Frozen CPU Inference
+
+## Purpose
+
+Check a narrow numerical premise before timing or proposing a production change. Do not run training, access archived experimental samples, or claim return or wall-time effects. The previous [paired CPU tests](../README.md) used a packed training plan with its own output dot products. This check uses the current public `Mlp::forward` on frozen models, Flex with cpu-fast, and a local Rust 1.101.0 x86-64 build.
+
+The arithmetic argument has a limited scope. For a contiguous row-major [L,K] by [K,A] product with A ≥ 2, the locked `gemm` 0.19.0 transposes to m=A, n=L. The resulting left column stride A excludes the horizontal dispatch. L and the distinct count U both at least two avoid the vector branch. K in 3 through 512 excludes the short product branch and fits in one depth block. Each ordinary FMA lane visits depth in the same order. This covers contiguous and finite f32 operands of the two projections on this CPU with FMA. A different backend, version, weight with a different stride, reduction mode or thread configuration needs its own check. No bit identity across architectures is assumed.
+
+## Fixed Candidate and Controls
+
+At inference only, identify equal input rows by all their f32 bits. Store them in first-occurrence order. Run the original frozen MLP on the compact matrix and restore the output slots of each row in order. Keep masks and root choices per original row. Keep no data between calls. Demand L ≤ P parameters, input and hidden widths each in [3,512], action width in [2,512], U in [2,min(hidden,floor(L/2))]. Require the built-in frozen contiguous f32 MLP and a contiguous finite Flex input, excluding explicit reductions and any automatic differentiation input. Conservatively return to the ordinary full call on unsupported inputs or a non-finite compact score. Public constructors supply contiguous model weights. A production implementation would have to check actual weights, strides, and gradient flags internally because the public dimensions alone do not imply this. No changes to batch gradients, Adam, or targets.
+
+Compare against the same original model in the same feature order. Also use a separate scalar implementation with explicit fused multiply-add for the two layers and the original bias and activation order. Use distinct synthetic selector and critic weights. Compare every slot by bits. Check both kinds of greedy backup with changing legal order and a separate action-payoff witness. Add public frozen Q-policy and no-update DQN target checks. Any mismatched accepted row, change to a legal decision or failure of an exclusion blocks timing. The counterexample for separately rounded products must reverse a strict choice algebraically, regardless of which direction a host picks for the one-row call.
+
+## Inputs and Cost
+
+Use deterministic synthetic rows only. Cover the three finite shapes with I/W/A and representative L/U of 48/127/4 and 147/37, 16/127/4 and 34/11, and 13/127/5 and 55/13. Exercise U=2 through 16 and tile boundaries 31/32/33, 63/64/65 and 127/128/129, varied tail widths, both endpoints of the depth range and multiple row orders. Include signed zero, minimum subnormal, repeated nonadjacent rows, crossed masks, and large finite values. Negative controls include no repetition, a single distinct row, unsupported widths and layouts, explicit reductions, non-finite scores, and the one-row example in system/public.
+
+The work model for Double DQN counts dense products for one current non-gradient input and its two layer gradients plus two detached successor calls, ignoring work per element and target sharing after a copy. Separately record the potential savings per accepted synthetic batch, size of the map, and extra copies. No live timing before coordination. A future throughput study needs a full precursor comparison with the ordinary call and a sham that builds the same index. Reject timing promotion if even the potential saving at the full update fails 5%, or accuracy and rollback checks fail. No cost-derived threshold changes in this study.
+
+## Provenance
+
+Compile the current dependency-free library with `rl` and `learning` only, and current `arbolearn-burn` with `cpu` and `cpu-fast`. Use the existing immutable release dependency binaries, including Burn and `gemm`. Record the source dep-info digests, compiled artifact digests, build arguments, and compiler version. The local hash commitment has no independent custodian. Ignore a concurrently changing search implementation by excluding the search feature from both project libraries. A source or program change invalidates this check until documented.

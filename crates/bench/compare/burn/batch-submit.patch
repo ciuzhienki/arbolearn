@@ -1,0 +1,239 @@
+--- a/burn/src/_capture.rs
++++ b/burn/src/_capture.rs
+@@ -164,26 +164,39 @@
+         unsafe { self.read_with(|launch| launch.submit(), read) }
+     }
+
+-    /// Same contract as `read`, with private inputs staged on the
+-    /// recording stream before launch. The guard covers the upload too.
++    /// The owner supplies this recording's private inputs and a projection
++    /// onto its loss report and independently written state, all on the
++    /// capture stream. No recorded tensor may escape to the caller.
+     #[cfg(feature = "profile-rolling")]
+-    pub(crate) unsafe fn read_refreshed<R>(
+-        &mut self,
++    pub(crate) unsafe fn read_refreshed<'a, I>(
++        &'a mut self,
+         inputs: crate::_cube::refresh::Inputs,
+-        read: impl FnOnce(&T) -> Result<R, Error>,
+-    ) -> Result<R, Error> {
+-        // SAFETY: The caller pins the inputs. Upload validates disjoint
+-        // storage and submits the graph only after all writes succeed.
+-        unsafe { self.read_with(|start| inputs.upload(|| start.submit()), read) }
++        steps: usize,
++        outputs: impl FnOnce(&'a T) -> (&'a burn::tensor::Tensor<1>, I),
++    ) -> Result<Vec<f32>, Error>
++    where
++        I: Iterator<Item = &'a burn_cubecl::tensor::CubeTensor> + Send,
++    {
++        let (losses, writes) = outputs(&self.output);
++        // SAFETY: The owner pins the inputs. Stage, submit and enqueue
++        // the same-stream loss read in one service call. Wait on the
++        // calling thread before allowing reuse of any buffer.
++        unsafe {
++            self.complete(|start| {
++                crate::_cube::refresh::finish_vector(losses, steps, writes, move |client| {
++                    inputs.upload_on(client, || start.submit())
++                })
++            })
++        }
+     }
+
+     /// Submit on this recording's stream. The caller must keep the private
+     /// slots live and exclusive, order every read before overwriting them,
+     /// and complete a host read or sync even on error or unwind.
+-    unsafe fn enqueue(
++    unsafe fn enqueue<R>(
+         &self,
+-        start: impl FnOnce(Launch<'_>) -> Result<(), Error>,
+-    ) -> Result<(), Error> {
++        start: impl FnOnce(Launch<'_>) -> Result<R, Error>,
++    ) -> Result<R, Error> {
+         self.check_stream()?;
+         start(Launch {
+             graph: &self.graph,
+@@ -199,15 +212,28 @@
+         start: impl FnOnce(Launch<'_>) -> Result<(), Error>,
+         read: impl FnOnce(&T) -> Result<R, Error>,
+     ) -> Result<R, Error> {
++        // SAFETY: The caller submits once and completes a same-stream
++        // host read, including any writes after loss computation.
++        unsafe {
++            self.complete(|launch| {
++                start(launch)?;
++                read(&self.output)
++            })
++        }
++    }
++
++    /// On success the operation must have completed a host read on the
++    /// capture stream. Only the recording owner may initiate an operation.
++    unsafe fn complete<R>(
++        &self,
++        operation: impl FnOnce(Launch<'_>) -> Result<R, Error>,
++    ) -> Result<R, Error> {
+         self.check_stream()?;
+         self.stream.executes(|| {
+             let guard = SyncOnFailure(&self.device);
+-            // SAFETY: The caller keeps the inputs live and waits for completion
+-            // through the read below. The guard covers errors and unwinding.
+-            unsafe { self.enqueue(start)? };
+-            // A same-stream host read already waits for the entire graph,
+-            // including any updates that follow the computation of its losses.
+-            let result = read(&self.output)?;
++            // SAFETY: The caller retains the inputs through the read. The
++            // guard completes submitted work on failure or unwinding.
++            let result = unsafe { self.enqueue(operation)? };
+             std::mem::forget(guard);
+             Ok(result)
+         })
+--- a/burn/src/_cube/refresh.rs
++++ b/burn/src/_cube/refresh.rs
+@@ -72,6 +72,23 @@
+         }
+         self.0.push((src, dst.clone()));
+         Ok(())
++    }
++
++    /// Nested service calls execute inline only on the same device.
++    #[cfg(feature = "profile-rolling")]
++    pub(crate) fn upload_on(
++        self,
++        client: &Client,
++        launch: impl FnOnce() -> Result<(), Error> + Send,
++    ) -> Result<(), Error> {
++        if self
++            .0
++            .first()
++            .is_none_or(|(_, first)| first.client.service_id() != client.service_id())
++        {
++            return Err(Error::Dimensions);
++        }
++        self.upload(launch)
+     }
+
+     pub(crate) fn validate(&self) -> Result<(), Error> {
+@@ -147,7 +164,7 @@
+     loss: &burn::tensor::Tensor<1>,
+     outputs: impl Iterator<Item = &'a CubeTensor> + Send,
+ ) -> Result<f32, Error> {
+-    read_report(loss, 1, outputs, loss_value)
++    read_report(loss, 1, outputs, |_| Ok(()), loss_value)
+ }
+
+ // A captured group may have one packed loss vector instead of separate
+@@ -157,8 +174,9 @@
+     losses: &burn::tensor::Tensor<1>,
+     steps: usize,
+     outputs: impl Iterator<Item = &'a CubeTensor> + Send,
++    submit: impl FnOnce(&Client) -> Result<(), Error> + Send,
+ ) -> Result<Vec<f32>, Error> {
+-    read_report(losses, steps, outputs, |bytes| {
++    read_report(losses, steps, outputs, submit, |bytes| {
+         let (words, tail) = bytes.as_chunks::<{ size_of::<f32>() }>();
+         if !tail.is_empty() || words.len() != steps {
+             return Err(Error::Output);
+@@ -171,6 +189,7 @@
+     loss: &burn::tensor::Tensor<1>,
+     steps: usize,
+     outputs: impl Iterator<Item = &'a CubeTensor> + Send,
++    submit: impl FnOnce(&Client) -> Result<(), Error> + Send,
+     decode: impl FnOnce(&[u8]) -> Result<T, Error>,
+ ) -> Result<T, Error> {
+     let tensor = super::raw(loss).ok_or(Error::Output)?;
+@@ -192,6 +211,7 @@
+     collect(
+         &tensor.client,
+         outputs,
++        submit,
+         move || vec![args],
+         |bytes| match bytes {
+             [loss] => decode(loss),
+@@ -235,6 +255,7 @@
+     collect(
+         &first.client,
+         outputs,
++        |_| Ok(()),
+         move || copies,
+         |bytes| {
+             if bytes.len() != losses.len() {
+@@ -250,6 +271,7 @@
+ fn collect<'a, T>(
+     client: &Client,
+     outputs: impl Iterator<Item = &'a CubeTensor> + Send,
++    submit: impl FnOnce(&Client) -> Result<(), Error> + Send,
+     copies: impl FnOnce() -> Vec<CopyDescriptor> + Send,
+     decode: impl FnOnce(&[Bytes]) -> Result<T, Error>,
+ ) -> Result<T, Error> {
+@@ -265,12 +287,13 @@
+     }
+     let (writes, read) = device
+         .exclusive(move || {
+-            (
++            submit(client)?;
++            Ok::<_, Error>((
+                 client.check(outputs.map(|v| &v.handle)),
+                 client.read_tensor_async(copies()),
+-            )
++            ))
+         })
+-        .map_err(|_| Error::Cuda("collecting Burn graph results"))?;
++        .map_err(|_| Error::Cuda("collecting Burn graph results"))??;
+     // Always complete an enqueued read, even when an output was rejected.
+     let bytes = read_sync(read).map_err(|_| Error::Output)?;
+     let value = decode(&bytes)?;
+--- a/burn/src/_cube/refresh/tests.rs
++++ b/burn/src/_cube/refresh/tests.rs
+@@ -90,18 +90,23 @@
+     let values = BurnTensor::<1>::from_data([3., -1.], &d);
+     let ok = raw(&BurnTensor::<1>::ones([4], &d)).ok_or(Error::Output)?;
+     let bad = ok.copy();
+-    let read = |n| finish_vector(&values, n, [&ok].into_iter());
++    let read = |n| finish_vector(&values, n, [&ok].into_iter(), |_| Ok(()));
++    // A failed submission cannot publish an earlier finite report.
++    assert_eq!(
++        finish_vector(&values, 2, [&ok].into_iter(), |_| Err(Error::Dimensions)),
++        Err(Error::Dimensions)
++    );
+     assert_eq!(read(0), Err(Error::Output));
+     assert_eq!(read(1), Err(Error::Output));
+     assert_eq!(read(2)?, [3., -1.]);
+     mark_stale(&bad);
+     assert!(matches!(
+-        finish_vector(&values, 2, [&ok, &bad].into_iter()),
++        finish_vector(&values, 2, [&ok, &bad].into_iter(), |_| Ok(())),
+         Err(Error::Cuda(_))
+     ));
+     let overflow = BurnTensor::<1>::from_data([0., f32::INFINITY], &d);
+     assert_eq!(
+-        finish_vector(&overflow, 2, [&ok].into_iter()),
++        finish_vector(&overflow, 2, [&ok].into_iter(), |_| Ok(())),
+         Err(Error::NonFiniteLoss)
+     );
+     assert_eq!(read(2)?, [3., -1.]);
+--- a/burn/src/_capture/groups.rs
++++ b/burn/src/_capture/groups.rs
+@@ -337,7 +337,7 @@
+             saved = export()?;
+             let outputs = state.iter().flatten().chain(frozen.iter()).chain(&saved);
+             let losses = if reports.is_empty() {
+-                finish_vector(&self.run.output.2, self.width, outputs)?
++                finish_vector(&self.run.output.2, self.width, outputs, |_| Ok(()))?
+             } else {
+                 finish_reports(reports, self.width, outputs)?
+             };
+@@ -387,10 +387,10 @@
+             // The previous state is read before replay can overwrite it.
+             // A same-stream loss read completes every scheduled write.
+             let losses = unsafe {
+-                self.run.read_refreshed(refresh, |(_, output, report)| {
+-                    let writes = output.iter().flatten().chain(frozen);
+-                    finish_vector(report, self.width, writes)
+-                })?
++                self.run
++                    .read_refreshed(refresh, self.width, |(_, output, report)| {
++                        (report, output.iter().flatten().chain(frozen))
++                    })?
+             };
+             collect(&self.run.output.0, &group.reports, &losses)?;
+         }

@@ -1,0 +1,4 @@
+b220c05784fd5201d083931755b8f9dc1ac5c2bb648eefabc94db0f6557aa8aa  bench/compare/compute/risk/returns/review.py
+5800653ed9816a647117ce8527cc5f159d77e450600c6eb54a8ce01fa18b160c  bench/compare/compute/risk/returns/tests/test_returns.py
+4e66976ae6dfb90f6c13624ace3fbd735168fda5e74e10772cdbb65afc92a421  bench/compare/compute/risk/returns/summary.tsv
+32ff71ce3258aef1ade6f97f768b3c149b1182e285267c892b10aa0f6f83625f  bench/measurements/flip.sha256

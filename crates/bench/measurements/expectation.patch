@@ -1,0 +1,104 @@
+--- a/crates/burn/src/dqn/_root.rs
++++ b/crates/burn/src/dqn/_root.rs
+@@ -274,8 +274,16 @@
+         RootRule::Boltzmann(t) => boltzmann(scores(), illegal, t),
+         RootRule::Elite(k) => elite(scores(), k),
+     };
+-    // A probability-weighted mean cannot exceed the largest finite input.
+-    // Rounding in the sum can overflow at the endpoint. Guard non-finite legal predictions separately so clamping cannot hide a broken model.
+-    let mean = (policy * target).sum_dim(1).clamp(-f32::MAX, f32::MAX);
+-    mean.mask_fill(bad.any_dim(1), f32::NAN)
++    expectation(policy, target).mask_fill(bad.any_dim(1), f32::NAN)
++}
++
++// Clamp the payoff before the KL charge. Callers supply a distribution with positive mass and check each legal prediction separately.
++pub(super) fn expectation(policy: Tensor<2>, target: Tensor<2>) -> Tensor<2> {
++    let excluded = policy.clone().equal_scalar(0.);
++    let low = target
++        .clone()
++        .mask_fill(excluded.clone(), f32::MAX)
++        .min_dim(1);
++    let high = target.clone().mask_fill(excluded, f32::MIN).max_dim(1);
++    (policy * target).sum_dim(1).max_pair(low).min_pair(high)
+ }
+--- a/crates/burn/src/dqn/_prior.rs
++++ b/crates/burn/src/dqn/_prior.rs
+@@ -221,7 +221,7 @@
+             };
+             (p, charge)
+         };
+-        let mean = (p * y).sum_dim(1).clamp(-f32::MAX, f32::MAX);
++        let mean = super::_root::expectation(p, y);
+         let value = if let Some(c) = charge { mean - c } else { mean };
+         value.mask_fill(bad.any_dim(1), f32::NAN)
+     }
+--- a/crates/burn/src/dqn/_tests/_rules/readout.rs
++++ b/crates/burn/src/dqn/_tests/_rules/readout.rs
+@@ -462,3 +462,38 @@
+         }
+     }
+ }
++
++#[test]
++fn equal_payoffs_cancel_the_reward_without_changing_a_close_decision() -> Result<(), Error> {
++    let d = device();
++    // At x=0 action 1 leads by 2^-18. At x=1 every action pays seven.
++    let gap = 2f64.powi(-18);
++    let initial = crate::MlpWeights {
++        inputs: 1,
++        hidden: 1,
++        outputs: 3,
++        data: vec![1., 0., 7., 7. - gap, 7., 0., gap, 0.],
++    };
++    let model = Mlp::from_weights(&initial, &d)?.with_reductions();
++    let config = DqnConfig {
++        gamma: 0.5,
++        ..Default::default()
++    };
++    let agent = Dqn::new(model, &d, config)?;
++    let mut live = row();
++    live.observation.state = vec![0.];
++    live.next.observation.actions.push(0);
++    live.next.reward = -1.75;
++
++    let rules = [RootRule::Visits, RootRule::GREEDY, RootRule::Boltzmann(1.)];
++    for rule in rules {
++        let mut trained = agent.clone();
++        let report = trained.update_with_rule(&[&live], rule)?;
++        let scores = trained
++            .policy(RootRule::Argmax)
++            .values(&[&live.observation])?;
++        assert_eq!(scores, [vec![0., gap]]);
++        assert_eq!(report.loss, 0.);
++    }
++    Ok(())
++}
+--- a/crates/burn/src/dqn/_tests/_prior.rs
++++ b/crates/burn/src/dqn/_tests/_prior.rs
+@@ -463,3 +463,26 @@
+     }
+     Ok(())
+ }
++
++#[test]
++fn equal_payoffs_keep_their_exact_expectation_before_the_kl_charge() -> Result<(), Error> {
++    let mut agent = learner(Rule::Double);
++    agent.online = Scores::new(&device(), [1.; 3]);
++    agent.target = Scores::new(&device(), [100., 7., 7.]);
++    let mut live = row();
++    live.next.observation.actions.push(0);
++    live.next.reward = -1.75;
++    // Slot zero is legal but has no mass. The other slots split the mass 1 to 2.
++    let prior = |_: &Discrete<Vec<f32>, usize>, a: &usize| *a as f64;
++    let soft = PriorUpdate::new(1.).with_value(PriorValue::Soft);
++    for update in [PriorUpdate::new(0.), PriorUpdate::new(1.), soft] {
++        let rule = ActionPrior::new(update, prior);
++        assert_eq!(agent.targets_with_rule(&[&live], rule)?, [0.]);
++    }
++    // Only the expected payoff belongs to the support interval.
++    agent.online = Scores::new(&device(), [1., 0., 1.]);
++    let rule = ActionPrior::new(soft, prior);
++    let labels = agent.targets_with_rule(&[&live], rule)?;
++    assert!(matches!(labels.as_slice(), [value] if *value < 0.));
++    Ok(())
++}

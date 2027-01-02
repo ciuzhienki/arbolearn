@@ -1,0 +1,111 @@
+diff --git a/bench/compare/python/othello_fit/__init__.py b/bench/compare/python/othello_fit/__init__.py
+index b2a2d5cc325a62d324bccd5fb6cc122b767dcd47..1b5202e38b292f6e10325456aab9ba4db0b9159e 100644
+--- a/bench/compare/python/othello_fit/__init__.py
++++ b/bench/compare/python/othello_fit/__init__.py
+@@ -35,7 +35,7 @@ def initialize(width, blocks, seed=2026):
+     )
+
+
+-def _features(params, observation):
++def _features(params, observation, activation):
+     import jax
+     import jax.numpy as jnp
+     from jax import lax
+@@ -46,20 +46,31 @@ def _features(params, observation):
+         )
+
+     stem, blocks, _, _ = params
+-    x = jax.nn.relu(conv(observation.astype(jnp.float32), stem))
++    relu = jax.nn.relu if activation is None else activation
++    x = relu(conv(observation.astype(jnp.float32), stem))
+     for first, second in blocks:
+-        x = jax.nn.relu(x + 0.5 * conv(jax.nn.relu(conv(x, first)), second))
++        x = relu(x + 0.5 * conv(relu(conv(x, first)), second))
+     return x.reshape(x.shape[0], -1)
+
+
+-def _forward(params, observation, policy_head, value_input=None, include_roots=False):
++def _forward(
++    params,
++    observation,
++    policy_head,
++    value_input=None,
++    include_roots=False,
++    *,
++    activation=None,
++):
+     import jax.numpy as jnp
+
+     _, _, policy, value = params
+     if value_input is None:
+-        features = value_features = _features(params, observation)
++        features = value_features = _features(params, observation, activation)
+     else:
+-        combined = _features(params, jnp.concatenate((observation, value_input)))
++        combined = _features(
++            params, jnp.concatenate((observation, value_input)), activation
++        )
+         n = observation.shape[0]
+         features = combined[:n]
+         value_features = combined if include_roots else combined[n:]
+@@ -111,22 +122,24 @@ def examples(data, indices, value_source):
+     return batch
+
+
+-def objective(weights, data, indices, value_source, *, combine=False):
++def objective(weights, data, indices, value_source, *, combine=False, activation=None):
+     """Use independent draws for the two heads. Root labels follow policy rows."""
+     batch = indices if data is None else examples(data, indices, value_source)
+     obs, legal, policy, value = batch[:4]
+     mixed = len(batch) == 7
+     split = len(batch) > 4
+     if combine and split:
+-        logits, predictions = _forward(weights, obs, True, batch[4], mixed)
++        logits, predictions = _forward(
++            weights, obs, True, batch[4], mixed, activation=activation
++        )
+         if mixed:
+             n = obs.shape[0]
+             roots, predictions = predictions[:n], predictions[n:]
+     else:
+-        logits, roots = _forward(weights, obs, True)
++        logits, roots = _forward(weights, obs, True, activation=activation)
+         predictions = roots
+         if split:
+-            _, predictions = _forward(weights, batch[4], False)
++            _, predictions = _forward(weights, batch[4], False, activation=activation)
+     ce = _policy_loss(logits, legal, policy)
+     error = (predictions - value) ** 2
+     if mixed:
+diff --git a/bench/compare/python/othello_fit/worker.py b/bench/compare/python/othello_fit/worker.py
+index 063641a7aa0abc68d75ed8d91a74444aa3323131..b7adaf63e23c69523f909653172fe749f163d8eb 100644
+--- a/bench/compare/python/othello_fit/worker.py
++++ b/bench/compare/python/othello_fit/worker.py
+@@ -44,6 +44,7 @@ def measure(model, steps, repeats, warmup_ms, *, profile=False):
+     warmup_ns = time.perf_counter_ns() - start if warmups else 0
+     times = []
+     stop = None
++    params = None
+     if profile:
+         from control_profiling import profiler
+
+@@ -51,6 +52,9 @@ def measure(model, steps, repeats, warmup_ms, *, profile=False):
+     try:
+         start_unix_ns = time.time_ns()
+         for _ in range(repeats):
++            # Only the final fit is exported. Drop the previous output before
++            # dispatch, including when recording resident process memory.
++            del params
+             ns, params, losses = repeat()
+             times.append(ns)
+         end_unix_ns = time.time_ns()
+@@ -96,6 +100,9 @@ def run(args, output):
+     prepared, _, _ = student.prepare(othello_net, data)
+     initial, _ = replay_jax.load_device_weights(data, "weights")
+     model = student.Student(initial, prepared, data, args.group)
++    # The model owns its grouped inputs. Do not also retain the unsplit
++    # device arrays or held-out rows throughout the memory measurement.
++    del prepared, initial
+     setup_ns = time.perf_counter_ns() - start
+
+     workload = {

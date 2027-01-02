@@ -1,0 +1,39 @@
+# Where Does Another Visit Help?
+
+Can a controller reduce expected root regret across narrow and wide decisions at a fixed cost? A larger candidate set can improve coverage while hurting the final choice. Separate savings from improvement at matched cost.
+
+## Decisions and Information
+
+Use the Rust `ModelSearch`, `FiniteModel`, Sequential Halving, and `Standardized` transform. The main play control uses sixteen candidates, `Tracking` below the root, and zero root noise, as in the [earlier study](../../../../../docs/performance/budget/adaptation.md). Also report the literal `Spec::halving` and `Spec::adaptive` constructors with seeded Gumbel draws. All other arms use zero noise.
+
+Each independent pool has eight decisions. Draw distinct live states without replacement from one fitted model per pool, except that eight contract menus have separate fits. Discount by 0.9. Score the chosen action under an optimal continuation with no time limit. Solve to a Bellman residual of at most `1e-12`. This isolates the decision from later errors.
+
+- Use `FrozenLake` and slippery `CliffWalking` from `crates/envs`.
+- Extend irreversible contracts to 32 offers. A commitment pays zero, then earns a fixed rate every period. Draw rates independently and uniformly between zero and one.
+- In continuing inventory control, stock and orders each range from zero through 23. Pay 0.45 per unit ordered, cap available stock at 23, sell up to demand at one per unit, and pay 0.12 per unit left. Divide the net reward by 23. Demand is 4, 11, or 20 with probabilities proportional to three independent draws from `Uniform(0.1, 1.1)`.
+
+Draw three independent data sets of 16 observations per legal state and action, or 16 Bernoulli trials per contract. The first fits transition frequencies or rates. Solve the second for a critic. One Bellman step with the first and second supplies forecast `q`. Solve the third independently and look ahead in that model for `r`. Priors use the softmax of centered scores divided by their population standard deviation. Constant rows have uniform weights. All arms pay for both forecasts and both prior tables. Search sees only fitted inputs.
+
+## Choices and Costs
+
+Run 32 and 128 visits per decision, denoted by `B`. Use one synchronous row per request. Record initial and recurrent rows, visits, maximum recurrent depth including chance edges, pool latency, played action, initial candidate mask, and root visits by action. Terminal and horizon hits can consume visits without inference. Unused calls expire. Count both initial and recurrent rows. Flag exact matches per pool, including all unrestricted full searches on continuing tasks. Time fitting separately. Time search from configuration to final recommendation, including online control and root inference. Exclude diagnostics and file output.
+
+Cross fixed caps 2, 4, 8, 16, and 32 with `Tracking`, `Regularized`, `UCT` at 0.4 and 1.4, and `PUCT` at 0.4 and 1.25 with a first-play reduction of 0.2. Cross every combination with unrestricted depth and limits of 2, 4, and 8 recurrent edges and with priors from `q` or the mean of `q` and `r`. Other methods use `q`. Deduplicate by effective cap, interior rule, depth, and prior, retaining cap 16 on four-action tasks. Within each task and budget, keep the four lowest development regrets, then lock the best by validation regret. Break ties at either stage by fewer recurrent rows, then name.
+
+The interventions below change only the named part of the play control unless specified.
+
+- `adaptive` uses `Spec::adaptive(B)` with noise disabled. `progressive` enables the built-in widening below the root.
+- `entropy` takes the ceiling of `exp(H) / (1 + gap)`, using natural entropy of the prior. Divide the top forecast gap by the greatest of its row standard deviation, maximum absolute disagreement with `r`, and `1e-9`.
+- `uncertain` admits every action whose higher forecast reaches the best lower forecast minus a margin. The margin is the range across both rows divided by the square root of 16, with a floor of `1e-9`. This heuristic measures disagreement without a coverage guarantee. Both width rules retain at least two actions, filling any spare slots by `q`.
+- `depth` caps depth at two when just one action qualifies before filling. Otherwise use `clamp(ceil(B / k), 4, 8)` for effective cap `k`. This is normally the smaller of 16 and legal width. `allocation` switches to `Regularized` when multiple actions qualify.
+- `stop` reads the recommendation at quarter, half, and three quarters of `B`. Stop at the latter two reads only if the recommendation repeats, all candidates have visits, and both leader and strongest rival by Q had visits before and received new ones. Require the leader's Q advantage to exceed the greatest absolute Q drift on shared actions times the quarters left. Floor drift at `1e-9` and at the forecast range divided by `4 sqrt(n)`, where `n` is the smaller visit count of the pair. Savings expire. Also run fixed half and three-quarter budgets. For a descriptive control at identical total visits, assign each root its next neighbor's stopping budget cyclically and use the corresponding complete fixed search. This comparison uses saved decisions only.
+- `gain` starts every root on a schedule of `1.5 B`. At half of `B`, rank first those with untried candidates, then by the shortfall of the quarter recommendation from the best current Q plus the largest observed Q drift, in return units. Use only tried actions. Complete the first four searches and stop the rest. Ties favor earlier roots. This spends exactly `8 B` visits. Compare to the same schedule cut at `B` everywhere and to the same split assigned to the first four roots.
+- `joint` uses the rounded-up geometric mean of the two forecast widths, enlarged to keep all qualifying actions. Apply adaptive allocation and interior widening. In the same pool schedule, prioritize incomplete menus, then roots failing the stability test with four quarters left, then gain. `bounded` adds the adaptive depth cap.
+
+## Evidence
+
+Commit seed digests before development. Run disjoint development and validation panels of 32 pools each per task and two fresh blind panels of 96 pools each. Lock sources and fixed choices before both blind runs. Shuffle method order per pool and budget. The grids repeat known states with fresh fits. Rates and demand also vary on the wide tasks. Test transfer to the larger `FrozenLake` map on 32 extra pools per blind panel using the small lake's choices. This descriptive check holds out the map from tuning. Fitting still covers each legal row.
+
+Regret is maximum exact Q minus Q of the played action. Use `1e-9` tolerance for candidate coverage, actual visit coverage, hits, wins, and losses. Report chosen return and worst loss. Count individual losses strictly above 0.02 on lakes, 5 on the cliff, 0.5 on contracts, or 0.05 on inventory. Give a one-sided exact 95% upper limit on the probability of any such loss per pool. Stress the mean by adding one pool with the largest observed average range of exact Q.
+
+Average within each pool. Show both blind directions and marginal 95% paired Student intervals over all 192 independent pools. Apply Holm correction at 0.05 to 160 two-sided regret tests across ten adaptive arms, both controls, four tasks, and two budgets, plus 32 one-sided tests for stopping. The latter test regret below 1% of the severe threshold and fewer mean total rows, against each control in each setting. Assign probability one to zero-variance tests. A default change would require significant improvement and consistent directions against both controls across all settings, zero severe losses, and no increase in mean total rows. For stopping require both savings tests instead of superiority. Treat timing and extra comparisons as descriptive. Verify labels and allocation independently in Python and repeat all decisions on a second CPU architecture.

@@ -1,0 +1,114 @@
+--- a/burn/Cargo.toml
++++ b/burn/Cargo.toml
+@@ -4,5 +4,4 @@
+ edition = "2024"
+-rust-version = "1.95"
+ publish = false
+-description = "Optional Burn models, supervised learning, and reinforcement learning for mcts"
++description = "Optional Burn models and training for the mcts reinforcement learning interfaces"
+
+@@ -115,11 +114,2 @@
+
+-[[example]]
+-name = "supervised"
+-path = "bench/supervised.rs"
+-
+-[[example]]
+-name = "auxiliary"
+-path = "bench/auxiliary.rs"
+-required-features = ["search"]
+-
+ # Isolate Burn's own matrix products without the learner or optimizer.
+--- a/burn/src/_capture/gradient.rs
++++ b/burn/src/_capture/gradient.rs
+@@ -4,4 +4,2 @@
+ mod group;
+-mod labelled;
+-pub(crate) use labelled::{Labelled, Private, record};
+
+@@ -58,4 +56,3 @@
+ ///
+-/// Available for [`crate::supervised::Supervised`], [`crate::Dqn`],
+-/// and [`crate::PolicyValue`] with [`crate::Mlp`]
++/// Available for [`crate::Dqn`] and [`crate::PolicyValue`] with [`crate::Mlp`]
+ /// or [`crate::ResidualNet`]. Use fully trainable parameters without
+@@ -125,3 +122,3 @@
+     ///
+-    /// The built-in recordings collect the losses together on the
++    /// DQN and policy-value recordings collect the losses together on the
+     /// host. Keep groups bounded. Each step needs a separate loss slot.
+@@ -237,3 +234,3 @@
+ // if it was disabled when the caller prepared the recording.
+-pub(crate) fn local_training() -> Result<(), Error> {
++fn local_training() -> Result<(), Error> {
+     if burn::backend::distributed::get_distributed_sync_client::<burn::backend::Cuda>().is_some() {
+--- a/burn/src/_capture.rs
++++ b/burn/src/_capture.rs
+@@ -11,2 +11,6 @@
+ pub(crate) mod gradient;
++
++#[cfg(all(feature = "cube-loss", feature = "cube-adam"))]
++#[path = "_capture/gradient/labelled.rs"]
++pub(crate) mod labelled;
+
+--- a/burn/src/_capture/gradient/labelled.rs
++++ b/burn/src/_capture/gradient/labelled.rs
+@@ -2,3 +2,3 @@
+ //! Dynamic targets (for example Double DQN) keep their own refresh clock.
+-use super::{CudaUpdate, Gradient, PrepareCudaUpdate, Snapshot};
++use super::{Snapshot, gradient::{CudaUpdate, Gradient, PrepareCudaUpdate}};
+ use crate::{_network::check_rate, Device, Error};
+--- a/burn/src/_capture/gradient/group.rs
++++ b/burn/src/_capture/gradient/group.rs
+@@ -20,2 +20,6 @@
+ impl<M: Snapshot> Gradient<M> {
++    pub(crate) fn check_local() -> Result<(), Error> {
++        super::local_training()
++    }
++
+     // The owner stages its own copy of the learner, including moments and
+--- a/burn/bench/graph/groups/sequence.rs
++++ b/burn/bench/graph/groups/sequence.rs
+@@ -6,3 +6,3 @@
+ use crate::{
+-    _capture::gradient::{Labelled, Private, local_training},
++    _capture::{gradient::Gradient, labelled::{Labelled, Private}},
+     Error, Mlp, MlpWeights,
+@@ -76,3 +76,3 @@
+         Batches::check(data.len(), width)?;
+-        local_training()?;
++        Gradient::<M>::check_local()?;
+         let device = learner.device();
+@@ -182,3 +182,3 @@
+         self.phase = Phase::Empty;
+-        local_training()?;
++        Gradient::<M>::check_local()?;
+         let loss = self.prefix.fit(|(), x| x)?.pop().ok_or(Error::Output)?;
+@@ -193,3 +193,3 @@
+         self.phase = Phase::Empty;
+-        local_training()?;
++        Gradient::<M>::check_local()?;
+         self.prefix.completed()?;
+--- a/burn/src/planning/_batch/replay.rs
++++ b/burn/src/planning/_batch/replay.rs
+@@ -5,3 +5,4 @@
+         Snapshot,
+-        gradient::{Labelled, Private, policy_inputs, record},
++        gradient::policy_inputs,
++        labelled::{Labelled, Private, record},
+     },
+--- a/burn/src/supervised/replay.rs
++++ b/burn/src/supervised/replay.rs
+@@ -7,3 +7,4 @@
+         Snapshot,
+-        gradient::{Labelled, Private, matrix as raw, record},
++        gradient::matrix as raw,
++        labelled::{Labelled, Private, record},
+     },
+--- a/burn/src/supervised/tests/graph.rs
++++ b/burn/src/supervised/tests/graph.rs
+@@ -236,3 +236,3 @@
+ fn packed_columns_refresh_features_and_labels_across_groups() -> TestResult {
+-    use crate::{_capture::gradient::Labelled, supervised::Sequence};
++    use crate::{_capture::labelled::Labelled, supervised::Sequence};
+     let device = Device::cuda(0);

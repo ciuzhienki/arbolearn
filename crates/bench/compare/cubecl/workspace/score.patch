@@ -1,0 +1,48 @@
+--- a/burn/bench/q_control.rs
++++ b/burn/bench/q_control.rs
+@@ -307,17 +307,19 @@
+                 };
+                 let verify = matches!(request, Request::Verify);
+                 self.device.sync()?;
+-                let (trained, reports) = match &self.prepared {
++                let (agent, reports) = match &self.prepared {
+                     #[cfg(all(feature = "profile-graph", not(feature = "cpu")))]
+                     Prepared::Graph(graph) => {
+                         let mut graph = graph.borrow_mut();
+                         let reports = measure(&mut times, count, profile, || Ok(graph.fit()?))?;
++                        let weights = graph.weights()?;
+                         if verify {
+                             return Ok(
+-                                json!({"online":graph.weights()?.data,"target":graph.target_weights()?.data}),
++                                json!({"online":weights.data,"target":graph.target_weights()?.data}),
+                             );
+                         }
+-                        (graph.values(&refs)?, reports)
++                        let model = Mlp::from_weights(&weights, &self.device)?;
++                        (Dqn::new(model, &self.device, data.config())?, reports)
+                     }
+                     Prepared::Burn { initial, batches } => {
+                         let (agent, reports) = measure(&mut times, count, profile, || {
+@@ -336,7 +338,7 @@
+                                 json!({"online":agent.model().export()?.data,"target":agent.target().export()?.data}),
+                             );
+                         }
+-                        (agent.policy(Rule::Argmax).values(&refs)?, reports)
++                        (agent, reports)
+                     }
+                     #[cfg(all(
+                         feature = "mlp-plan",
+@@ -364,11 +366,10 @@
+                             return Ok(json!({"online":fit.online.data,"target":fit.target.data}));
+                         }
+                         let model = Mlp::from_weights(&fit.online, &self.device)?;
+-                        let agent = Dqn::new(model, &self.device, data.config())?;
+-                        (agent.policy(Rule::Argmax).values(&refs)?, fit.updates)
++                        (Dqn::new(model, &self.device, data.config())?, fit.updates)
+                     }
+                 };
+-                values = trained;
++                values = agent.policy(Rule::Argmax).values(&refs)?;
+                 losses = reports.into_iter().map(|r| r.loss).collect();
+             }
+             Request::Infer(count) | Request::ProfileInfer(count) => {

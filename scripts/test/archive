@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Check experiment patches and replay archived search and learning results offline.
+#
+# usage: test/archive [--full|--planner]
+set -euo pipefail
+if (($# > 1)) || [[ $# == 1 && $1 != --full && $1 != --planner ]]; then
+  echo "usage: $0 [--full|--planner]" >&2
+  exit 2
+fi
+cd "$(dirname "$0")/../.."
+if (($# == 0)); then
+  echo "Testing archive tools only. Use scripts/test/archive --full to replay stored measurements."
+  exec scripts/test/measurements
+fi
+python3 -EsB scripts/data verify --all
+python3 -BS scripts/measurements.py receipt
+
+compare=bench/compare
+stability=docs/performance/burn/cpu/stability
+out_dir=$(mktemp -d)
+trap 'rm -rf -- "$out_dir"' EXIT
+
+# Keep each study's local modules separate. Suppress tables but keep diagnostics.
+replay_archive() {
+  printf 'Checking %s\n' "$1"
+  python3 -B -S "$@" >/dev/null
+}
+
+# The patches belong to the sources of their base commit. Restage the studies that rebuild those sources there.
+scripts/test/patches
+base=$out_dir/base
+scripts/test/patches --export "$base"
+(
+  cd "$base"
+  # This also checks separate.patch against its reconstructed historical sources.
+  replay_archive "$compare/cubecl/optimizer-state/live/test_stage.py"
+  replay_archive "$compare/cubecl/workspace/prepare.py"
+)
+# This fence holds a patch, so the list of patch files omits it.
+(cd "$base" && GIT_CEILING_DIRECTORIES=$out_dir git apply --check --whitespace=error-all -- "$stability/model-seed.md")
+
+scripts/test/review "$@"

@@ -1,0 +1,30 @@
+diff --git a/crates/burn/examples/distill.rs b/crates/burn/examples/distill.rs
+index 3d5f4c6..6d45342 100644
+--- a/crates/burn/examples/distill.rs
++++ b/crates/burn/examples/distill.rs
+@@ -144,8 +144,12 @@ fn main() -> Result<()> {
+         }
+     }
+ 
+-    // This teacher is fixed and deterministic. Search every live state once,
+-    // then use the same actions during collection and the same labels for training.
++    // The teacher always executes the recommendation for the full legal list.
++    // For noisy or changing decisions use teacher.planner(config) and keep
++    // each row's info instead of reusing a label.
++    if config.gumbel_scale != 0. {
++        return Err("reusing labels requires deterministic search".into());
++    }
+     let labels = teacher.search(&roots, config)?;
+     let mut actions = vec![None; model.states()];
+     for (root, label) in roots.iter().zip(&labels) {
+@@ -174,7 +178,9 @@ fn main() -> Result<()> {
+         pool.collect(&mut policy, STEPS, &mut lanes)?;
+     }
+ 
+-    // Use one target per state. The first audit fit only sees visited states.
++    // Collection measures coverage. Only the first audit fit uses that subset.
++    // Train once per state to avoid favoring the start. The final fit includes
++    // every live state because search can ask the student about any successor.
+     let seen: BTreeSet<_> = lanes
+         .iter()
+         .flatten()

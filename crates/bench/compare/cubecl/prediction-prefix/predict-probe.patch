@@ -1,0 +1,146 @@
+diff --git a/burn/src/_inference.rs b/burn/src/_inference.rs
+index 9940681..afa43cb 100644
+--- a/burn/src/_inference.rs
++++ b/burn/src/_inference.rs
+@@ -222,3 +222,141 @@ mod tests {
+         );
+     }
+ }
++
++#[cfg(all(
++    test,
++    feature = "cuda-graph",
++    not(feature = "cpu"),
++    not(feature = "fusion")
++))]
++mod prefix_probe {
++    use super::*;
++    use crate::{_capture::Snapshot, Mlp, ResidualConfig, ResidualNet};
++    use std::time::{Instant, SystemTime, UNIX_EPOCH};
++
++    fn compare<M: Snapshot>(model: &str, net: M, d: &Device, n: usize) -> Result<(), Error> {
++        let clock = || {
++            SystemTime::now()
++                .duration_since(UNIX_EPOCH)
++                .map(|t| t.as_nanos())
++                .map_err(|_| Error::Output)
++        };
++        let (inputs, outputs) = (net.inputs(), net.outputs());
++        let start = Instant::now();
++        let prefix = Inference::new(&net, d).capture(0, n)?;
++        let mut dense = prefix.clone();
++        // Same weights, same CUDA graph, identical full-matrix transfer path.
++        // Change only whether the host repeats the tail before submission.
++        dense.batching = Batching::Captured {
++            rows: n,
++            independent: false,
++        };
++        let setup_ns = start.elapsed().as_nanos();
++        let mut cases = Vec::new();
++        assert!(prefix.scores(Vec::new())?.is_empty());
++        for rows in [1, n / 2, n, n + 1] {
++            let mut samples = Vec::new();
++            for phase in 0..7 {
++                let x: Vec<_> = (0..rows * inputs)
++                    .map(|i| ((5 * i + 3 * phase) % 29) as f32 / 16. - 0.875)
++                    .collect();
++                let y = dense.scores(x.clone())?;
++                assert_eq!(y.len(), rows * outputs);
++                assert_eq!(prefix.scores(x.clone())?, y);
++                samples.push((x, y));
++            }
++            cases.push((rows, samples));
++        }
++        if let Ok(arm) = std::env::var("MCTS_PREFIX_TRACE") {
++            let side = match arm.as_str() {
++                "dense" => &dense,
++                "prefix" => &prefix,
++                _ => return Err(Error::Dimensions),
++            };
++            let gpu = || Error::Cuda("profiling a captured inference prefix");
++            d.sync().map_err(|_| gpu())?;
++            let context = cudarc::driver::CudaContext::new(0).map_err(|_| gpu())?;
++            context.bind_to_thread().map_err(|_| gpu())?;
++            cudarc::driver::profiler_start().map_err(|_| gpu())?;
++            let result = (|| {
++                for (_, samples) in &cases {
++                    for (x, y) in samples {
++                        if side.scores(x.clone())? != *y {
++                            return Err(Error::Output);
++                        }
++                    }
++                }
++                Ok::<_, Error>(())
++            })();
++            context.bind_to_thread().map_err(|_| gpu())?;
++            cudarc::driver::profiler_stop().map_err(|_| gpu())?;
++            return result;
++        }
++        let first = std::env::var_os("MCTS_PREFIX_FIRST").is_some();
++        for (i, (rows, samples)) in cases.into_iter().enumerate() {
++            let reverse = first ^ (i % 2 == 1);
++            for packed in [reverse, !reverse] {
++                let source = if packed { &prefix } else { &dense };
++                let prime = Instant::now();
++                let mut warm = 0;
++                for (x, y) in samples.iter().cycle() {
++                    assert_eq!(&source.scores(x.clone())?, y);
++                    warm += 1;
++                    if warm >= 3 && prime.elapsed().as_millis() >= 250 {
++                        break;
++                    }
++                }
++                let warm_ns = prime.elapsed().as_nanos();
++                let mut times = Vec::with_capacity(301);
++                let begin = clock()?;
++                for (x, y) in samples.iter().cycle().take(301) {
++                    let features = x.clone();
++                    let start = Instant::now();
++                    let result = source.scores(features)?;
++                    times.push(start.elapsed().as_nanos());
++                    assert_eq!(&result, y);
++                }
++                let end = clock()?;
++                let row = serde_json::json!({
++                    "model":model,"capacity":n,"inputs":inputs,"outputs":outputs,"rows":rows,
++                    "prefix":packed,"setup_ns":setup_ns,"warm_count":warm,"warm_ns":warm_ns,
++                    "start_unix_ns":begin,"end_unix_ns":end,"times_ns":times,
++                });
++                println!("prefix_timing {row}");
++            }
++        }
++        Ok(())
++    }
++
++    #[test]
++    #[ignore = "Device timing for full and partial captured prediction batches"]
++    fn compare_captured_prefix() -> Result<(), Error> {
++        let d = Device::cuda(0);
++        assert!(crate::_cube::eager_cuda(&d));
++        let selected = std::env::var("MCTS_PREFIX_MODEL").unwrap_or_else(|_| "all".to_string());
++        if std::env::var_os("MCTS_PREFIX_TRACE").is_some() && selected == "all" {
++            return Err(Error::Dimensions);
++        }
++        if selected == "all" || selected == "lake" {
++            compare("lake", Mlp::new(16, 31, 4, &d, 41)?, &d, 17)?;
++        }
++        if selected == "all" || selected == "cliff" {
++            compare("cliff", Mlp::new(48, 127, 4, &d, 9109)?, &d, 128)?;
++        }
++        if selected == "all" || selected == "residual" {
++            let cfg = ResidualConfig {
++                image: [3, 5, 2],
++                width: 7,
++                blocks: 1,
++                actions: 5,
++                values: 2,
++            };
++            compare("residual", ResidualNet::new(cfg, &d, 99)?, &d, 17)?;
++        }
++        assert!(matches!(
++            selected.as_str(),
++            "all" | "lake" | "cliff" | "residual"
++        ));
++        Ok(())
++    }
++}

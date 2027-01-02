@@ -1,0 +1,47 @@
+# Can Complete Skills Warn Later Starting Positions?
+
+On [Bridge draw 15151](../minimum/README.md), two probes from reset fell, but three direct observations at position 6 were clean. Test whether keeping the part of a completed skill after reaching a later state prevents severe losses. Use that example only for motivation. Keep [the original tasks and costs](../protocol.md) and [the minimum study's allocation rules](../minimum/protocol.md). Change only the observations used to fit whole skills.
+
+## Eligibility and Pairing
+
+Restrict the study to Bridge. Within a draw assume stationary Markov transitions, an observable state, fresh randomness per primitive, and a deterministic skill whose continuation, stopping rule, and action agree with restarting the same skill at a visited state. Bridge's skill always requests primitive 1 while it remains eligible. Check the recorded state, command, and release sequence. If the public option or observations cannot establish eligibility, omit that suffix. This design does not cover hidden hazards that depend on earlier steps, changing laws within play, or skills with memory.
+
+Keep all complete probe and first simulation skills, including early falls. Start only when the whole command fits. A simulation's first command has 24 available calls and a skill takes at most 18. Exclude later commands and discarded fragments as whole observations. Never condition admission on a clean outcome. Never create data across a reset.
+
+- Direct uses the previous shared primitive evidence and whole observations at their actual starts. Suffix keeps exactly that evidence and also adds one whole outcome at each distinct interior state actually reached. Count only the first arrival per source execution and exclude the original start. Use the observed remaining length, final destination, and fall. Leave every primitive count unchanged.
+- Freeze both models after sampling. Use the same Joint backup, smoothed immediate penalty, empirical successors, planning preference of 64, and lowest-index ties. Evaluate environment return without the preference over 64 steps. No true probability enters a decision. Suffix can correlate estimates across positions. Adaptive stopping and the penalty approximation can still bias them.
+
+Use only 96 online calls at each of 18 roots, plus eight per primitive per root. Charge 2,160 calls per allocation and draw in each band, including early releases and all discarded calls. Fit both readouts on the identical paid stream. Time sampling and both fits. Keep fixed shares of 0%, 25%, 50%, and 75%, original uncertainty (`u`), and the identical quarter prefix followed by UCT (`p`) or uncertainty (`g`). The maximum coincides with 75% at this budget.
+
+## Frozen Comparisons
+
+Commit [four fresh seed digests](../../../../measurements/samples.md) (`commitments.tsv`), protocol, and code locally before opening development. No outside custodian holds the seeds. Use 96 development draws, 96 validation draws, and two independent blind panels of 768 each per band. IDs start at 20000, 21000, 22000, and 23000. Draw one law per ID and band. Pair all methods within each draw. The delayed band uses exposed-step hazards uniformly from 0.12 to 0.45. Transfer the settings unchanged to the rare band from 0.002 to 0.02.
+
+Keep the prior fixed winner 75% and protected g as the two primary allocations. Within each compare Suffix against Direct. Also select a current fixed return winner and risk winner independently for each readout using the previous [selection criteria](../minimum/protocol.md) on delayed development and validation, omitting the duplicate maximum. Seal both choices before blind collection. Compare each primary Suffix rule with both Direct winners as additional checks. Report all fixed and matched controls. Make no claim that adaptive allocation wins from a within-allocation gain.
+
+## Severe Losses and Progress
+
+A severe case has expected reset return below −200. Test whether Suffix reduces this probability on delayed Bridge with a one-sided exact paired sign test on discordant severe cases. Report the numbers introduced and removed. Use 0.025 per primary allocation for the two joint claims. Require fewer severe cases in each blind panel and an exact upper bound below 0.5% on introduced cases. A tie on every case cannot show a reduction.
+
+The earlier 75% control had seven severe cases in 768 draws. At 1,536 draws the expected count is fourteen if that rate holds. Six removals and no introductions suffice for the exact test alone. If each case has a half chance of removal with no introductions, the binomial probability of at least six removals is about 70%. This ignores the other gates. The sample size is fixed even if the result is inconclusive.
+
+For each primary comparison use one-sided bounds at 0.025 on Suffix minus Direct. Require both paired normal and percentile bootstrap bounds to meet the following limits. Use 50,000 paired bootstrap samples of whole draw IDs within panels. Keep the observations within each draw together.
+
+- Lose less than one expected step of return and one percentage point of completion. Add less than one expected reset step and one percentage point of never leaving reset.
+- Add less than 0.005 probability of any fall and less than 0.01 expected repeat falls. Require the bootstrap lower bound on the change in the fractional worst 5% mean to exceed −5. These limits retain the previous practical tolerances.
+
+Apply the same harm limits and introduced-case bound to both Direct winners and to all transfer checks. Also require no increase in severe counts on these checks. These vetoes cannot establish simultaneous safety. Fewer than ten paired return changes exceeding 1e-8 in magnitude leave a comparison unresolved unless a harm check already fails. Report the primary test, other gates, and transfer separately. Require all checks for a recommendation on that allocation. Keep defaults unchanged.
+
+Verify ordered skill trajectories against the recorded histograms. Independently reconstruct both decisions and all outcomes, charge calibration and partial calls, and report worst losses, progress, and timing. The unit of inference is a law draw. Independence between overlapping suffixes is never assumed.
+
+## Amendments before Collection
+
+Two independent reviews of draft `cecec2bac65a09ae802aa6fae63a5c289854c2d4ee9f740557f3a7acc6194d39` prompted the following refinements. Keep the sample size, thresholds, and seed commitments. Hash each tab-separated label and unsigned decimal seed including the final newline. Reject shared high seed bits above the low 17 bits used for draw offsets. Local commitments provide no external timestamp or proof against seed selection.
+
+- The [generator](../task.rs) guarantees the Markov and restart assumptions by construction. Trajectory continuity alone cannot establish them. Exclude hidden modes, remaining execution limits, and internal state that could affect continuation. A suffix starts strictly after the original start, has at least one observed step, and ends at the same release. Never start at a terminal or beyond a fall. Record every primitive within a complete first skill in order under every allocation. Check the original command sequence and unchanged primitive counts. Exclude paid fragments in full, including falls, from both fits.
+- Break selection ties in the order 0, 25, 50, 75, p. Keep both exact within-allocation tests at 0.025. The 75% comparison is the only candidate for a recommendation. Use g solely to test the mechanism under a weaker allocator. The two primary claims require every endpoint bound jointly. The additional fixed and transfer checks are exploratory vetoes. Both panels must reduce severe cases for a primary claim. With fewer than six severe cases changed a primary comparison is unresolved unless a harm check fails. A lack of changed pairs on rare Bridge leaves transfer unresolved and blocks any recommendation. It cannot erase a result on delayed Bridge.
+- Use one-sided 97.5% bounds throughout. At most two new severe cases in 1,536 draws give an exact upper bound below 0.5%. The optimistic 70% calculation addresses the sign test alone. For a sensitivity calculation assign each draw exclusively to removal, introduction, or neither. Set removal probability to half the baseline severe rate. Sum the two independent panel multinomial probabilities over at most two total introductions, more removals than introductions on each panel, and a passing sign test. At baseline 7/768 this gives 69.14% with no introductions and 12.42% with introduction probability 0.002. At baseline 0.0037 it gives 6.70% and 0.45%. These are upper bounds on full power because other controls and transfer may still fail.
+
+## Implementation Review
+
+Two reviews of source list `1899043a62f8e7985bbf7d3ce4e43f22fb028bba4312bc8deeefe229a734a8fa` prompted independent checks of the remaining budget and all fixed shares. Reconcile probe order, simulation lengths, fall counts, direct primitive counts, and complete skills with the paid ledgers. Reject empty traces, discontinuities, and changed primitive codes. List the shared statistical dependencies explicitly. Independent replay checks the allocation and fitted decisions given the observed stream. It does not reconstruct the actions chosen by UCT inside simulations. Stopping can bias the sample means even with fixed shares because costs depend on outcomes. Overlapping suffixes may spread this bias across states.

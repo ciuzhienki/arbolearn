@@ -1,0 +1,226 @@
+--- a/src/rl/planning/proposals/_sweep.rs
++++ b/src/rl/planning/proposals/_sweep.rs
+@@ -11,6 +11,9 @@
+ 
+ // Both readouts consume the same proposals and backups. Only a full sweep builds an Outcome. A skipped slot still has a stream position.
+ trait Readout<S, D, M: Proposal<S>> {
++    fn begin_root(&mut self) -> Result<(), sampled::Error> {
++        Ok(())
++    }
+     fn open(
+         &mut self,
+         state: &S,
+@@ -33,8 +36,8 @@
+     ) -> Result<(usize, Option<M::Candidate>), sampled::Error>;
+ }
+ 
+-struct Frontier<'a, S, P, R> {
+-    readout: &'a mut R,
++struct Frontier<S, P, R> {
++    readout: R,
+     live: Vec<(usize, usize, Step<S>)>,
+     predictions: Vec<Prediction<P>>,
+     trace: Lambda,
+@@ -96,26 +99,21 @@
+         M: Proposal<S>,
+         T: FnMut(&S, &M::Action, &mut Rng) -> Result<Step<S>, D>,
+     {
+-        let mut full = Outcomes {
+-            plans,
+-            results: Vec::with_capacity(roots.len()),
+-            sums: sampled::RoundSums::default(),
+-            completed: 0,
+-            budget: self.config.simulations,
+-            width,
+-        };
+-        self.run_sweep(roots, guidance, trace, width, &mut full)?;
+-        Ok(full.finish())
+-    }
+-
+-    fn run_sweep<S, D>(
++        let full = Outcomes::new(plans, roots.len(), self.config.simulations, width);
++        Ok(self
++            .run_sweep(roots, guidance, trace, width, full)?
++            .finish())
++    }
++
++    #[inline]
++    fn run_sweep<S, D, R: Readout<S, D, M>>(
+         &mut self,
+         roots: &[(u64, &S)],
+         guidance: Vec<Prediction<M::Parameters>>,
+         trace: Lambda,
+         width: u32,
+-        readout: &mut impl Readout<S, D, M>,
+-    ) -> Result<(), Error<D, M::Error>>
++        readout: R,
++    ) -> Result<R, Error<D, M::Error>>
+     where
+         M: Proposal<S>,
+         T: FnMut(&S, &M::Action, &mut Rng) -> Result<Step<S>, D>,
+@@ -137,6 +135,7 @@
+         let scenarios = self.config.schedule.scenarios;
+         let mut streams = Vec::new();
+         for (row, ((seed, state), prediction)) in roots.iter().copied().zip(guidance).enumerate() {
++            batch.readout.begin_root()?;
+             // Match Tree::new. No UCT draws are needed in the initial rounds.
+             let mut rng = Rng::new(seed);
+             let mut dynamics = sampled::Worlds::new(&mut rng, scenarios);
+@@ -181,12 +180,12 @@
+             completed += slots;
+             round += 1;
+         }
+-        Ok(())
++        Ok(batch.readout)
+     }
+ 
+     fn visit<S, D>(
+         &mut self,
+-        batch: &mut Frontier<'_, S, M::Parameters, impl Readout<S, D, M>>,
++        batch: &mut Frontier<S, M::Parameters, impl Readout<S, D, M>>,
+         row: usize,
+         slot: usize,
+         state: &S,
+@@ -212,7 +211,7 @@
+ 
+     fn finish_sweep<S, D>(
+         &mut self,
+-        batch: &mut Frontier<'_, S, M::Parameters, impl Readout<S, D, M>>,
++        batch: &mut Frontier<S, M::Parameters, impl Readout<S, D, M>>,
+     ) -> Result<(), Error<D, M::Error>>
+     where
+         M: Proposal<S>,
+--- a/src/rl/planning/proposals/_sweep/bounded.rs
++++ b/src/rl/planning/proposals/_sweep/bounded.rs
+@@ -152,7 +152,7 @@
+                 .try_reserve_exact(count)
+                 .map_err(|_| sampled::Error::InvalidConfig)?;
+             evidence.active.resize(count, false);
+-            self.run_sweep(group, outputs, trace, width, &mut evidence)?;
++            let evidence = self.run_sweep(group, outputs, trace, width, evidence)?;
+             for (row, bounds) in evidence
+                 .candidates
+                 .chunks_exact(evidence.width)
+--- a/src/rl/planning/proposals/_sweep/outcomes.rs
++++ b/src/rl/planning/proposals/_sweep/outcomes.rs
+@@ -3,15 +3,54 @@
+ use super::{Error, Outcome, Proposal, Readout, sampled};
+ 
+ pub(super) struct Outcomes<'a, C> {
+-    pub(super) plans: &'a mut [sampled::Halving],
+-    pub(super) results: Vec<Outcome<C>>,
+-    pub(super) sums: sampled::RoundSums,
+-    pub(super) completed: u32,
+-    pub(super) budget: u32,
+-    pub(super) width: u32,
++    plans: &'a mut [sampled::Halving],
++    results: Vec<Outcome<C>>,
++    sums: sampled::RoundSums,
++    completed: u32,
++    budget: u32,
++    width: u32,
++    extra: u32,
++    probability: [f64; 2],
++}
++
++impl<'a, C> Outcomes<'a, C> {
++    pub(super) fn new(
++        plans: &'a mut [sampled::Halving],
++        roots: usize,
++        budget: u32,
++        width: u32,
++    ) -> Self {
++        let passes = crate::alloc::Passes::new(budget, width);
++        // Convert before adding one so even a single slot with u32::MAX visits fits.
++        let complete = f64::from(passes.full);
++        let total = f64::from(budget);
++        Self {
++            plans,
++            results: Vec::with_capacity(roots),
++            sums: sampled::RoundSums::default(),
++            completed: 0,
++            budget,
++            width,
++            extra: passes.extra,
++            probability: [complete / total, (complete + 1.) / total],
++        }
++    }
+ }
+ 
+ impl<S, D, M: Proposal<S>> Readout<S, D, M> for Outcomes<'_, M::Candidate> {
++    fn begin_root(&mut self) -> Result<(), sampled::Error> {
++        let mut policy = Vec::new();
++        policy
++            .try_reserve_exact(self.width as usize)
++            .map_err(|_| sampled::Error::InvalidConfig)?;
++        self.results.push(Outcome {
++            policy,
++            information_sets: 1,
++            edges: self.width as usize,
++        });
++        Ok(())
++    }
++
+     fn open(
+         &mut self,
+         _: &S,
+@@ -19,18 +58,6 @@
+         candidate: M::Candidate,
+         slot: u32,
+     ) -> Result<(), Error<D, M::Error>> {
+-        if slot == 0 {
+-            let mut policy = Vec::new();
+-            policy
+-                .try_reserve_exact(self.width as usize)
+-                .map_err(|_| sampled::Error::InvalidConfig)?;
+-            self.results.push(Outcome {
+-                policy,
+-                information_sets: 1,
+-                edges: self.width as usize,
+-            });
+-        }
+-        let count = self.budget / self.width + u32::from(slot < self.budget % self.width);
+         self.results
+             .last_mut()
+             .ok_or(sampled::Error::InvalidRoot)?
+@@ -39,12 +66,12 @@
+                 action: candidate,
+                 visits: 0,
+                 mean: 0.,
+-                probability: f64::from(count) / f64::from(self.budget),
++                probability: self.probability[usize::from(slot < self.extra)],
+             });
+         Ok(())
+     }
+ 
+-    #[inline]
++    #[inline(always)]
+     fn observe(
+         &mut self,
+         row: usize,
+--- a/src/rl/planning/proposals/_sweep/repeated.rs
++++ b/src/rl/planning/proposals/_sweep/repeated.rs
+@@ -169,6 +169,23 @@
+             Err(sampled::Error::InvalidConfig)
+         ));
+     }
++}
++
++#[test]
++fn a_single_slot_accepts_the_largest_complete_round_count() {
++    let model = Generator::new(|_: &(), _| (), |_| 0.);
++    let mut planner = SampledPlanner::repeated_sweep(
++        |_: &(), _: &(), _: &mut Rng| Err(()),
++        model,
++        1,
++        schedule(u32::MAX, Scenarios::Sequential),
++    )
++    .unwrap();
++    // Stop at the first simulation, after initial probabilities have been prepared.
++    assert!(matches!(
++        planner.search(&[(3, &())]),
++        Err(Error::Dynamics(()))
++    ));
+ }
+ 
+ #[test]

@@ -1,0 +1,234 @@
+--- a/src/rl/mdp/_empirical.rs
++++ b/src/rl/mdp/_empirical.rs
+@@ -3,8 +3,7 @@
+ use super::{BaselineModel, Branch, Error, Mdp, View};
+ use crate::rl::{End, Transition};
+-use crate::root::{SampleTotal, Samples};
++use crate::root::Samples;
+ use std::borrow::Cow;
+-use std::collections::{BTreeMap, btree_map::Entry};
+-use std::num::NonZeroU64;
++use std::collections::BTreeMap;
+
+ /// A row cannot be assigned to a fixed finite model or the sample is incomplete.
+@@ -45,63 +44,9 @@
+ impl std::error::Error for FitError {}
+
+-// A stored successor has at least one observation. The unused zero count lets the common deterministic case fit in its original 24 bytes.
+-#[derive(Clone, Debug)]
+-enum Moment {
+-    Fixed {
+-        count: NonZeroU64,
+-        reward: f64,
+-        discount: f64,
+-    },
+-    Mixed(Box<Mixed>),
+-}
+-
+-// Different option lengths can change the discount even if all the rewards agree.
+-#[derive(Clone, Debug)]
+-struct Mixed {
++#[derive(Clone, Debug, Default)]
++struct Moment {
+     count: u64,
+-    reward: SampleTotal,
+-    discount: SampleTotal,
+-}
+-
+-impl Moment {
+-    fn add(&mut self, reward: f64, discount: f64) {
+-        // The enclosing action count was checked before changing any field.
+-        if let Self::Fixed {
+-            count,
+-            reward: r,
+-            discount: d,
+-        } = self
+-        {
+-            if reward == *r && discount == *d {
+-                *count = count.saturating_add(1);
+-                return;
+-            }
+-            *self = Self::Mixed(Box::new(Mixed {
+-                count: count.get(),
+-                reward: SampleTotal::Repeated(*r),
+-                discount: SampleTotal::Repeated(*d),
+-            }));
+-        }
+-        if let Self::Mixed(row) = self {
+-            row.reward.add(row.count, reward);
+-            row.discount.add(row.count, discount);
+-            row.count += 1;
+-        }
+-    }
+-
+-    fn means(&self) -> (u64, f64, f64) {
+-        match self {
+-            Self::Fixed {
+-                count,
+-                reward,
+-                discount,
+-            } => (count.get(), *reward, *discount),
+-            Self::Mixed(row) => (
+-                row.count,
+-                row.reward.mean(row.count),
+-                row.discount.mean(row.count),
+-            ),
+-        }
+-    }
++    reward: f64,
++    discount: f64,
+ }
+
+@@ -229,17 +174,10 @@
+         let dist = self.rows.entry((state, row.action)).or_default();
+         dist.total = total;
+-        let discount = row.next.continuation();
+-        match dist.next.entry(next) {
+-            Entry::Occupied(mut entry) => entry.get_mut().add(reward, discount),
+-            Entry::Vacant(entry) => {
+-                // Normalize signed zeros just like the root's sum.
+-                entry.insert(Moment::Fixed {
+-                    count: NonZeroU64::MIN,
+-                    reward: 0. + reward,
+-                    discount: 0. + discount,
+-                });
+-                self.outcomes += 1;
+-            }
+-        }
++        let stat = dist.next.entry(next).or_default();
++        self.outcomes += usize::from(stat.count == 0);
++        stat.count += 1;
++        stat.reward = crate::root::mean_step(stat.reward, reward, stat.count).0;
++        stat.discount =
++            crate::root::mean_step(stat.discount, row.next.continuation(), stat.count).0;
+         Ok(())
+     }
+@@ -324,5 +262,9 @@
+                 .ok_or(FitError::Shape)?;
+             branches.extend(dist.next.iter().map(|(&next, stat)| {
+-                let (count, reward, discount) = stat.means();
++                let Moment {
++                    count,
++                    reward,
++                    discount,
++                } = *stat;
+                 Branch {
+                     next,
+@@ -372,8 +314,5 @@
+         dist.total = frequencies.iter().sum();
+         for (moment, visits) in dist.next.values_mut().zip(frequencies) {
+-            let Moment::Fixed { count, .. } = moment else {
+-                panic!()
+-            };
+-            *count = NonZeroU64::new(visits).unwrap();
++            moment.count = visits;
+         }
+         let third = 1_f64 / 3.;
+@@ -396,8 +335,5 @@
+         let dist = data.rows.get_mut(&(0, 0)).unwrap();
+         dist.total = u64::MAX;
+-        let Moment::Fixed { count, .. } = dist.next.get_mut(&0).unwrap() else {
+-            panic!()
+-        };
+-        *count = NonZeroU64::MAX;
++        dist.next.get_mut(&0).unwrap().count = u64::MAX;
+         let before = data.snapshot(0).unwrap();
+         row.next.observation.state = 1;
+@@ -413,18 +349,4 @@
+     fn a_constant_successor_keeps_its_original_size_and_no_heap_totals() {
+         assert_eq!(size_of::<Moment>(), size_of::<(u64, f64, f64)>());
+-        let mut row = Moment::Fixed {
+-            count: NonZeroU64::MIN,
+-            reward: 1.,
+-            discount: 0.97,
+-        };
+-        for _ in 1..1024 {
+-            row.add(1., 0.97);
+-        }
+-        assert!(matches!(row, Moment::Fixed { .. }));
+-        row.add(0., 0.97);
+-        assert_eq!(row.means(), (1025, 1024. / 1025., 0.97));
+-        let Moment::Mixed(fields) = row else { panic!() };
+-        assert!(matches!(fields.reward, SampleTotal::Sum(_)));
+-        assert!(matches!(fields.discount, SampleTotal::Repeated(_)));
+-    }
+-}
++    }
++}
+--- a/src/root.rs
++++ b/src/root.rs
+@@ -62,5 +62,5 @@
+     _elite::Elite,
+     _mean::{finite, mean_step, policy_mean},
+-    _samples::{SampleTotal, Samples},
++    _samples::Samples,
+     _scores::with_policy,
+     _tournament::Tournament,
+--- a/src/root/_samples.rs
++++ b/src/root/_samples.rs
+@@ -2,7 +2,5 @@
+
+ mod stream;
+-mod total;
+ pub use stream::BranchSamples;
+-pub(crate) use total::SampleTotal;
+
+ use super::{Branch, Error, Utility, finite};
+@@ -161,10 +159,6 @@
+ fn divide(words: &mut Words, count: u128) -> f64 {
+     let mut remainder = 0u128;
+-    let mut started = false;
+     for word in words.iter_mut().rev() {
+         if *word == 0 && remainder == 0 {
+-            if started {
+-                break;
+-            }
+             continue;
+         }
+@@ -186,9 +180,4 @@
+             }
+         }
+-        // Once we have 53 significant bits and a rounding bit, all lower bits only tell us whether the tail is zero. The undivided words and the remainder answer that question exactly.
+-        if started || *word >= 1 << f64::MANTISSA_DIGITS {
+-            break;
+-        }
+-        started = *word != 0;
+     }
+     super::_binary::rounded(words, 0, remainder, count)
+--- a/src/sampled/_schedule/halving/batch.rs
++++ b/src/sampled/_schedule/halving/batch.rs
+@@ -4,5 +4,5 @@
+ use super::{Error, Finalists, Halving, Outcome, Rounds};
+ use crate::rng::Rng;
+-use crate::root::SampleTotal;
++use crate::root::Samples;
+ use crate::sampled::{Move, Scenarios};
+
+@@ -110,5 +110,5 @@
+ struct Stats {
+     visits: u32,
+-    sum: SampleTotal,
++    sum: Samples,
+     mean: f64,
+     position: usize,
+@@ -161,5 +161,5 @@
+                 .map(|_| Stats {
+                     visits: 0,
+-                    sum: SampleTotal::Repeated(0.),
++                    sum: Samples::new(),
+                     mean: 0.,
+                     position: 0,
+@@ -263,10 +263,10 @@
+                 let prior = state.visits + self.rounds;
+                 self.plan
+-                    .observe(slot, prior, sum.mean(u64::from(prior)), y);
++                    .observe(slot, prior, sum.clone().average(prior as usize), y);
+             }
+-            sum.add(u64::from(state.visits) + i as u64, y);
++            sum.add(y);
+         }
+         state.visits += request.episodes as u32;
+-        state.mean = sum.mean(u64::from(state.visits));
++        state.mean = sum.clone().average(state.visits as usize);
+         state.sum = sum;
+         self.completed += request.episodes as u32;

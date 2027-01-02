@@ -1,0 +1,15 @@
+--- a/crates/cubecl-cuda/src/compute/events.rs
++++ b/crates/cubecl-cuda/src/compute/events.rs
+@@ -65,2 +65,12 @@
+     fn event_wait(event: &Self::Event) -> Result<(), DriverError> {
++        // Give short submissions a bounded chance to finish on this CPU
++        // slice. Fall back to a blocking wait for longer work.
++        for _ in 0..64 {
++            // SAFETY: as for synchronize below, we own a live event.
++            match unsafe { event::query(event.0) } {
++                Ok(()) => return Ok(()),
++                Err(e) if e.0 == CUresult::CUDA_ERROR_NOT_READY => core::hint::spin_loop(),
++                Err(e) => return Err(driver_error("cuEventQuery", e)),
++            }
++        }
+         // SAFETY: the event is live for as long as `event`.

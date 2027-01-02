@@ -1,0 +1,3 @@
+# Matching the Timing Boundaries
+
+Before inspecting the recorded durations, we noticed a source timestamp race. The first compiled program could have included copying the frozen policy inside the full timer and outside the bounded timer. Exclude the first timings. Force recompilation by updating both test entry points after copying the final driver, require Cargo to report compilation, and record the driver digest. Move the additional policy clone before the full timer. Both timers then begin immediately before constructing a search policy and end upon receiving the full report or the stopping decision. Keep all weights, inputs, streams, actions, and comparisons unchanged. Retain the first run for a complete non-timing equality check.

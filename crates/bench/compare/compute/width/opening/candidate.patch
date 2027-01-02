@@ -1,0 +1,63 @@
+--- a/src/search/_root/_quota.rs
++++ b/src/search/_root/_quota.rs
+@@ -1,7 +1,8 @@
+ //! The same survivor ordering and phase barriers for single visits and full packets.
+ 
+-use super::{Environment, Halving, Ranking, Search};
++use super::{Environment, Halving, Ranking, Search, Utility};
+ use crate::alloc::{eliminate, full_rounds};
++use crate::search::Transform;
+ 
+ // Keep the best k edges at the front. Scan backwards so a discarded
+ // challenger or displaced winner never participates in selection again.
+@@ -182,6 +183,36 @@
+         u32::try_from(level * width - total).ok()
+     }
+ 
++    // A zero count is not enough after reuse, cancellation or a cycle. If
++    // every touched edge has a new root visit, every zero-count survivor
++    // gets the same missing Q. Keep non-finite inputs on the full path:
++    // a shared NaN would fail the equality test in Ranking::compare.
++    fn first_unvisited(&self, h: &Halving) -> Option<u32> {
++        let root = self.store.node(self.root)?;
++        if root.stats.len as usize >= h.survivors.len()
++            || self.store.distinct_bounds()
++            || !root.eval.of(root.player).is_finite()
++            || self.store.range.is_some_and(|(lo, hi)| {
++                !lo.of(root.player).is_finite() || !hi.of(root.player).is_finite()
++            })
++        {
++            return None;
++        }
++        let stats = &self.store.stats;
++        for i in self.store.touched(self.root) {
++            if self.new_count(*stats.edge.get(i)?) == 0
++                || !stats.q.get(i)?.of(root.player).is_finite()
++            {
++                return None;
++            }
++        }
++        // Zero scale compares the stored draws alone, including edge ties.
++        // A positive minimum or an empty set still needs normal processing.
++        let order = Ranking::new(Transform::Standardized, 0.);
++        h.next(order, |e| self.new_count(e))
++            .filter(|&e| self.new_count(e) == 0)
++    }
++
+     /// A single visit has no partial packet. Read the placed counts without touching the units buffer.
+     pub(in crate::search) fn next_halving(&mut self) -> Option<u32> {
+         let h = self.halving.as_deref()?;
+@@ -195,6 +226,13 @@
+             {
+                 return Some(next);
+             }
++        }
++        if h.phase == 0
++            && h.admission.is_none()
++            && self.config.transform == Transform::Standardized
++            && let Some(edge) = self.first_unvisited(h)
++        {
++            return Some(edge);
+         }
+         let mut h = self.halving.take()?;
+         let order = self.score_survivors(&mut h);

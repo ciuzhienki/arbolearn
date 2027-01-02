@@ -1,0 +1,200 @@
+diff --git a/crates/burn/bench/q_control/graph.rs b/crates/burn/bench/q_control/graph.rs
+index 6a1a9d2..1a02aed 100644
+--- a/crates/burn/bench/q_control/graph.rs
++++ b/crates/burn/bench/q_control/graph.rs
+@@ -48,6 +48,8 @@ pub struct FixedReplay {
+     _batches: Vec<PreparedBatch>,
+     #[cfg(feature = "cube-lt")]
+     _joint: Vec<Option<Tensor<2>>>,
++    #[cfg(feature = "cube-lt")]
++    _successors: Vec<Option<Tensor<2>>>,
+     complete: bool,
+ }
+ 
+@@ -89,17 +91,40 @@ impl FixedReplay {
+         } else {
+             Vec::new()
+         };
++        #[cfg(feature = "cube-lt")]
++        let interval = usize::try_from(config.sync_every).unwrap_or(usize::MAX);
++        #[cfg(feature = "cube-lt")]
++        let successors = inputs
++            .chunks(interval)
++            .map(|steps| super::Batch::frozen_inputs(steps, device))
++            .collect::<Result<Vec<_>, _>>()?;
+         let make = || -> Result<Training, Error> {
+             // The immutable initial state pins the input buffers across replays.
+             let learner = initial.clone();
+             let batches = inputs.iter().collect::<Vec<_>>();
++            #[cfg(feature = "cube-lt")]
++            let mut scores = None;
+             let (learner, reports, pending) = learner.submit(
+                 &batches,
+                 crate::_adam::new_fit(),
+                 |_i, data, online, target| {
+                     #[cfg(feature = "cube-lt")]
+-                    if let Some(Some(all)) = joint.get(_i) {
+-                        return data.joint_loss(online, target, all);
++                    {
++                        let all = joint.get(_i).and_then(Option::as_ref);
++                        if let Some(rows) = &successors[_i / interval] {
++                            return data.frozen_loss(
++                                online,
++                                target,
++                                all,
++                                rows,
++                                (_i, interval),
++                                &mut scores,
++                            );
++                        }
++                        scores = None;
++                        if let Some(all) = all {
++                            return data.joint_loss(online, target, all);
++                        }
+                     }
+                     data.loss(online, Some(target), None)
+                 },
+@@ -114,6 +139,8 @@ impl FixedReplay {
+             _batches: inputs,
+             #[cfg(feature = "cube-lt")]
+             _joint: joint,
++            #[cfg(feature = "cube-lt")]
++            _successors: successors,
+             complete: false,
+         })
+     }
+diff --git a/crates/burn/bench/q_control/joint.rs b/crates/burn/bench/q_control/joint.rs
+index 9c59917..a02ca79 100644
+--- a/crates/burn/bench/q_control/joint.rs
++++ b/crates/burn/bench/q_control/joint.rs
+@@ -3,8 +3,101 @@ use super::{
+     Batch, BranchRule, Device, Error, Network, PreparedPrior, Readout, Rule, Target, Tensor, count,
+     forward,
+ };
++use burn::module::Module;
+ 
+ impl Batch {
++    pub(in crate::dqn) fn frozen_inputs(
++        steps: &[crate::dqn::PreparedBatch],
++        device: &Device,
++    ) -> Result<Option<Tensor<2>>, Error> {
++        use crate::_cube::Import;
++        use burn::backend::{Cuda, DType};
++        if steps.len() < 2 {
++            return Ok(None);
++        }
++        let mut parts = Vec::new();
++        let mut rows = 0usize;
++        for step in steps {
++            let batch = step.data.single().ok_or(Error::Dimensions)?;
++            let Some(next) = &batch.successors else {
++                continue;
++            };
++            let [m, width] = next.next.dims();
++            let Some(end) = rows.checked_add(m) else {
++                return Ok(None);
++            };
++            if !matches!(count::<f32>(end, width), Ok(len) if len <= u32::MAX as usize / size_of::<f32>())
++                || next.next.is_autodiff()
++                || next.next.dtype() != DType::F32
++                || next.next.device() != *device
++            {
++                return Ok(None);
++            }
++            parts.push((rows..end, &next.next));
++            rows = end;
++        }
++        if parts.len() < 2 {
++            return Ok(None);
++        }
++        let width = parts[0].1.dims()[1];
++        let mut block = Tensor::<2>::empty([rows, width], (device, DType::F32));
++        for (range, part) in parts {
++            block = block.slice_assign([range, 0..width], part.clone());
++            let raw = block
++                .clone()
++                .try_into_primitive::<Cuda>()
++                .map_err(|_| Error::Cuda("projecting target rows"))?;
++            let raw = Cuda::eager(raw).ok_or(Error::Cuda("reading target rows"))?;
++            raw.client
++                .check([&raw.handle])
++                .map_err(|_| Error::Cuda("preparing target rows"))?;
++        }
++        Ok(Some(block))
++    }
++
++    #[allow(clippy::too_many_arguments)]
++    pub(in crate::dqn) fn frozen_loss(
++        &self,
++        online: &crate::Mlp,
++        target: Target<'_, crate::Mlp>,
++        joint: Option<&Tensor<2>>,
++        inputs: &Tensor<2>,
++        (step, interval): (usize, usize),
++        cache: &mut Option<(Tensor<2>, usize)>,
++    ) -> Result<Tensor<1>, Error> {
++        let (frozen, copied) = match &target {
++            Target::Independent(frozen) => (*frozen, false),
++            Target::Synchronized(frozen) => (*frozen, true),
++        };
++        if (step == 0 || copied) != step.is_multiple_of(interval) {
++            return Err(Error::Output);
++        }
++        if step == 0 || copied {
++            *cache = Some((forward(frozen, inputs.clone())?, 0));
++        }
++        let Some(live) = &self.successors else {
++            return self.loss(online, Some(target), None);
++        };
++        let (table, begin) = cache.as_mut().ok_or(Error::Output)?;
++        let rows = live.next.dims()[0];
++        let end = begin.checked_add(rows).ok_or(Error::Dimensions)?;
++        if end > table.dims()[0] {
++            return Err(Error::Dimensions);
++        }
++        let values = table.clone().narrow(0, *begin, rows);
++        *begin = end;
++        if let Some(all) = joint {
++            return self.joint_value(online, target, all, Some(values));
++        }
++        let shared = (copied && live.selector == Rule::Double).then(|| values.clone());
++        let targets = live.readout(&self.base, values, || match (live.selector, shared) {
++            (Rule::Dqn, _) => Ok(None),
++            (Rule::Double, Some(scores)) => Ok(Some(scores)),
++            (Rule::Double, None) => forward(&online.valid(), live.next.clone()).map(Some),
++        })?;
++        self.actions.loss(online, targets, None)
++    }
++
+     // Only fixed recordings own these inputs. Never join rows for a
+     // score-independent rule, even if the learner uses Double DQN.
+     pub(in crate::dqn) fn joint_rows(&self, device: &Device) -> Result<Option<Tensor<2>>, Error> {
+@@ -61,6 +154,16 @@ impl Batch {
+         online: &crate::Mlp,
+         target: Target<'_, crate::Mlp>,
+         all: &Tensor<2>,
++    ) -> Result<Tensor<1>, Error> {
++        self.joint_value(online, target, all, None)
++    }
++
++    fn joint_value(
++        &self,
++        online: &crate::Mlp,
++        target: Target<'_, crate::Mlp>,
++        all: &Tensor<2>,
++        frozen_scores: Option<Tensor<2>>,
+     ) -> Result<Tensor<1>, Error> {
+         let [n, _] = self.actions.current.dims();
+         if let Target::Independent(frozen) = &target
+@@ -80,7 +183,10 @@ impl Batch {
+             {
+                 return Err(Error::Output);
+             }
+-            let values = forward(*frozen, live.next.clone())?;
++            let values = match frozen_scores {
++                Some(values) => values,
++                None => forward(*frozen, live.next.clone())?,
++            };
+             let targets = live.readout(&self.base, values, || {
+                 super::super::_root::Selection::suffix(selector, n)
+             })?;

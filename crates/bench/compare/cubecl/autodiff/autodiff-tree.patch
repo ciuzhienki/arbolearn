@@ -1,0 +1,206 @@
+--- a/src/checkpoint/builder.rs
++++ b/src/checkpoint/builder.rs
+@@ -76,6 +76,13 @@
+ }
+ 
+ impl CheckpointerBuilder {
++    pub(crate) fn needs_node_tree(&self) -> bool {
++        self.explicit_actions
++            .iter()
++            .chain(&self.backup_actions)
++            .any(|action| matches!(action, CheckpointingAction::Recompute { .. }))
++    }
++
+     pub(crate) fn checkpoint<B: Backend>(
+         &mut self,
+         tensor: &AutodiffTensor<B>,
+--- a/src/runtime/server.rs
++++ b/src/runtime/server.rs
+@@ -122,6 +122,15 @@
+         });
+     }
+ 
++    // Only the builders consumed by this backward pass can request recomputation.
++    // Other live branches keep their actions for a later pass.
++    fn needs_node_tree(&self, nodes: &[NodeId]) -> bool {
++        nodes
++            .iter()
++            .filter_map(|id| self.actions_builder.get(id))
++            .any(CheckpointerBuilder::needs_node_tree)
++    }
++
+     fn build_tape(
+         &mut self,
+         nodes: &[NodeId],
+@@ -133,6 +142,7 @@
+             .collect::<Vec<_>>();
+ 
+         let mut builder = CheckpointerBuilder::default();
++        let needs_tree = self.needs_node_tree(nodes);
+         let mut tree = HashMap::default();
+ 
+         #[cfg(feature = "std")]
+@@ -165,18 +175,16 @@
+             }
+ 
+             if let Some(steps) = tape.get_mut(depth) {
+-                let parents = step
+-                    .parents()
+-                    .iter()
+-                    .map(|p| {
+-                        #[cfg(feature = "std")]
+-                        {
+-                            *n_required_map.entry(p.id).or_insert(0) += 1;
+-                        }
+-                        p.id
+-                    })
+-                    .filter(|s| *s != id);
+-                tree.insert(id, parents.collect());
++                let parents = step.parents();
++                // Gradient synchronization counts every parent occurrence, including self-edges.
++                #[cfg(feature = "std")]
++                for parent in parents {
++                    *n_required_map.entry(parent.id).or_insert(0) += 1;
++                }
++                if needs_tree {
++                    let ids = parents.iter().map(|p| p.id).filter(|p| *p != id);
++                    tree.insert(id, ids.collect());
++                }
+                 steps.push(step);
+             }
+ 
+@@ -222,3 +230,134 @@
+         self.memory_management.maybe_useful()
+     }
+ }
++
++#[cfg(all(test, feature = "std"))]
++mod tree_tests {
++    use super::*;
++    use crate::{
++        checkpoint::{
++            builder::CheckpointingAction, retro_forward::RetroForward, state::BackwardStates,
++        },
++        graph::{Parent, Step},
++    };
++    use burn_backend::distributed::{DistributedParamId, DistributedParams};
++    use burn_std::sync::Arc;
++    use core::any::TypeId;
++
++    #[derive(Debug)]
++    struct TestStep {
++        depth: usize,
++        parents: Vec<Parent>,
++    }
++
++    impl Step for TestStep {
++        fn step(self: Box<Self>, _: &mut Gradients, _: &mut Checkpointer) {
++            panic!("building the tape must not run backward steps");
++        }
++
++        fn depth(&self) -> usize {
++            self.depth
++        }
++
++        fn parents(&self) -> &[Parent] {
++            &self.parents
++        }
++
++        fn distributed_params(&self) -> Option<DistributedParams> {
++            (self.depth == 0).then(|| DistributedParams {
++                param_id: DistributedParamId::from(1),
++            })
++        }
++
++        fn distributed_backend(&self) -> Option<TypeId> {
++            (self.depth == 0).then(TypeId::of::<()>)
++        }
++    }
++
++    fn register(
++        server: &mut AutodiffServer,
++        inputs: &[NodeId],
++        actions: CheckpointerBuilder,
++    ) -> NodeId {
++        let id = NodeId::new();
++        let mut depth = 0usize;
++        let mut parents = Vec::new();
++        for input in inputs {
++            let order = server.steps[input].depth();
++            depth = depth.max(order + 1);
++            parents.push(Parent::new(*input, order == 0));
++        }
++        let step = TestStep { depth, parents };
++        server.register(NodeRefCount::new(id), Box::new(step), actions);
++        id
++    }
++
++    fn saved(node_id: NodeId) -> CheckpointingAction {
++        CheckpointingAction::Computed {
++            node_id,
++            state_content: Box::new(21i32),
++        }
++    }
++
++    #[derive(Debug)]
++    struct Double(NodeId);
++
++    impl RetroForward for Double {
++        fn forward(&self, states: &mut BackwardStates, out: NodeId) {
++            let a = states.get_state::<i32>(&self.0);
++            let b = states.get_state::<i32>(&self.0);
++            states.save(out, a + b);
++        }
++    }
++
++    #[test]
++    fn saved_tape_leaves_an_independent_recompute_branch_intact() {
++        let mut server = AutodiffServer::default();
++        let x = register(&mut server, &[], CheckpointerBuilder::default());
++        let saved_twice = CheckpointerBuilder::new(vec![saved(x), saved(x)], vec![]);
++        let loss = register(&mut server, &[x, x], saved_twice);
++
++        let (other, twice, later) = std::thread::spawn(|| {
++            let mut other = AutodiffServer::default();
++            let y = register(&mut other, &[], CheckpointerBuilder::default());
++            let backup = CheckpointerBuilder::new(vec![], vec![saved(y)]);
++            let twice = register(&mut other, &[y, y], backup);
++            let action = CheckpointingAction::Recompute {
++                node_id: twice,
++                retro_forward: Arc::new(Double(y)),
++            };
++            let explicit = CheckpointerBuilder::new(vec![action], vec![]);
++            let later = register(&mut other, &[twice], explicit);
++            (other, twice, later)
++        })
++        .join()
++        .unwrap();
++        server.extend(other);
++
++        let nodes = GraphTraversal.collect_steps(loss, &server.steps).unwrap();
++        assert!(!server.needs_node_tree(&nodes));
++        let mut tape = server.build_tape(&nodes, TypeId::of::<()>());
++        assert_eq!(tape.distributed.unwrap().n_required_map[&x], 2);
++        for _ in 0..2 {
++            assert_eq!(tape.checkpointer.retrieve_node_output::<i32>(x), 21);
++        }
++        assert!(tape.checkpointer.is_empty());
++
++        let nodes = GraphTraversal.collect_steps(later, &server.steps).unwrap();
++        assert!(server.needs_node_tree(&nodes));
++        let mut tape = server.build_tape(&nodes, TypeId::of::<()>());
++        assert_eq!(tape.checkpointer.retrieve_node_output::<i32>(twice), 42);
++        assert!(tape.checkpointer.is_empty());
++    }
++
++    #[test]
++    #[should_panic(expected = "Distributed backward requires all distributed parameters")]
++    fn a_tape_without_actions_still_rejects_an_incompatible_backend() {
++        let mut server = AutodiffServer::default();
++        let x = register(&mut server, &[], CheckpointerBuilder::default());
++        let loss = register(&mut server, &[x], CheckpointerBuilder::default());
++        let nodes = GraphTraversal.collect_steps(loss, &server.steps).unwrap();
++        assert!(!server.needs_node_tree(&nodes));
++        server.build_tape(&nodes, TypeId::of::<u8>());
++    }
++}

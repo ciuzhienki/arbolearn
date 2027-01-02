@@ -1,0 +1,19 @@
+--- a/device/src/nn/affine/host.rs
++++ b/device/src/nn/affine/host.rs
+@@ -24,5 +24,9 @@
+         1 => narrow::<1>(w, x, out),
+         2 => narrow::<2>(w, x, out),
++        3 => narrow::<3>(w, x, out),
+         4 => narrow::<4>(w, x, out),
++        5 => narrow::<5>(w, x, out),
++        6 => narrow::<6>(w, x, out),
++        7 => narrow::<7>(w, x, out),
+         8 => narrow::<8>(w, x, out),
+         _ => rows(w, x, out),
+@@ -84,5 +88,5 @@
+ fn every_projection_preserves_the_scalar_addition_order() {
+     for inputs in 1..=19 {
+-        for outputs in [1, 2, 3, 4, 5, 8, 11, 16, 31, 32, 33, 64, 129] {
++        for outputs in [1, 2, 3, 4, 5, 6, 7, 8, 11, 16, 31, 32, 33, 64, 129] {
+             let stride = outputs + 1;
+             let base = 5;

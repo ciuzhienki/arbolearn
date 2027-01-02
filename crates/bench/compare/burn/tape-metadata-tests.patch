@@ -1,0 +1,137 @@
+--- a/src/runtime/server.rs
++++ b/src/runtime/server.rs
+@@ -222,3 +222,134 @@
+         self.memory_management.maybe_useful()
+     }
+ }
++
++#[cfg(all(test, feature = "std"))]
++mod tape_metadata {
++    use super::*;
++    use crate::{
++        checkpoint::{
++            builder::CheckpointingAction, retro_forward::RetroForward, state::BackwardStates,
++        },
++        graph::{Parent, Step},
++    };
++    use burn_backend::distributed::{DistributedParamId, DistributedParams};
++    use burn_std::sync::Arc;
++    use core::any::TypeId;
++
++    #[derive(Debug)]
++    struct Stub(usize, Vec<Parent>);
++
++    impl Step for Stub {
++        fn step(self: Box<Self>, _: &mut Gradients, _: &mut Checkpointer) {
++            panic!("a tape builder should not execute steps");
++        }
++        fn depth(&self) -> usize {
++            self.0
++        }
++        fn parents(&self) -> &[Parent] {
++            &self.1
++        }
++        fn distributed_params(&self) -> Option<DistributedParams> {
++            (self.0 == 0).then(|| DistributedParams {
++                param_id: DistributedParamId::from(7),
++            })
++        }
++        fn distributed_backend(&self) -> Option<TypeId> {
++            (self.0 == 0).then(TypeId::of::<()>)
++        }
++    }
++
++    #[derive(Debug)]
++    struct Increment(NodeId);
++    impl RetroForward for Increment {
++        fn forward(&self, states: &mut BackwardStates, out: NodeId) {
++            let value = states.get_state::<u32>(&self.0);
++            states.save(out, value + 1);
++        }
++    }
++
++    fn value(id: NodeId, raw: u32) -> CheckpointingAction {
++        CheckpointingAction::Computed {
++            node_id: id,
++            state_content: Box::new(raw),
++        }
++    }
++
++    fn pair() -> (AutodiffServer, NodeId, NodeId) {
++        let [a, b] = core::array::from_fn(|_| NodeId::new());
++        let mut server = AutodiffServer::default();
++        server.register(
++            NodeRefCount::new(a),
++            Box::new(Stub(0, vec![])),
++            CheckpointerBuilder::default(),
++        );
++        server.register(
++            NodeRefCount::new(b),
++            Box::new(Stub(1, vec![Parent::new(a, true); 2])),
++            CheckpointerBuilder::new(vec![value(a, 31), value(a, 42)], vec![value(a, 55)]),
++        );
++        (server, a, b)
++    }
++
++    #[test]
++    fn computed_duplicates_still_use_the_first_value_and_count_every_reference() {
++        for sync in [false, true] {
++            let (mut server, a, b) = pair();
++            let nodes = GraphTraversal.collect_steps(b, &server.steps).unwrap();
++            let mut result = server.build_tape(&nodes, TypeId::of::<()>(), sync);
++            assert_eq!(result.distributed.is_some(), sync);
++            if let Some(context) = result.distributed {
++                assert_eq!(
++                    context.distributed_params[&a].param_id,
++                    DistributedParamId::from(7)
++                );
++                assert_eq!(context.n_required_map[&a], 2);
++            }
++            for _ in 0..2 {
++                assert_eq!(result.checkpointer.retrieve_node_output::<u32>(a), 31);
++            }
++            assert!(result.checkpointer.is_empty());
++        }
++    }
++
++    #[test]
++    fn a_merged_recompute_action_can_still_reach_a_backup() {
++        let [a, b, c] = core::array::from_fn(|_| NodeId::new());
++        let mut first = AutodiffServer::default();
++        let mut other = AutodiffServer::default();
++        first.register(
++            NodeRefCount::new(a),
++            Box::new(Stub(0, vec![])),
++            CheckpointerBuilder::default(),
++        );
++        first.register(
++            NodeRefCount::new(b),
++            Box::new(Stub(1, vec![Parent::new(a, true)])),
++            CheckpointerBuilder::new(vec![], vec![value(a, 41)]),
++        );
++        other.register(
++            NodeRefCount::new(c),
++            Box::new(Stub(2, vec![Parent::new(b, false)])),
++            CheckpointerBuilder::new(
++                vec![CheckpointingAction::Recompute {
++                    node_id: b,
++                    retro_forward: Arc::new(Increment(a)),
++                }],
++                vec![],
++            ),
++        );
++        first.extend(other);
++        let nodes = GraphTraversal.collect_steps(c, &first.steps).unwrap();
++        let mut result = first.build_tape(&nodes, TypeId::of::<()>(), false);
++        assert_eq!(result.checkpointer.retrieve_node_output::<u32>(b), 42);
++        assert!(result.checkpointer.is_empty());
++    }
++
++    #[test]
++    #[should_panic(expected = "Distributed backward requires all distributed parameters")]
++    fn standard_backward_still_rejects_a_mixed_backend_parameter() {
++        let (mut server, _, b) = pair();
++        let nodes = GraphTraversal.collect_steps(b, &server.steps).unwrap();
++        server.build_tape(&nodes, TypeId::of::<u8>(), false);
++    }
++}

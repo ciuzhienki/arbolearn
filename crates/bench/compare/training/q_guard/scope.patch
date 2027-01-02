@@ -1,0 +1,245 @@
+--- a/burn/bench/q_control/gate.rs
++++ b/burn/bench/q_control/gate.rs
+@@ -119,6 +119,230 @@
+     Ok(result)
+ }
+
++// Optional offline experiment. Reconsider the continuation after accepting
++// the restricted policy, while keeping the candidate set and model fixed.
++pub(super) mod scope {
++    use super::*;
++
++    struct Stage<'a> {
++        model: &'a Mdp,
++        legal: &'a [Vec<usize>],
++        gamma: f64,
++        horizon: usize,
++    }
++
++    type Choices = [(&'static str, Policy); 7];
++
++    impl Stage<'_> {
++        fn evaluate(&self, policy: &Policy, steps: usize) -> Result<Vec<f64>> {
++            Ok(self.model.evaluate_policy(policy, self.gamma, steps)?)
++        }
++
++        fn screen(&self, old: &Policy, new: &Policy, leaf: &[f64]) -> Result<Policy> {
++            let gains = old
++                .iter()
++                .zip(new)
++                .enumerate()
++                .map(|(s, (a, b))| match (*a, *b) {
++                    (Some(x), Some(y)) if x != y => {
++                        Ok(self.model.action_value(s, y, self.gamma, leaf)?
++                            - self.model.action_value(s, x, self.gamma, leaf)?)
++                    }
++                    _ => Ok(0.),
++                })
++                .collect::<Result<Vec<_>>>()?;
++            guarded(old, new, &gains, &gains)
++        }
++
++        fn expand(&self, incumbent: &Policy, leaf: &[f64]) -> Result<(Policy, Policy)> {
++            let mut first = Vec::with_capacity(self.legal.len());
++            let mut keep = Vec::with_capacity(self.legal.len());
++            let mut rng = Rng::new(0);
++            for (s, (mask, &current)) in self.legal.iter().zip(incumbent).enumerate() {
++                if mask.is_empty() {
++                    first.push(None);
++                    keep.push(None);
++                    continue;
++                }
++                let scores = mask
++                    .iter()
++                    .map(|&a| self.model.action_value(s, a, self.gamma, leaf))
++                    .collect::<std::result::Result<Vec<_>, _>>()?;
++                let obs = Discrete::new(s, mask.as_slice());
++                let best = obs.choose_with(&scores, Rule::Argmax, &mut rng)?.action;
++                let fixed = current.ok_or("missing committed action")?;
++                let tie = self.model.action_value(s, fixed, self.gamma, leaf)?
++                    == self.model.action_value(s, best, self.gamma, leaf)?;
++                first.push(Some(best));
++                keep.push(Some(if tie { fixed } else { best }));
++            }
++            Ok((first, keep))
++        }
++
++        fn choose(&self, direct: &Policy, search: &Policy) -> Result<Choices> {
++            let steps = self.horizon.checked_sub(1).ok_or("empty horizon")?;
++            let old = self.evaluate(direct, steps)?;
++            let commit = self.screen(direct, search, &old)?;
++            let (frozen_first, frozen) = self.expand(&commit, &old)?;
++            let current = self.evaluate(&commit, steps)?;
++            let (fresh_first, fresh) = self.expand(&commit, &current)?;
++            let veto = self.screen(&commit, &frozen, &current)?;
++            // A stationary policy acts again on the next visit. A one-step
++            // advantage at a fixed horizon alone cannot certify its return.
++            let reference = self.evaluate(&commit, self.horizon)?;
++            let proposal = self.evaluate(&fresh, self.horizon)?;
++            let checked = if proposal.iter().zip(&reference).all(|(x, y)| x >= y) {
++                fresh.clone()
++            } else {
++                commit.clone()
++            };
++            Ok([
++                ("commit", commit),
++                ("frozen", frozen),
++                ("fresh", fresh),
++                ("veto", veto),
++                ("checked", checked),
++                ("frozen_first", frozen_first),
++                ("fresh_first", fresh_first),
++            ])
++        }
++
++        fn report(&self, data: &Problem, choices: Choices) -> Result<Value> {
++            let [(_, commit), ..] = &choices;
++            let baseline = self.evaluate(commit, self.horizon)?;
++            let mut output = Map::new();
++            for (name, policy) in choices {
++                let predicted = self.evaluate(&policy, self.horizon)?;
++                let minimum = predicted
++                    .iter()
++                    .zip(&baseline)
++                    .map(|(x, y)| x - y)
++                    .reduce(f64::min)
++                    .ok_or("empty model")?;
++                let truth = data
++                    .model
++                    .evaluate_policy(&policy, data.spec.gamma, self.horizon)?;
++                let start = truth.get(data.model.start()).ok_or("missing reset state")?;
++                let mut mean = 0.;
++                for &s in &data.live {
++                    mean += truth.get(s).ok_or("missing live state")?;
++                }
++                mean /= data.live.len() as f64;
++                output.insert(
++                    name.into(),
++                    json!({"policy":policy,"mean":mean,"start":start,"minimum":minimum}),
++                );
++            }
++            Ok(Value::Object(output))
++        }
++    }
++
++    pub(in super::super) fn checkpoint(
++        data: &Problem,
++        validation: &Problem,
++        q: &[Vec<f64>],
++        steps: usize,
++    ) -> Result<Value> {
++        let models = fit(data, validation, steps)?;
++        let [(_, direct), (_, search), ..] = decide(&data.legal, q, &models)?;
++        let d = Stage {
++            model: &models.full,
++            legal: &data.legal,
++            gamma: 1.,
++            horizon: HORIZON,
++        };
++        let p = Stage {
++            model: &models.pooled,
++            ..d
++        };
++        let original = d.choose(&direct, &search)?;
++        let pooled = p.choose(&direct, &search)?;
++        // Both empirical arms are sealed before the diagnostic oracle runs.
++        let t = Stage {
++            model: &data.model,
++            gamma: data.spec.gamma,
++            ..d
++        };
++        let oracle = t.choose(&direct, &search)?;
++        Ok(json!({
++            "steps":steps,"direct":direct,"search":search,
++            "original":d.report(data,original)?,
++            "pooled":p.report(data,pooled)?,
++            "oracle":t.report(data,oracle)?
++        }))
++    }
++
++    #[cfg(test)]
++    mod tests {
++        use super::*;
++        use arbolearn::rl::mdp::Branch;
++
++        #[test]
++        fn cash_now_loses_to_the_new_continuation() -> Result<()> {
++            let end = |r| vec![Branch::new(1., 2, r)];
++            let model = Mdp::new(
++                0,
++                vec![
++                    vec![end(0.), vec![Branch::new(1., 1, 1.)], end(2.)],
++                    vec![end(0.), end(10.), vec![]],
++                    vec![vec![], vec![], vec![]],
++                ],
++            )?;
++            let stage = Stage {
++                model: &model,
++                legal: &[vec![0, 1, 2], vec![0, 1], vec![]],
++                gamma: 0.95,
++                horizon: 2,
++            };
++            let direct = vec![Some(0), Some(0), None];
++            let search = vec![Some(1), Some(1), None];
++            let [
++                (_, commit),
++                (_, frozen),
++                (_, fresh),
++                (_, veto),
++                (_, checked),
++                ..,
++            ] = stage.choose(&direct, &search)?;
++            assert_eq!(commit, search);
++            assert_eq!(stage.evaluate(&commit, 2)?, vec![10.5, 10., 0.]);
++            assert_eq!(stage.evaluate(&frozen, 2)?, vec![2., 10., 0.]);
++            assert_eq!(fresh, commit);
++            assert_eq!(veto, commit);
++            assert_eq!(checked, commit);
++            Ok(())
++        }
++
++        #[test]
++        fn repeating_a_profitable_wait_can_miss_the_deadline() -> Result<()> {
++            let model = Mdp::new(
++                0,
++                vec![
++                    vec![vec![Branch::new(1., 1, 1.)], vec![Branch::new(1., 0, 0.1)]],
++                    vec![vec![], vec![]],
++                ],
++            )?;
++            let stage = Stage {
++                model: &model,
++                legal: &[vec![0, 1], vec![]],
++                gamma: 0.95,
++                horizon: 2,
++            };
++            let cash = vec![Some(0), None];
++            let [(_, commit), _, (_, fresh), _, (_, checked), ..] = stage.choose(&cash, &cash)?;
++            assert_eq!(commit, cash);
++            assert_eq!(fresh, vec![Some(1), None]);
++            let [v, _]: [f64; 2] = stage
++                .evaluate(&fresh, 2)?
++                .try_into()
++                .map_err(|_| "missing state")?;
++            assert!((v - 0.195).abs() < 1e-12);
++            assert_eq!(checked, cash);
++            Ok(())
++        }
++    }
++}
++
+ fn decide(
+     legal: &[Vec<usize>],
+     network: &[Vec<f64>],
+--- a/burn/bench/q_control/study.rs
++++ b/burn/bench/q_control/study.rs
+@@ -230,6 +230,9 @@
+         learner.fit_prepared(batches.get(begin..end).ok_or("missing study batches")?)?;
+         let q = learner.policy(Rule::Argmax).values(&refs)?;
+         checkpoints.push(match validation {
++            Some(other) if std::env::var_os("MCTS_GUARD_SCOPE").is_some() => {
++                gate::scope::checkpoint(data, other, &q, end)?
++            }
+             Some(other) => gate::checkpoint(data, other, &q, end)?,
+             None => checkpoint(data, &baseline, &q, end)?,
+         });

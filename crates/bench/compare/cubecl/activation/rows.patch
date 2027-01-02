@@ -1,0 +1,20 @@
+--- a/src/ops/activation.rs
++++ b/src/ops/activation.rs
+@@ -22,6 +22,10 @@
+     }
+
+     fn relu_backward(output: CubeTensor, grad: CubeTensor) -> CubeTensor {
++        // A tiled binding's physical axes need not match its logical axes.
++        // Both the binary and the mask kernels require rows.
++        let output = kernel::untile(output);
++        let grad = kernel::untile(grad);
+         // The binary kernel binds both buffers with a single element type.
+         // Keep the mask path for mixed precision and broadcasted gradients.
+         if output.dtype != grad.dtype
+@@ -34,5 +38,5 @@
+             return masked(output, grad);
+         }
+-        kernel::launch_binop_float::<ReluBackwardOp>(kernel::untile(output), kernel::untile(grad))
++        kernel::launch_binop_float::<ReluBackwardOp>(output, grad)
+     }
+ }

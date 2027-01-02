@@ -1,0 +1,43 @@
+# Can a Sampled Root Reuse Shared Futures after an Elimination?
+
+[Storage](../coalesce/README.md) had eight equally sampled actions and a fixed horizon. Test complete reuse on two existing [native grid environments](../../../../../envs/src/grid.rs) with four primitive actions, early termination, and a genuine elimination. A successful screen supports a simulator optimization on that task only. Leave the public interface and default search unchanged.
+
+## Trials
+
+Use `CliffWalking::slippery` with a horizon of 200 and `FrozenLake::default` with its horizon of 100. At a cliff fall the episode continues from the start. Reaching the goal or falling in a lake hole ends the episode. Count these events separately. Keep the terminal state, the reward sum without discount, total steps, first failure time, all failure times, goal status, visits to the initial cell after a step, and the final environment random stream. Natural termination takes precedence on the last transition. The cliff identifies falls by the reward of −100. The lake identifies a hole by a terminal observation away from the goal.
+
+Follow the [tabular example](../../../../../envs/examples/standard.rs) for a single fixed continuation in each task. Use 60,000 cliff steps and 150,000 lake steps. Use the slippery cliff here. Start the runner at seed 731 on the cliff and 739 on the lake. Use exploration 0.15, discount 0.98, and learning rate `0.35 / (1 + 20 i / steps)` for zero-based i. Freeze the first maximum in action order at each cell before searching. Record both action tables. Both architectures train independently and must agree on these actions before running any validation query. The planner cannot call `model` or inspect transition probabilities. Learning costs are common to all executors.
+
+Use independent blocks conditional on these frozen controllers. Start a fresh random walk per task and block, with a uniform number of steps from zero through 31. Reset on termination and use the live snapshot. The horizon starts afresh there. Generate independent keys for roots, world streams, negative controls, and timing order from the [committed salts](../../../../measurements/samples.md) (`commitments.json`). Pair budgets within each task and block. The first four common draws overlap across budgets. A real execution requires a new stream unavailable during planning. These are fresh random draws on known tasks. Sample no validation input before the development decision.
+
+## Schedule
+
+Run [HalvingRoot](../../../../../../src/sampled/_schedule/halving/batch.rs) on actions 0 to 3 with two initial rounds and two finalists. A budget of 32 episodes gives four per action and then eight more per survivor. At 129 the first phase gives 16 each. The second phase gives 33 and 32. The last draw belongs to its requested slot alone. Use the original slot, `first`, and `scenario_seeds()` of each pending request. Check alignment of every common draw. Start a fresh `Rng` from its actual seed. Submit all returns in request order. Keep all visits, original means, retained means, paired estimates, probabilities, and the best paired slot. Preserve cutoff ties and the partial correction.
+
+Compare three executions on the identical schedule.
+
+- Plain completes each requested trajectory separately.
+- Wave advances the requested trajectories one depth at a time without merging.
+- Join advances as Wave and shares all remaining transitions after an exact match. Finish every requested result. Never omit a common shift or treat a match as a fresh observation.
+
+Only compare live lanes in one scenario at equal depth with the same task, snapshot, controller version, and remaining horizon. Match position and all four words of the environment stream. The immutable map and the current cell determine the environment state here. The directions follow the native order relative to each requested action. A quantile at a probability boundary can consume additional words. Equality of the initial seed alone does not certify later equality. The fixed policy uses no draws or memory. The native environments support exact cloning. This reasoning does not cover a remote black box. These conditions make the remaining primitive events identical by induction. Keep each distinct prefix. The integer sums fit exactly in binary64. Never apply the rule to partial observations, different policies, mismatched chance order, or stateful rewards without a complete key.
+
+For a negative control run eight separate four-arm batches per task and block with a distinct generator seed for every trajectory. Verify no merges and report the overhead. Run outside the paired schedule. Never submit independent rows to paired estimation.
+
+## Costs and Checks
+
+Measure the complete root from initialization through final paired selection. Include request preparation, cloning, simulation, grouping, all evidence, and final estimates. Exclude training, snapshot construction, serialization, and checks between executions. Measure the negative control over its eight batches. Run one correctness pass and five timed passes per method, shuffling timed method order and job order. Compare the full episode records and library outcomes on every pass. Report actual environment steps, calls to the frozen controller, logical episodes, incidence and repetition of failures, lengths, starts revisited, goals, timeouts, active lanes, and merged steps. Separate logical counts from physical work. Charge every pass and report training, walks, and independent replay separately. No GPU, calibration, or additional model calls.
+
+Use a descriptive lower bound on steps. Within each shared draw group trajectories by their length L, terminal flag, last cell, and final stream. A merger forces all four to agree. For a group of size m, pay m distinct first steps and at least L − 1 more. Sum over groups. Equal endpoints do not imply an earlier meeting. Never feed this bound to the planner or the screen.
+
+Report risk on the initial equal allocation, and separately on each arm's pooled episodes for the audit. Arms share scenarios, so their counts are dependent. Report mean first failure step conditional on failure, with the first transition at one. An arm earns extra visits by surviving. Its pooled rates therefore describe the executed sample and cannot estimate its risk under a fixed number of visits.
+
+The training charge is the completed loop count. Independently reconstruct every planning trajectory with integer probability thresholds, seeded stream advancement, and the stored action table. Check request coverage, survivors, the correction for the unmatched draw, all score bits, risk evidence, and unique step counts. Any mismatch invalidates the screen. Check the source and worker digests. Build directly with the pinned compiler options. Include Cargo metadata for provenance even though the build invokes only the compiler and linker. Preserve diagnostics on interruption. Issue a single permit per freeze and stage in the controlling checkout, independently of the record directory. The collector consumes it before starting the worker. A failure after that point, including an external interruption, closes the attempt. A new measurement requires a new freeze and new salts. Reproduction gets no permit or timing claim. These local checks cannot establish external custody.
+
+## Acceptance
+
+Use 16 x86-64 development blocks. Open 96 new AArch64 blocks only if all checks pass and at least one task saves at least 10% of aggregate transitions at both budgets. Analyze all four task and budget cells if opened. Use a single execution thread. Fall back to a local validation worker only if the remote setup is unavailable before opening. Record the reason in the archive. Never divide times between machines or stages.
+
+Within each validation block and cell record the fraction of Plain transitions saved by Join and ratios of Join time to Plain and to Wave. Use each executor's median of five warm times. For each of the 12 quantities report the median and an order statistic interval. Take the largest k with `480 Σᵏᵢ₌₀ binom(96,i) ≤ 2⁹⁶` and use ranks k + 1 and 96 − k. The task recommendation requires both budgets in that task to pass. The 24 tail errors sum to at most 0.05 under independent blocks. Load may correlate timings, so timing intervals are conditional diagnostics.
+
+Require at least 20% savings at the lower bound and both time ratios below 0.90 at the upper bounds. Report aggregate time ratios and negative controls descriptively. Stop on failure without tuning this executor on either panel. Evidence equality cannot establish a safety or policy gain.

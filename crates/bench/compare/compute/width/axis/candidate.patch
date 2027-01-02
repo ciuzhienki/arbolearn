@@ -1,0 +1,140 @@
+--- a/src/search.rs
++++ b/src/search.rs
+@@ -181,6 +181,7 @@
+     config: Config,
+     /// The sum of the squared differences between the evaluation of a node and that of its parent, and their number, from which [`Transform::Standardized`] estimates the noise of one evaluation.
+     noise: _backup::Residuals,
++    noise_others: Box<[_backup::Residuals]>,
+     rng: Rng,
+     root_state: G,
+     /// Order for comparing legal action sets and looking up exclusions when the caller supplies one.
+@@ -323,6 +324,7 @@
+             root_support: 0,
+             root_uniform: false,
+             noise: _backup::Residuals::default(),
++            noise_others: Box::default(),
+             #[cfg(test)]
+             chance_rule: _chance::ChanceRule::default(),
+             #[cfg(test)]
+--- a/src/search/_backup.rs
++++ b/src/search/_backup.rs
+@@ -218,6 +218,17 @@
+         self.check_budget();
+     }
+ 
++    #[inline]
++    pub(super) fn residuals(&self, player: u8) -> Residuals {
++        if player == 0 || self.noise_others.is_empty() {
++            return self.noise;
++        }
++        self.noise_others
++            .get(usize::from(player - 1))
++            .copied()
++            .unwrap_or(self.noise)
++    }
++
+     fn record_noise(&mut self, steps: &[(u32, u32)], value: G::Utility) {
+         // The difference from the evaluation of the nearest decision node above, for its player, measures the noise of the evaluator; chance nodes are passed over, since their player means nothing and most have no evaluation of their own.
+         // With rewards the evaluation is seen from that node through the rewards and discounts of the edges between them.
+@@ -235,8 +246,19 @@
+                     }
+                 }
+             }
+-            self.noise
+-                .observe(seen.of(above.player), above.eval.of(above.player));
++            self.noise.observe(seen.of(0), above.eval.of(0));
++            if G::Utility::PLAYERS > 1
++                && !(G::Utility::PLAYERS == 2 && G::Utility::fixed_sum() == Some(0.))
++            {
++                if self.noise_others.is_empty() {
++                    self.noise_others =
++                        vec![Residuals::default(); usize::from(G::Utility::PLAYERS) - 1]
++                            .into_boxed_slice();
++                }
++                for (p, r) in (1..G::Utility::PLAYERS).zip(&mut self.noise_others) {
++                    r.observe(seen.of(p), above.eval.of(p));
++                }
++            }
+         }
+     }
+ 
+--- a/src/search/_reuse.rs
++++ b/src/search/_reuse.rs
+@@ -20,6 +20,7 @@
+             Statistics::Reset => {
+                 self.store.reset_statistics();
+                 self.noise = super::_backup::Residuals::default();
++                self.noise_others.fill(super::_backup::Residuals::default());
+             }
+             Statistics::Keep => {}
+             Statistics::Extend => {
+--- a/src/search/_root.rs
++++ b/src/search/_root.rs
+@@ -231,7 +231,7 @@
+             return None;
+         }
+         let s = &self.store.stats;
+-        let scale = self.noise.scale(self.max_root_visits()?);
++        let scale = self.residuals(root.player).scale(self.max_root_visits()?);
+         for &edge in &h.survivors {
+             let i = self.store.stat(self.root, edge)?;
+             if *s.visits.get(i)? == 0 {
+--- a/src/search/_root/_ranking.rs
++++ b/src/search/_root/_ranking.rs
+@@ -48,7 +48,7 @@
+             }
+         }
+         let rescale = normalize.then(|| range.rescaler());
+-        Some((self.visit_multiplier(scope, most), move |i| {
++        Some((self.visit_multiplier(scope, most, root.player), move |i| {
+             let q = raw(i)?;
+             Some(rescale.as_ref().map_or(q, |s| s.apply(q)))
+         }))
+--- a/src/search/_route/_values.rs
++++ b/src/search/_route/_values.rs
+@@ -152,14 +152,14 @@
+                 out.q_unvisited = scale.apply(out.q_unvisited);
+             }
+         }
+-        out.scale = self.visit_multiplier(scope, max_visits);
++        out.scale = self.visit_multiplier(scope, max_visits, player);
+     }
+ 
+     #[inline]
+-    pub(in crate::search) fn visit_multiplier(&self, scope: Scope, most: u64) -> f64 {
++    pub(in crate::search) fn visit_multiplier(&self, scope: Scope, most: u64, player: u8) -> f64 {
+         match self.config.transform {
+             Transform::Standardized if scope == Scope::Readout => self.root_readout_scale(most),
+-            Transform::Standardized => self.noise.scale(most),
++            Transform::Standardized => self.residuals(player).scale(most),
+             Transform::Gumbel => self.config.sigma.scale_wide(most),
+         }
+     }
+@@ -170,7 +170,8 @@
+             .config
+             .root_scale_limit
+             .map_or(max_visits, |k| max_visits.min(u64::from(k.get())));
+-        self.noise.scale(n)
++        self.residuals(self.store.node(self.root).map_or(0, |root| root.player))
++            .scale(n)
+     }
+ 
+     /// The prior restricted to the root target. Equal proofs can train together even when the allocator only needed one of them.
+--- a/src/search/_route/_single.rs
++++ b/src/search/_route/_single.rs
+@@ -116,7 +116,14 @@
+                         && self.config.transform == crate::search::Transform::Standardized
+                         && !(at_root && self.root_uniform) =>
+                 {
+-                    if let Some(edge) = self.pair_one(node, info, scale) {
++                    let mover_scale = |n| {
++                        if info.player == 0 || self.noise_others.is_empty() {
++                            scale(n)
++                        } else {
++                            self.residuals(info.player).scale(n)
++                        }
++                    };
++                    if let Some(edge) = self.pair_one(node, info, mover_scale) {
+                         return Some(edge);
+                     }
+                 }

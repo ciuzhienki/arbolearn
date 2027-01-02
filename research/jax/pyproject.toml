@@ -1,0 +1,13 @@
+[project]
+name = "arbolearn-jax"
+version = "0.1.0"
+description = "Independent JAX reference for batched tree search and performance comparisons"
+requires-python = ">=3.12"
+dependencies = ["jax>=0.12.1"]
+
+[build-system]
+requires = ["uv_build>=0.13,<0.14"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-root = ""

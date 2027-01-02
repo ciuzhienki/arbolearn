@@ -1,0 +1,120 @@
+--- a/bench/compare/training/control_jax.py
++++ b/bench/compare/training/control_jax.py
+@@ -27,7 +27,8 @@
+ 
+ 
+ def bootstrap(method, online, target, child, order, reward, discount, restore=None):
+-    # Ties follow legal order. Closed edges must ignore placeholder actions.
++    # Preserve legal list order through ties. A closed edge has discount
++    # zero and its placeholder action must never influence the label.
+     if child.shape[0] == 0:
+         return reward
+     critic = network(target, child)
+@@ -37,7 +38,8 @@
+     scores = payoffs
+     if method == "double":
+         scores = jnp.take_along_axis(network(online, child), slots, axis=1)
+-    # Check every legal payoff. Restore row order before discarding placeholders.
++    # Check all legal candidates, including unchosen payoffs. Discard
++    # placeholder rows only after restoring the original transition order.
+     invalid = legal & ~(jnp.isfinite(payoffs) & jnp.isfinite(scores))
+     selected = jnp.argmax(jnp.where(legal, scores, -jnp.inf), axis=1, keepdims=True)
+     estimate = jnp.take_along_axis(payoffs, selected, axis=1)[:, 0]
+@@ -49,7 +51,12 @@
+ 
+ 
+ def adam_schedule(steps):
+-    """Use f32 integer powers because subtraction amplifies errors in 0.999**n."""
++    """Independent f32 bias corrections using binary integer powers.
++
++    A small change to pow(0.999, n) is amplified by 1 - pow. Generate
++    both factors once during preparation, without using Rust parameters
++    or optimizer state. The timer still includes reading them on device.
++    """
+     if not 0 < steps <= np.iinfo(np.int32).max:
+         raise ValueError("invalid Adam schedule length")
+     exponents = np.arange(1, steps + 1, dtype=np.int32)
+@@ -66,19 +73,31 @@
+     return np.stack((root, scale), axis=-1)
+ 
+ 
+-def adam(rate, *, checked, powi, controls=False):
+-    """Carry Adam across resident groups and report invalid steps in the loss."""
++def updates(spec, *, checked, powi, controls=False):
++    method = spec["method"]
++    rate, sync = spec["rate"], spec["sync"]
++    # Rust accepts u64 periods. Keep unreachable refreshes out of the
++    # traced update so the int32 counter never needs a wider divisor.
++    can_refresh = sync <= spec["steps"]
+     beta1, beta2 = jnp.float32(0.9), jnp.float32(0.999)
+ 
+-    def step(state, value, grads, schedule):
+-        params, first, second, n = state
++    def step(state, batch, *, refresh=None):
++        params, target, first, second, n = state
+         if controls:
+-            lr, scale, eps, _ = schedule
++            batch, (lr, scale, eps, flag) = batch
+         elif powi:
+-            root, scale = schedule
++            batch, (root, scale) = batch
++        x, actions, *fields = batch
++        if method == "returns":
++            (labels,) = fields
++        else:
++            labels = bootstrap(method, params, target, *fields)
++        # Only online Q(s,a) is differentiated. The label is an input.
++        value, grads = jax.value_and_grad(loss)(params, x, actions, labels)
+         if checked:
+-            leaves = jax.tree.leaves(grads)
+-            finite = jnp.stack([jnp.all(jnp.isfinite(g * g)) for g in leaves])
++            # Match Burn's single-precision Adam guard. Communicate invalid
++            # steps through the same loss vector, with no additional barrier.
++            finite = jnp.stack([jnp.all(jnp.isfinite(g * g)) for g in grads])
+             value = jnp.where(jnp.all(finite), value, jnp.nan)
+         n = n + 1
+         first = jax.tree.map(lambda m, g: beta1 * m + (1 - beta1) * g, first, grads)
+@@ -98,34 +117,16 @@
+         )
+         if checked and rate > 1024:
+             # Mirror burn/src/_adam/parameters.rs for risky f32 updates.
+-            leaves = jax.tree.leaves(params)
+-            finite = jnp.stack([jnp.all(jnp.isfinite(p)) for p in leaves])
++            finite = jnp.stack([jnp.all(jnp.isfinite(p)) for p in params])
+             value = jnp.where(jnp.all(finite), value, jnp.nan)
+-        return (params, first, second, n), value
+-
+-    return step
+-
+-
+-def updates(spec, *, checked, powi, controls=False):
+-    method, sync = spec["method"], spec["sync"]
+-    # Unreachable u64 sync periods need no int32 divisor.
+-    can_refresh = sync <= spec["steps"]
+-    update = adam(spec["rate"], checked=checked, powi=powi, controls=controls)
+-
+-    def step(state, batch, *, refresh=None):
+-        params, target, first, second, n = state
+-        batch, schedule = batch if powi else (batch, None)
+-        x, actions, *fields = batch
+-        if method == "returns":
+-            (labels,) = fields
+-        else:
+-            labels = bootstrap(method, params, target, *fields)
+-        value, grads = jax.value_and_grad(loss)(params, x, actions, labels)
+-        state, value = update((params, first, second, n), value, grads, schedule)
+-        params, first, second, n = state
+-        if controls or (refresh is None and can_refresh):
+-            copy = schedule[3] != 0 if controls else n % sync == 0
+-            target = jax.tree.map(lambda w, t: jnp.where(copy, w, t), params, target)
++        if controls:
++            target = jax.tree.map(
++                lambda w, t: jnp.where(flag != 0, w, t), params, target
++            )
++        elif refresh is None and can_refresh:
++            target = jax.tree.map(
++                lambda w, t: jnp.where(n % sync == 0, w, t), params, target
++            )
+         elif refresh:
+             target = params
+         return (params, target, first, second, n), value

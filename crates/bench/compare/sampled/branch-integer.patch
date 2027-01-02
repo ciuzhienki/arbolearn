@@ -1,0 +1,272 @@
+--- a/src/root/_samples/stream.rs
++++ b/src/root/_samples/stream.rs
+@@ -3 +3 @@
+-use super::{Branch, Error, SampleTotal, Utility, finite};
++use super::{Branch, Error, Samples, Utility, Words, finite};
+@@ -6,22 +5,0 @@
+-#[derive(Clone)]
+-enum Coordinates {
+-    Scalar(SampleTotal),
+-    Vector(Box<[SampleTotal]>),
+-}
+-
+-impl Coordinates {
+-    fn as_slice(&self) -> &[SampleTotal] {
+-        match self {
+-            Self::Scalar(x) => std::slice::from_ref(x),
+-            Self::Vector(xs) => xs,
+-        }
+-    }
+-
+-    fn as_mut_slice(&mut self) -> &mut [SampleTotal] {
+-        match self {
+-            Self::Scalar(x) => std::slice::from_mut(x),
+-            Self::Vector(xs) => xs,
+-        }
+-    }
+-}
+-
+@@ -30,5 +8,4 @@
+-/// Keep one accumulator per action. A scalar starts inline. Each player
+-/// moves independently to a 560-byte integer accumulator when a compact
+-/// sum no longer suffices. Storage stays bounded regardless of visit count.
+-/// Use this for incremental or parallel rollouts. For a slice already in
+-/// memory, [`Branch::from_returns`] avoids the heap allocation.
++/// Keep one accumulator per action. Each player uses a fixed 560 bytes
++/// of integer storage, independent of visit count. Use this at a root
++/// when rollouts arrive incrementally or in parallel. For a slice already
++/// in memory, [`Branch::from_returns`] avoids the heap allocation.
+@@ -53 +30 @@
+-    sums: Coordinates,
++    sums: Box<[Samples]>,
+@@ -68,6 +45 @@
+-            sums: match U::PLAYERS {
+-                1 => Coordinates::Scalar(SampleTotal::Repeated(0.)),
+-                n => Coordinates::Vector(
+-                    vec![SampleTotal::Repeated(0.); usize::from(n)].into_boxed_slice(),
+-                ),
+-            },
++            sums: vec![Samples::new(); usize::from(U::PLAYERS)].into_boxed_slice(),
+@@ -108 +80 @@
+-        for (p, sum) in (0..U::PLAYERS).zip(self.sums.as_mut_slice()) {
++        for (p, sum) in (0..U::PLAYERS).zip(&mut self.sums) {
+@@ -110 +82 @@
+-                sum.add(self.count, value.of(p));
++                sum.add(value.of(p));
+@@ -112 +84 @@
+-                sum.merge(self.count, &SampleTotal::Repeated(value.of(p)), n);
++                sum.add_counted(value.of(p), n);
+@@ -135,7 +107,3 @@
+-        for (dst, src) in self
+-            .sums
+-            .as_mut_slice()
+-            .iter_mut()
+-            .zip(other.sums.as_slice())
+-        {
+-            dst.merge(self.count, src, other.count);
++        for (dst, src) in self.sums.iter_mut().zip(&other.sums) {
++            accumulate(&mut dst.positive, &src.positive);
++            accumulate(&mut dst.negative, &src.negative);
+@@ -156 +124 @@
+-        // The storage has one slot per Utility player coordinate.
++        // The allocation has one slot per Utility player coordinate.
+@@ -158 +126,5 @@
+-        let value = U::from_coordinates(|p| self.sums.as_slice()[usize::from(p)].mean(self.count));
++        let value = U::from_coordinates(|p| {
++            self.sums[usize::from(p)]
++                .clone()
++                .finish(u128::from(self.count))
++        });
+@@ -164,0 +137,10 @@
++}
++
++fn accumulate(dst: &mut Words, src: &Words) {
++    let mut carry = 0_u128;
++    for (out, &add) in dst.iter_mut().zip(src) {
++        carry += u128::from(*out) + u128::from(add);
++        *out = carry as u64;
++        carry >>= 64;
++    }
++    debug_assert_eq!(carry, 0);
+--- a/src/root/_samples/total.rs
++++ b/src/root/_samples/total.rs
+@@ -3 +3 @@
+-use super::{Samples, Words};
++use super::Samples;
+@@ -34 +34,4 @@
+-            if let Some(sum) = add_word(prefix, sample) {
++            let mut sum = Continuation::sum(prefix.high, sample);
++            let rest = Continuation::sum(prefix.low, sum.low);
++            if rest.low == 0. && sum.high.is_finite() && rest.high.is_finite() {
++                sum.low = rest.high;
+@@ -48,64 +50,0 @@
+-    // Counts belong to the caller, which already checked their sum.
+-    // Merge totals directly, never the rounded means of the two shards.
+-    pub(super) fn merge(&mut self, count: u64, other: &Self, n: u64) {
+-        if n == 0 {
+-            return;
+-        }
+-        if count == 0 {
+-            self.clone_from(other);
+-            return;
+-        }
+-        if let (Self::Repeated(a), Self::Repeated(b)) = (&*self, other)
+-            && a == b
+-        {
+-            return;
+-        }
+-        if let Self::Exact(dst) = self {
+-            other.append_to(dst, n);
+-            return;
+-        }
+-        if let Some(total) = self.combined(count, other, n) {
+-            *self = Self::Sum(total);
+-            return;
+-        }
+-        let mut dst = Box::new(Samples::new());
+-        self.append_to(&mut dst, count);
+-        other.append_to(&mut dst, n);
+-        *self = Self::Exact(dst);
+-    }
+-
+-    fn combined(&self, count: u64, other: &Self, n: u64) -> Option<Continuation> {
+-        if count + n > 1_u64 << f64::MANTISSA_DIGITS {
+-            return None;
+-        }
+-        let rhs = other.parts(n)?;
+-        let sum = add_word(self.parts(count)?, rhs.high)?;
+-        if rhs.low == 0. {
+-            Some(sum)
+-        } else {
+-            add_word(sum, rhs.low)
+-        }
+-    }
+-
+-    fn parts(&self, count: u64) -> Option<Continuation> {
+-        match self {
+-            Self::Repeated(x) => Some(Continuation::new(*x).scale(count as f64)),
+-            Self::Sum(sum) => Some(*sum),
+-            Self::Exact(_) => None,
+-        }
+-    }
+-
+-    fn append_to(&self, dst: &mut Samples, count: u64) {
+-        match self {
+-            Self::Repeated(x) => dst.add_counted(*x, count),
+-            Self::Sum(sum) => {
+-                dst.add(sum.high);
+-                dst.add(sum.low);
+-            }
+-            Self::Exact(src) => {
+-                accumulate(&mut dst.positive, &src.positive);
+-                accumulate(&mut dst.negative, &src.negative);
+-            }
+-        }
+-    }
+-
+@@ -120,21 +58,0 @@
+-}
+-
+-#[inline]
+-fn add_word(prefix: Continuation, sample: f64) -> Option<Continuation> {
+-    let mut sum = Continuation::sum(prefix.high, sample);
+-    let rest = Continuation::sum(prefix.low, sum.low);
+-    if rest.low != 0. || !sum.high.is_finite() || !rest.high.is_finite() {
+-        return None;
+-    }
+-    sum.low = rest.high;
+-    Some(sum)
+-}
+-
+-fn accumulate(dst: &mut Words, src: &Words) {
+-    let mut carry = 0_u128;
+-    for (out, &add) in dst.iter_mut().zip(src) {
+-        carry += u128::from(*out) + u128::from(add);
+-        *out = carry as u64;
+-        carry >>= 64;
+-    }
+-    debug_assert_eq!(carry, 0);
+--- a/src/root/_samples/stream/tests.rs
++++ b/src/root/_samples/stream/tests.rs
+@@ -1 +0,0 @@
+-use super::super::Samples;
+@@ -74,79 +72,0 @@
+-    Ok(())
+-}
+-
+-#[test]
+-fn only_the_coordinate_requiring_a_third_word_promotes() -> Result<(), Error> {
+-    let mut stats = BranchSamples::new();
+-    let big = 2f64.powi(54);
+-    let tiny = 2f64.powi(-54);
+-    for x in [[1., big, big], [1., 1., 1.], [1., 0., tiny]] {
+-        stats.observe(GeneralSum(x))?;
+-    }
+-    assert!(matches!(
+-        stats.sums.as_slice(),
+-        [
+-            SampleTotal::Repeated(_),
+-            SampleTotal::Sum(_),
+-            SampleTotal::Exact(_)
+-        ]
+-    ));
+-    let mut end = BranchSamples::new();
+-    end.observe(GeneralSum([1., -big, -big]))?;
+-    end.observe(GeneralSum([1., 0., -1.]))?;
+-    stats.merge(&end)?;
+-    assert_eq!(stats.branch(())?.value, GeneralSum([1., 0.2, tiny / 5.]));
+-    Ok(())
+-}
+-
+-fn check_shards(rows: &[(f64, u64)]) -> Result<(), Error> {
+-    let mut expected = Samples::new();
+-    let mut combined = BranchSamples::new();
+-    for &(value, count) in rows {
+-        expected.add_counted(value, count);
+-        combined.observe_n(value, count)?;
+-        let mean = expected.clone().finish(u128::from(combined.visits()));
+-        assert_eq!(combined.branch(())?.value.to_bits(), mean.to_bits());
+-    }
+-    let expected = expected.finish(u128::from(combined.visits())).to_bits();
+-    let shard = |part: &[(f64, u64)]| -> Result<_, Error> {
+-        let mut sum = BranchSamples::new();
+-        for &(value, n) in part {
+-            sum.observe_n(value, n)?;
+-        }
+-        Ok(sum)
+-    };
+-    for split in 0..=rows.len() {
+-        let (a, b) = rows.split_at(split);
+-        let mut left = shard(a)?;
+-        let mut right = shard(b)?;
+-        let saved = left.clone();
+-        left.merge(&right)?;
+-        right.merge(&saved)?;
+-        for group in [left, right] {
+-            assert_eq!(group.visits(), combined.visits());
+-            assert_eq!(group.branch(())?.value.to_bits(), expected);
+-        }
+-    }
+-    Ok(())
+-}
+-
+-#[test]
+-fn counted_prefixes_and_all_splits_match_integer_accumulation() -> Result<(), Error> {
+-    let limit = 1_u64 << 53;
+-    for n in [3, limit - 1, limit, limit + 1, u64::MAX - 7] {
+-        check_shards(&[(0.1, n), (-0.3, 1), (1., 3), (-1., 3)])?;
+-    }
+-    let half = u64::MAX / 2;
+-    check_shards(&[(f64::MAX, half), (-f64::MAX, half), (1., 1)])?;
+-    check_shards(&[(1., 1), (1., 1), (0., 1)])?;
+-    let mut rng = crate::rng::Rng::new(8451);
+-    for range in [1, 52, 2047] {
+-        for _ in 0..32 {
+-            let rows: [_; 8] = std::array::from_fn(|_| {
+-                let exponent = rng.next_u64() % range;
+-                let bits = (rng.next_u64() & 0x800f_ffff_ffff_ffff) | (exponent << 52);
+-                (f64::from_bits(bits), 1 + rng.next_u64() % 31)
+-            });
+-            check_shards(&rows)?;
+-        }
+-    }

@@ -1,0 +1,14 @@
+--- a/burn/src/_capture/workspace.rs
++++ b/burn/src/_capture/workspace.rs
+@@ -37,7 +37,10 @@
+             .as_ref()
+             .is_none_or(|x| x.size_in_used() < bytes as u64)
+         {
+-            *held = Some(output.client.empty(bytes));
++            // Keep the exact request and the graph's owning handle. Dedicated
++            // storage avoids growing an adaptive arena for long-lived scratch.
++            let client = &output.client;
++            *held = Some(client.memory_dedicated_allocation(bytes, |n| client.empty(n)));
+         }
+         let handle = held.as_ref()?;
+         (handle.service == output.handle.service && handle.stream == StreamId::current())

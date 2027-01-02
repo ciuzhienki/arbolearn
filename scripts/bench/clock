@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Rebuild the contract timing comparison on new clocks and check its decisions.
+#
+# usage: bench/clock
+set -euo pipefail
+if (($#)); then
+  echo "usage: $0" >&2
+  exit 2
+fi
+cd -P "$(dirname "$0")/../.."
+root=$PWD
+mkdir -p archives/lab
+work=$(mktemp -d "$PWD/archives/lab/clock.XXXXXXXX")
+echo "Retaining the sources and new measurements in $work"
+python3 -BS scripts/measurements.py sources --output "$work/source"
+cd "$work/source"
+study=bench/compare/compute/width/clock
+python3 -BS "$study/build.py" --work "$work"
+python3 -BS "$study/review.py" --jobs >"$work/jobs.tsv"
+"$work/clock-run" <"$work/jobs.tsv" >"$work/panels.tsv"
+gzip -n -5 "$work/panels.tsv"
+python3 -BS "$study/review.py" --fresh "$work/panels.tsv.gz"
+python3 -BS "$root/crates/$study/fresh.py" "$work/panels.tsv.gz"

@@ -1,0 +1,7 @@
+# Conditional integration over sets
+
+Fix the [one-list design](../one.md). Suppress the discovery order, keeping only the deduplicated set and its scores. Use subset probabilities and inclusion-exclusion in exact arithmetic. The claim is equality to the conditional mean, strict improvement on at least one finite case and the sharp binary limit. Disqualify any discrepancy, any variance increase or any dependence on unpaid scores.
+
+Compare the [set code](../set_label.py) with the independent direct absorbing process in [one_check.py](../one_check.py). On all 8,100 cases in that grid compare every subset probability and label coordinate, the mass, mean, and the risk order versus discovery-order integration. Compare the binary answer with the sharp estimator. Add tests with four and five actions, including a matching ray and near-cancellation. Use the previous four rare binary examples at prior mass one billionth. Record median and worst changes among nonzero risks and the largest observed ratio to the binary minimax constant. The KL calculation alone uses rounded logarithms. These are deterministic checks. No significance claims or extrapolation to unseen menus.
+
+Separately search for a counterexample above the binary constant on three and four actions. Allow up to 30 minutes of CPU including direct checks. Accept a counterexample only with exact rational probabilities, an independent process check and a bounded logarithm. The search cannot confirm a uniform bound. Do not promote the exponential-time solver to the product path even on success.

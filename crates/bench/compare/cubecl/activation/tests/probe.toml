@@ -1,0 +1,28 @@
+[workspace]
+exclude = ["burn-cubecl-0.22.1"]
+
+[package]
+name = "relu-layout-check"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[[test]]
+name = "relu"
+path = "relu.rs"
+
+[dependencies]
+burn-backend = { version = "=0.22.1", default-features = false, features = [
+  "cubecl",
+] }
+burn-cubecl = { version = "=0.22.1", default-features = false, features = [
+  "std",
+  "cuda",
+] }
+cubek = { version = "=0.3.1", default-features = false, features = [
+  "matmul",
+  "matmul-tiled",
+] }
+
+[patch.crates-io]
+burn-cubecl = { path = "burn-cubecl-0.22.1" }

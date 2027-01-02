@@ -1,0 +1,18 @@
+--- a/crates/cubecl-common/src/device/handle/channel.rs
++++ b/crates/cubecl-common/src/device/handle/channel.rs
+@@ -1246,4 +1246,7 @@
+ 
+                 // The queue is full; back off until the server flushes/swaps buffers.
++                if idle_count == 0 && placement::ProcessCpus::get().parallelism() == 1 {
++                    idle_count = SPIN_BUDGET_CLIENT;
++                }
+                 if idle_count < SPIN_BUDGET_CLIENT {
+                     spin_loop();
+@@ -1427,4 +1430,7 @@
+                 }
+ 
++                if idle_count == 0 && placement::ProcessCpus::get().parallelism() == 1 {
++                    idle_count = SPIN_BUDGET_SERVER;
++                }
+                 if idle_count < SPIN_BUDGET_SERVER {
+                     spin_loop();

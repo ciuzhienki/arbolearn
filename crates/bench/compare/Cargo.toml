@@ -1,0 +1,31 @@
+[package]
+name = "arbolearn-compare"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+publish = false
+description = "Compares Arbolearn with other Othello search engines"
+
+[lints.rust]
+# Only scripts/bench/compare sets these when compiling against older versions.
+unexpected_cfgs = { level = "warn", check-cfg = [
+  "cfg(arbolearn_no_uct)",
+  "cfg(arbolearn_legacy)",
+] }
+
+[dependencies]
+othello = { git = "https://github.com/ciuzhienki/othello.git", rev = "41726606f81fde0d0e995d2f7d831f5c10954d53" }
+# Local checks use the checkout. The comparison script stages this harness inside the selected snapshot.
+arbolearn = { path = "../../.." }
+# The third-party `mcts` crate on crates.io.
+zxqfl-mcts = { package = "mcts", version = "=0.3.0" }
+mctrust = { version = "=0.4.3", default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+# Re-reading a JSONL observation must preserve the exact measured f64.
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
+# Keep benchmark dependencies out of the library workspace.
+[workspace]
+
+[profile.release]
+debug = false

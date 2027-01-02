@@ -1,0 +1,133 @@
+diff --git a/burn/src/_capture/gradient/group.rs b/burn/src/_capture/gradient/group.rs
+--- a/burn/src/_capture/gradient/group.rs
++++ b/burn/src/_capture/gradient/group.rs
+@@ -45,2 +45,19 @@
+             let guard = SyncOnFailure(&device);
++            let producer = if std::env::var_os("MCTS_GROUP_RELEASE").is_some() {
++                use cubecl::cuda::CudaRuntime;
++                use cubecl_common::device_handle::DeviceHandle;
++                use cubecl_server::runtime::Runtime;
++                let id = group.scalar.client.service_id();
++                let service = DeviceHandle::<<CudaRuntime as Runtime>::Server>::new(id.device);
++                if service.service_id() != id {
++                    return Err(Error::Output);
++                }
++                Some(service)
++            } else {
++                None
++            };
++            let trace = std::env::var_os("MCTS_QUEUE_TRACE").is_some();
++            if trace {
++                crate::_cube::blas::first::clear();
++            }
+             for i in 0..steps {
+@@ -50,2 +67,10 @@
+                 }
++                if i + 1 < steps {
++                    if let Some(service) = &producer {
++                        service.flush_queue();
++                    }
++                    if trace {
++                        crate::_cube::blas::first::arm();
++                    }
++                }
+             }
+@@ -54,2 +79,5 @@
+             std::mem::forget(guard);
++            if trace {
++                crate::_cube::blas::first::report(steps);
++            }
+             Ok(losses)
+@@ -67,2 +95,4 @@
+     ) -> Result<(), Error> {
++        // Leave a missing projection visible. Do not count another graph's projection.
++        crate::_cube::blas::first::disarm();
+         if self.submitted >= self.expected {
+diff --git a/burn/src/_cube/blas.rs b/burn/src/_cube/blas.rs
+--- a/burn/src/_cube/blas.rs
++++ b/burn/src/_cube/blas.rs
+@@ -286,2 +286,45 @@
+
++// Disposable diagnostic for the eager CUDA profile. The marker belongs to
++// the caller and is consumed by at most one pre-gradient projection.
++pub(crate) mod first {
++    use std::{cell::Cell, time::Instant};
++
++    thread_local! {
++        static NEXT: Cell<Option<Instant>> = const { Cell::new(None) };
++        static TOTAL: Cell<[u128; 8]> = const { Cell::new([0; 8]) };
++    }
++
++    pub(crate) fn clear() {
++        disarm();
++        TOTAL.set([0; 8]);
++    }
++
++    pub(crate) fn arm() {
++        NEXT.set(Some(Instant::now()));
++    }
++
++    pub(crate) fn disarm() {
++        NEXT.set(None);
++    }
++
++    pub(super) fn start() -> Option<[Instant; 2]> {
++        NEXT.take().map(|t| [t, Instant::now()])
++    }
++
++    pub(super) fn record([a, b, c, d, e, f, g]: [Instant; 7], accepted: bool) {
++        let mut totals = TOTAL.take();
++        totals[0] += 1;
++        totals[1] += u128::from(accepted);
++        for (out, dt) in totals[2..].iter_mut().zip([b - a, c - b, d - c, e - d, f - e, g - f]) {
++            *out += dt.as_nanos();
++        }
++        TOTAL.set(totals);
++    }
++
++    pub(crate) fn report(steps: usize) {
++        let values = TOTAL.take();
++        eprintln!("FIRST {steps} {values:?}");
++    }
++}
++
+ fn project(x: &Matrix, y: &Matrix, bias: Option<(&Matrix, bool)>) -> Option<Matrix> {
+@@ -331,2 +374,3 @@
+     m.checked_mul(n)?.checked_mul(size_of::<f32>())?;
++    let first_call = first::start();
+     let c = empty_device_dtype(
+@@ -337,2 +381,3 @@
+     );
++    let first_call = first_call.map(|[a, b]| [a, b, std::time::Instant::now()]);
+     let dest = layout(&c, m, n)?;
+@@ -355,6 +400,26 @@
+         // Inside a recorded fit this branch runs only during preparation.
+-        if !device
+-            .submit_blocking(move |server| product.launch(server, stream, bias))
+-            .unwrap_or_else(|e| e.resume())
+-        {
++        let accepted = if let Some([a, b, c]) = first_call {
++            use std::time::Instant;
++            // The original scoped blocking task already allows a stack borrow.
++            // Do not change its result type or add test work to the device queue.
++            let d = Instant::now();
++            let mut marks = [d; 2];
++            let stamp = &mut marks;
++            let accepted = device
++                .submit_blocking(move |server| {
++                    stamp[0] = Instant::now();
++                    let result = product.launch(server, stream, bias);
++                    stamp[1] = Instant::now();
++                    result
++                })
++                .unwrap_or_else(|e| e.resume());
++            let [e, f] = marks;
++            first::record([a, b, c, d, e, f, Instant::now()], accepted);
++            accepted
++        } else {
++            device
++                .submit_blocking(move |server| product.launch(server, stream, bias))
++                .unwrap_or_else(|e| e.resume())
++        };
++        if !accepted {
+             return None;

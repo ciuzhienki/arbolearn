@@ -1,0 +1,7 @@
+# Does the effect of a target copy change with the start?
+
+In the first 12 fresh Double DQN fits, the copy improved reset success by 3.65 percentage points, while success away from reset fell by 1.47 points. Freeze a new panel before inspecting another fit. Use 48 data seeds 2077001 through 2077048 paired in order with model seeds 2187001 through 2187048. Keep the [parent protocol](../protocol.md), including the incomplete last interval. Run DQN as a comparison on exactly the same pairs.
+
+The primary contrast for Double DQN is regular minus skipped success, first from state 36, then on the equally weighted other 36 starts. Average all 146 matched interventions within each seed. Report the mean difference and standard error across seeds. Call the reversal replicated only if both means keep their signs and each directional sign test across seeds gives p at most 0.025. Count ties separately and condition the binomial tail on nonzero changes. This check concerns the frequency of the directions across training seeds.
+
+Describe intervals 1–73 and 74–146 separately for both estimators. Report results for each row of 12 non-reset states as a diagnostic. Keep each greedy policy in physical action order, the digest of the full validated trace, and every seed, including ties. Use a separate traversal of the deterministic graph to score these policies. Do not change the schedule or select a model.

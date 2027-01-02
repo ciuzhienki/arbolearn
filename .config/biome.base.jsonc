@@ -1,0 +1,14 @@
+// TEMPLATE MANAGED
+{
+	"vcs": { "enabled": true, "clientKind": "git", "useIgnoreFile": true },
+	"files": {
+		// Copier writes .copier-answers.yml in its own style on each update, `rumdl` formats the Markdown, and scripts/data writes its catalog with one line for each file.
+		"includes": ["**", "!.copier-answers.yml", "!**/*.md", "!data/catalog.json"]
+	},
+	"linter": {
+		"rules": {
+			// Recommended, but as a warning, which leaves lint:biome passing.
+			"complexity": { "noImportantStyles": "error" }
+		}
+	}
+}

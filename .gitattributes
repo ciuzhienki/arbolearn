@@ -1,0 +1,101 @@
+# Vale reads the project styles and the exact per-file rules for frozen sources together.
+.vale.ini cohesive
+docs/references.bib cohesive
+crates/bench/compare/cubecl/live-adam/live.patch cohesive
+crates/bench/compare/training/supervised/controls/guard/separate.patch cohesive
+crates/bench/compare/cubecl/gradient-roots/roots.patch cohesive
+crates/bench/compare/cubecl/gradient-roots/packed.patch cohesive
+crates/bench/compare/cubecl/gradient-roots/single/single.patch cohesive
+crates/bench/compare/settled/retained/retained.patch cohesive
+# Each retained measurement input has one classification and one reason.
+crates/bench/measurements/retained.tsv cohesive
+data/catalog.json linguist-generated
+crates/bench/measurements/index.md linguist-generated
+# Content digests for each frozen study are computed from its source inputs.
+crates/bench/measurements/*.sha256 linguist-generated
+crates/bench/compare/compute/*/*/source.sha256 linguist-generated
+crates/bench/compare/compute/*/*/records.sha256 linguist-generated
+crates/bench/compare/compute/*/*/decisions.sha256 linguist-generated
+# Each least-squares worker and its numerical checks are one frozen Rust input.
+crates/bench/compare/compute/history/lspi/worker.rs cohesive
+# This frozen packed reference contains the complete solver for one factor graph.
+crates/bench/compare/compute/parallel/factor/packed.rs cohesive
+# The frozen references replay one device operation from the inputs through its decision.
+crates/bench/compare/compute/parallel/waves/oracle.py cohesive
+crates/bench/compare/compute/parallel/neural/oracle.py cohesive
+# Cargo lists the Rust inputs for the action support and training history studies.
+crates/bench/compare/compute/stream/support/rust.sha256 linguist-generated
+crates/bench/compare/compute/stream/menu/rust.sha256 linguist-generated
+crates/bench/compare/compute/history/lag/rust.sha256 linguist-generated
+crates/bench/compare/compute/history/instant/rust.sha256 linguist-generated
+crates/bench/compare/compute/history/triangle/rust.sha256 linguist-generated
+crates/bench/compare/compute/history/additive/rust.sha256 linguist-generated
+crates/bench/compare/compute/history/duel/rust.sha256 linguist-generated
+crates/bench/compare/compute/history/normalize/rust.sha256 linguist-generated
+# The frozen readers check a complete paired panel in order.
+crates/bench/compare/compute/history/missing/check.py cohesive
+crates/bench/compare/compute/history/missing/masked.py cohesive
+crates/bench/compare/compute/width/recycle/review.py cohesive
+# One audit reconstructs the selection, timing, and harm limits of each mixed policy.
+crates/bench/compare/compute/history/blend/check.py cohesive
+# Keep it outside the template formatter. Check it separately with ShellCheck.
+crates/bench/compare/compute/width/stop/run.sh linguist-vendored
+# The two stages share one compiled search worker.
+crates/bench/compare/compute/width/increment/main.rs cohesive
+# The frozen CPU reader checks all eight attempts before pairing timing results.
+crates/bench/compare/compute/system/review.py cohesive
+# Unified diffs prefix empty context lines with one space.
+crates/bench/compare/compute/width/constant/candidate.patch whitespace=-blank-at-eol
+crates/bench/compare/compute/width/opening/candidate.patch whitespace=-blank-at-eol
+crates/bench/compare/compute/width/rivals/production.patch whitespace=-blank-at-eol
+crates/bench/compare/compute/parallel/menus/menu.patch whitespace=-blank-at-eol
+crates/bench/compare/compute/parallel/prefix/prefix.patch whitespace=-blank-at-eol
+crates/bench/compare/compute/parallel/tracking/mask.patch whitespace=-blank-at-eol
+crates/bench/measurements/owned.patch whitespace=-blank-at-eol
+crates/bench/measurements/sum.patch whitespace=-blank-at-eol
+crates/bench/measurements/inference.patch whitespace=-blank-at-eol
+crates/bench/measurements/menus.patch whitespace=-blank-at-eol
+crates/bench/measurements/scoped.patch whitespace=-blank-at-eol
+crates/bench/measurements/legal.patch whitespace=-blank-at-eol
+crates/bench/measurements/bounded.patch whitespace=-blank-at-eol
+crates/bench/measurements/labels.patch whitespace=-blank-at-eol
+crates/bench/measurements/noise.patch whitespace=-blank-at-eol
+crates/bench/measurements/runs.patch whitespace=-blank-at-eol
+crates/bench/measurements/propagation.patch whitespace=-blank-at-eol
+crates/bench/measurements/traces.patch whitespace=-blank-at-eol
+crates/bench/measurements/magnitude.patch whitespace=-blank-at-eol
+# The fixed teacher change restores all files of a measured example together.
+crates/bench/measurements/teaching.patch cohesive whitespace=-blank-at-eol
+crates/bench/measurements/projection.patch whitespace=-blank-at-eol
+# The frozen teacher and projection checks share one probe and failure state.
+examples/posterior/service/tests.rs cohesive
+crates/bench/compare/compute/parallel/projection/reader.patch whitespace=-blank-at-eol
+# The posterior index and the matching sparse evaluator share one library revision.
+crates/bench/measurements/discoveries.patch cohesive whitespace=-blank-at-eol
+crates/bench/measurements/spread.patch whitespace=-blank-at-eol
+crates/bench/compare/compute/parallel/spread/control.patch whitespace=-blank-at-eol
+crates/bench/compare/compute/parallel/runs/development/adj.patch whitespace=-blank-at-eol
+crates/bench/compare/compute/parallel/runs/development/map.patch whitespace=-blank-at-eol
+# Each standalone verifier covers one complete policy replay from raw decisions to scores.
+crates/bench/compare/compute/risk/reuse/audit.py cohesive
+docs/performance/generalization/transfer-budget/slippery/adaptive/shift/forward.rs cohesive
+# The staged reader retains the two original kernels for timing and comparison.
+crates/bench/compare/compute/parallel/wavefront/wave.patch cohesive whitespace=-blank-at-eol
+crates/bench/compare/compute/parallel/wavefront/point.patch whitespace=-blank-at-eol
+# Each verifier independently reconstructs a complete registered experiment.
+crates/bench/compare/compute/parallel/feedback/batch/erase/audit.py cohesive
+crates/bench/compare/compute/width/screening/permanent/audit.py cohesive
+# The dense and screened solvers share the same ordered Bellman iteration.
+src/rl/mdp/_lookahead.rs cohesive
+# A unified diff marks empty context with a single space. Preserve the measured bytes.
+crates/bench/compare/compute/parallel/feedback/batch/guide/guide.patch whitespace=-blank-at-eol
+crates/bench/compare/compute/parallel/point/reader.patch whitespace=-blank-at-eol
+crates/bench/compare/compute/parallel/point/visits.patch whitespace=-blank-at-eol
+crates/bench/compare/compute/width/screening/default/default.patch whitespace=-blank-at-eol
+crates/bench/compare/compute/width/screening/default/revision/repair.patch whitespace=-blank-at-eol
+crates/bench/compare/compute/width/screening/permanent/implementation.patch whitespace=-blank-at-eol
+crates/bench/compare/training/targets/narrow.patch whitespace=-blank-at-eol
+crates/bench/compare/training/targets/slots.patch whitespace=-blank-at-eol
+crates/bench/compare/training/turing/images.patch whitespace=-blank-at-eol
+crates/bench/compare/training/turing/option.patch whitespace=-blank-at-eol
+crates/bench/compare/training/turing/wider.patch whitespace=-blank-at-eol

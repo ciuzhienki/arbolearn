@@ -1,0 +1,508 @@
+diff --git a/burn/Cargo.toml b/burn/Cargo.toml
+--- a/burn/Cargo.toml
++++ b/burn/Cargo.toml
+@@ -28,6 +28,8 @@
+ cuda-graph = ["cuda-fast", "cuda-interop"]
+ # Capture ordered DQN roots alongside the supervised gradient.
+ profile-root-gradient = ["profile-rolling"]
++# Benchmark a single gradient recording for an entire resident input schedule.
++profile-single-gradient = ["profile-root-gradient"]
+ resident = ["cuda-interop", "search", "dep:mcts-device"]
+ # One optimizer step per parameter on supported eager f32 tensors.
+ cube-adam = ["cuda-interop"]
+diff --git a/burn/bench/metadata.rs b/burn/bench/metadata.rs
+--- a/burn/bench/metadata.rs
++++ b/burn/bench/metadata.rs
+@@ -49,6 +49,7 @@
+         "resident": cfg!(feature="resident"),
+         "profile_graph": cfg!(feature="profile-graph"),
+         "root_gradient": cfg!(feature="profile-root-gradient"),
++        "single_root_gradient": cfg!(feature="profile-single-gradient"),
+         "profile_rolling": cfg!(feature="profile-rolling"),
+         "eager_cuda": eager_cuda,
+         "mlp_plan": cfg!(feature="mlp-plan")
+diff --git a/burn/bench/q_control/gradient.rs b/burn/bench/q_control/gradient.rs
+--- a/burn/bench/q_control/gradient.rs
++++ b/burn/bench/q_control/gradient.rs
+@@ -14,11 +14,9 @@
+             not(feature = "cpu")
+         ))]
+         let mut recording = if data.spec.engine == super::Engine::Gradient {
+-            use mcts_burn::PrepareCudaUpdate;
+             let super::Prepared::Burn { initial, batches } = &self.prepared else {
+                 return Err("gradient replay requires resident Burn batches".into());
+             };
+-            let example = batches.first().ok_or(mcts_burn::Error::EmptyBatch)?;
+             // Keep the immutable input schedule outside every timed request.
+             // Step replay still submits and synchronizes each batch separately.
+             let steps = if data.spec.boundary == super::Boundary::Fit {
+@@ -30,7 +28,15 @@
+             } else {
+                 Vec::new()
+             };
+-            Some((initial.prepare_cuda_update(example)?, steps))
++            #[cfg(feature = "profile-single-gradient")]
++            let runner = mcts_burn::dqn::profile::single_gradient(initial, batches)?;
++            #[cfg(not(feature = "profile-single-gradient"))]
++            let runner = {
++                use mcts_burn::PrepareCudaUpdate;
++                let example = batches.first().ok_or(mcts_burn::Error::EmptyBatch)?;
++                initial.prepare_cuda_update(example)?
++            };
++            Some((runner, steps))
+         } else {
+             None
+         };
+diff --git a/burn/bench/q_control/graph.rs b/burn/bench/q_control/graph.rs
+--- a/burn/bench/q_control/graph.rs
++++ b/burn/bench/q_control/graph.rs
+@@ -4,6 +4,16 @@
+ use crate::{_capture::Recording, Device, Error, Mlp, MlpWeights};
+ use burn::tensor::Tensor;
+ use mcts::rl::Discrete;
++
++/// Choose one gradient tape for all batches before the first timed request.
++/// The worker reuses the same immutable schedule for the runner's lifetime.
++#[cfg(feature = "profile-single-gradient")]
++pub fn single_gradient(
++    agent: &Dqn<Mlp>,
++    batches: &[PreparedBatch],
++) -> Result<impl crate::CudaUpdate<Dqn<Mlp>> + use<>, Error> {
++    super::_replay::Replay::schedule(agent, batches)
++}
+ 
+ /// Benchmark contract for a fresh fit. Only host copies of a completed
+ /// fit can leave the recording, including after an error or a retry.
+diff --git a/burn/src/_capture/gradient.rs b/burn/src/_capture/gradient.rs
+--- a/burn/src/_capture/gradient.rs
++++ b/burn/src/_capture/gradient.rs
+@@ -305,8 +305,7 @@
+         if inputs.is_empty() || !crate::_cube::eager_cuda(device) {
+             return Err(Error::Dimensions);
+         }
+-        local_training()?;
+-        inspect(template, None)?;
++        Self::check_template(template)?;
+         let mut model = crate::_network::train(template.snapshot(device)?, device)?;
+         let slots = Slots::of(&model)?;
+         let snapshot = &mut model;
+@@ -334,6 +333,11 @@
+         }
+         self.prefixes = Some(columns);
+         Ok(self)
++    }
++
++    pub(crate) fn check_template(template: &M) -> Result<(), Error> {
++        local_training()?;
++        inspect(template, None)
+     }
+ 
+     pub(crate) fn check(&self, device: &Device) -> Result<(), Error> {
+diff --git a/burn/src/dqn/_replay.rs b/burn/src/dqn/_replay.rs
+--- a/burn/src/dqn/_replay.rs
++++ b/burn/src/dqn/_replay.rs
+@@ -73,15 +73,23 @@
+ }
+ 
+ pub(super) struct Replay<M> {
+-    gradient: Gradient<M>,
++    tapes: Tapes<M>,
++    rows: usize,
++}
++
++enum Tapes<M> {
++    Labels(Gradient<M>),
+     #[cfg(feature = "profile-root-gradient")]
+-    roots: Option<roots::Tape<M>>,
+-    rows: usize,
++    Ordered {
++        tape: Box<roots::Tape<M>>,
++        // Public reusable updates still accept a mixed group. The private
++        // schedule worker can prove that all its batches use one objective.
++        labels: Option<Gradient<M>>,
++    },
+ }
+ 
+ impl<M: Snapshot> Replay<M> {
+-    fn record(initial: &M, device: &Device, example: &PreparedBatch) -> Result<Self, Error> {
+-        let rows = example.rows();
++    fn layout(initial: &M, device: &Device, rows: usize) -> Result<(), Error> {
+         if !crate::_cube::eager_cuda(device) {
+             return Err(Error::Cuda("recording an update without eager CUDA"));
+         }
+@@ -91,37 +99,95 @@
+         rows.checked_mul(initial.inputs().max(initial.outputs()))
+             .and_then(|n| std::alloc::Layout::array::<f32>(n).ok())
+             .ok_or(Error::Dimensions)?;
++        Ok(())
++    }
++
++    fn labels(initial: &M, device: &Device, rows: usize) -> Result<Gradient<M>, Error> {
+         let train = &device.clone().autodiff();
+         let actions = Actions {
+             current: Tensor::zeros([rows, initial.inputs()], train),
+             taken: Tensor::from_data(TensorData::new(vec![0i32; rows], [rows, 1]), train),
+         };
+         let labels = Tensor::zeros([rows, 1], device);
+-        let gradient = Gradient::record(device, initial, inputs(&actions, &labels)?, |model| {
++        Gradient::record(device, initial, inputs(&actions, &labels)?, |model| {
+             actions.loss(model, labels.clone(), None)
+-        })?;
++        })
++    }
++
++    fn record(initial: &M, device: &Device, example: &PreparedBatch) -> Result<Self, Error> {
++        let rows = example.rows();
++        Self::layout(initial, device, rows)?;
++        let labels = Self::labels(initial, device, rows)?;
++        #[cfg(feature = "profile-root-gradient")]
++        if let Some(tape) = roots::Tape::record(initial, device, example)? {
++            return Ok(Self {
++                tapes: Tapes::Ordered {
++                    tape: Box::new(tape),
++                    labels: Some(labels),
++                },
++                rows,
++            });
++        }
+         Ok(Self {
+-            gradient,
+-            #[cfg(feature = "profile-root-gradient")]
+-            roots: roots::Tape::record(initial, device, example)?,
++            tapes: Tapes::Labels(labels),
+             rows,
+         })
+     }
+ 
+-    // Choose before any launch. Never retry a failed recording or replay
+-    // with a different objective, or split a transactional fit into runs.
++    // Private benchmark entry. Decide once over the complete resident schedule,
++    // before recording anything. An unsupported schedule records only labels.
++    #[cfg(feature = "profile-single-gradient")]
++    pub(super) fn schedule(agent: &Dqn<M>, batches: &[PreparedBatch]) -> Result<Self, Error> {
++        let example = batches.first().ok_or(Error::EmptyBatch)?;
++        let rows = example.rows();
++        let (initial, device) = (&agent.online, &agent.device);
++        Self::layout(initial, device, rows)?;
++        for batch in batches {
++            agent.compatible(batch)?;
++            if batch.rows() != rows || batch.data.single().is_none() {
++                return Err(Error::Dimensions);
++            }
++        }
++        Gradient::check_template(initial)?;
++        let tapes = if roots::accepts(agent, agent.config.rule, batches.iter())
++            && let Some(tape) = roots::Tape::record(initial, device, example)?
++        {
++            Tapes::Ordered {
++                tape: Box::new(tape),
++                labels: None,
++            }
++        } else {
++            Tapes::Labels(Self::labels(initial, device, rows)?)
++        };
++        Ok(Self { tapes, rows })
++    }
++
++    fn check(&self, device: &Device) -> Result<(), Error> {
++        match &self.tapes {
++            Tapes::Labels(labels) => labels.check(device),
++            #[cfg(feature = "profile-root-gradient")]
++            Tapes::Ordered { tape, .. } => tape.gradient.check(device),
++        }
++    }
++
++    // Never retry after a failed recording or launch. A mismatched group on
++    // the restricted runner must fail before the first refresh.
+     fn select<'a>(
+         &mut self,
+         _agent: &Dqn<M>,
+         _batches: impl Iterator<Item = &'a PreparedBatch>,
+-    ) -> (&mut Gradient<M>, Objective) {
+-        #[cfg(feature = "profile-root-gradient")]
+-        if let Some(tape) = self.roots.as_mut()
+-            && tape.accepts(_agent, _batches)
+-        {
+-            return (&mut tape.gradient, Objective::Roots(tape.identity.clone()));
+-        }
+-        (&mut self.gradient, Objective::Labels)
++    ) -> Result<(&mut Gradient<M>, Objective), Error> {
++        match &mut self.tapes {
++            Tapes::Labels(labels) => Ok((labels, Objective::Labels)),
++            #[cfg(feature = "profile-root-gradient")]
++            Tapes::Ordered { tape, labels } => {
++                if roots::accepts(_agent, tape.selector, _batches) {
++                    Ok((&mut tape.gradient, Objective::Roots(tape.identity.clone())))
++                } else {
++                    Ok((labels.as_mut().ok_or(Error::Dimensions)?, Objective::Labels))
++                }
++            }
++        }
+     }
+ 
+     fn checked<'a>(
+@@ -146,9 +212,9 @@
+         batch: &PreparedBatch,
+         rate: f64,
+     ) -> Result<Update, Error> {
+-        self.gradient.check(&agent.device)?;
++        self.check(&agent.device)?;
+         let data = self.checked(agent, batch, rate)?;
+-        let (gradient, objective) = self.select(agent, std::iter::once(batch));
++        let (gradient, objective) = self.select(agent, std::iter::once(batch))?;
+         let sources = objective.sources(agent, data, false)?;
+         let loss = gradient.update(&mut agent.online, &mut agent.optimizer, rate, sources)?;
+         Ok(agent.finish(loss, None))
+@@ -164,7 +230,7 @@
+             [(batch, rate)] => return self.update(agent, batch, *rate).map(|one| vec![one]),
+             _ => {}
+         }
+-        self.gradient.check(&agent.device)?;
++        self.check(&agent.device)?;
+         if agent.updates.checked_add(steps.len() as u64).is_none() {
+             return Err(Error::InvalidInterval);
+         }
+@@ -172,7 +238,7 @@
+             self.checked(agent, batch, rate)?;
+         }
+ 
+-        let (gradient, objective) = self.select(agent, steps.iter().map(|&(b, _)| b));
++        let (gradient, objective) = self.select(agent, steps.iter().map(|&(b, _)| b))?;
+         let mut staged = agent.stage();
+         let mut reports: Vec<Update> = Vec::with_capacity(steps.len());
+         let losses = gradient.fit(steps.len(), |group, i| {
+diff --git a/burn/src/dqn/_replay/roots.rs b/burn/src/dqn/_replay/roots.rs
+--- a/burn/src/dqn/_replay/roots.rs
++++ b/burn/src/dqn/_replay/roots.rs
+@@ -14,7 +14,7 @@
+ pub(super) struct Tape<M> {
+     pub(super) gradient: Gradient<M>,
+     pub(super) identity: Tensor<2, Int>,
+-    selector: Rule,
++    pub(super) selector: Rule,
+ }
+ 
+ fn selector(batch: &PreparedBatch) -> Option<Rule> {
+@@ -125,16 +125,16 @@
+             selector: rule,
+         }))
+     }
++}
+ 
+-    pub(super) fn accepts<'a>(
+-        &self,
+-        agent: &Dqn<M>,
+-        mut batches: impl Iterator<Item = &'a PreparedBatch>,
+-    ) -> bool {
+-        agent.config.rule == self.selector
+-            && agent.target.layout() == agent.online.layout()
+-            && batches.all(|b| selector(b) == Some(self.selector))
+-    }
++pub(super) fn accepts<'a, M: Snapshot>(
++    agent: &Dqn<M>,
++    rule: Rule,
++    mut batches: impl Iterator<Item = &'a PreparedBatch>,
++) -> bool {
++    agent.config.rule == rule
++        && agent.target.layout() == agent.online.layout()
++        && batches.all(|b| selector(b) == Some(rule))
+ }
+ 
+ pub(super) fn sources<M: Snapshot>(
+diff --git a/burn/src/dqn/_replay/roots/tests.rs b/burn/src/dqn/_replay/roots/tests.rs
+--- a/burn/src/dqn/_replay/roots/tests.rs
++++ b/burn/src/dqn/_replay/roots/tests.rs
+@@ -71,7 +71,7 @@
+             let frozen = other.clone();
+             let data = other.prepare_with_rule(&[row], Readout::Argmax)?;
+             assert!(matches!(
+-                replay.select(&other, [&data].into_iter()).1,
++                replay.select(&other, [&data].into_iter())?.1,
+                 Objective::Roots(_)
+             ));
+             let result = replay.update(&mut other, &data, 0.02)?;
+@@ -118,7 +118,7 @@
+             .restore(&expected.checkpoint().map_err(|_| Error::Output)?)
+             .map_err(|_| Error::Output)?;
+         assert!(matches!(
+-            replay.select(&agent, [&mixed, &full].into_iter()).1,
++            replay.select(&agent, [&mixed, &full].into_iter())?.1,
+             Objective::Roots(_)
+         ));
+         let steps = [(&mixed, 0.01), (&full, 0.03), (&mixed, 0.005)];
+@@ -166,7 +166,7 @@
+     let mut expected = agent.clone();
+     for fallback in [&fixed, &ties, &prior, &foreign] {
+         assert!(matches!(
+-            replay.select(&agent, [&live, fallback].into_iter()).1,
++            replay.select(&agent, [&live, fallback].into_iter())?.1,
+             Objective::Labels
+         ));
+         let actual = replay.fit(&mut agent, &[(&live, 0.01), (fallback, 0.02)])?;
+@@ -181,7 +181,7 @@
+     }
+     let mut fixed_graph = Replay::record(agent.model(), &d, &fixed)?;
+     assert!(matches!(
+-        fixed_graph.select(&agent, [&live].into_iter()).1,
++        fixed_graph.select(&agent, [&live].into_iter())?.1,
+         Objective::Labels
+     ));
+     Ok(())
+@@ -280,7 +280,8 @@
+     let full = prepare([&b, &a, &b, &a])?;
+     let bad = prepare([&closed, &a, &b, &closed])?;
+     let mut replay = Replay::record(agent.model(), &d, &one)?;
+-    let (.., Objective::Roots(identity)) = replay.select(&agent, [&one, &two, &full].into_iter())
++    let (.., Objective::Roots(identity)) =
++        replay.select(&agent, [&one, &two, &full].into_iter())?
+     else {
+         return Err(Error::Output);
+     };
+@@ -302,3 +303,6 @@
+     }
+     compare(&agent, &reference)
+ }
++
++#[cfg(feature = "profile-single-gradient")]
++mod single;
+diff --git a/burn/src/dqn/_replay/roots/tests/single.rs b/burn/src/dqn/_replay/roots/tests/single.rs
+new file mode 100644
+--- /dev/null
++++ b/burn/src/dqn/_replay/roots/tests/single.rs
+@@ -0,0 +1,93 @@
++//! The private fixed-schedule worker owns exactly one gradient recording.
++use super::super::super::Tapes;
++use super::*;
++
++#[test]
++fn ordered_schedule_is_strict_and_recovers_after_late_failure() -> Result<(), Error> {
++    let d = Device::cuda(0);
++    assert!(crate::_cube::eager_cuda(&d));
++    for rule in [Rule::Dqn, Rule::Double] {
++        let mut agent = learner(&d, rule)?;
++        let live = live(1., &[2, 1]);
++        let mut closed = live.clone();
++        closed.next = Step::terminal(Discrete::new([f32::NAN], []), -0.5);
++        let batches = [
++            agent.prepare_with_rule(&[&closed, &live], Readout::Argmax)?,
++            agent.prepare_with_rule(&[&live, &live], Readout::Argmax)?,
++        ];
++        let mut replay = Replay::schedule(&agent, &batches)?;
++        let Tapes::Ordered { tape, labels: None } = &replay.tapes else {
++            return Err(Error::Output);
++        };
++        let bad = agent.prepare_with_rule(&[&live, &closed], Readout::Argmax)?;
++        let columns = bad
++            .data
++            .single()
++            .ok_or(Error::Output)?
++            .graph_columns(Some(&tape.identity))?;
++        let fixed = agent.prepare_returns(&[&live, &live], &[0., 1.])?;
++        let [mixed, full] = &batches;
++        let mut expected = agent.clone();
++        assert_eq!(
++            replay.fit(&mut agent, &[(full, 0.01), (&fixed, 0.02)]),
++            Err(Error::Dimensions)
++        );
++        compare(&agent, &expected)?;
++        mark_stale(columns.get(6).ok_or(Error::Output)?);
++        assert!(matches!(
++            replay.fit(&mut agent, &[(full, 0.01), (&bad, 0.02)]),
++            Err(Error::Cuda(_) | Error::Output)
++        ));
++        compare(&agent, &expected)?;
++        let steps = [(mixed, 0.03), (full, 0.02), (mixed, 0.01)];
++        let reports = replay.fit(&mut agent, &steps)?;
++        assert_eq!(reports.len(), steps.len());
++        for ((batch, rate), report) in steps.into_iter().zip(reports) {
++            assert_eq!(report, expected.at_rate(rate).prepared(batch)?);
++        }
++        compare(&agent, &expected)?;
++        assert_eq!(
++            replay.update(&mut agent, full, 0.005)?,
++            expected.at_rate(0.005).prepared(full)?
++        );
++        compare(&agent, &expected)?;
++    }
++    Ok(())
++}
++
++#[test]
++fn whole_schedule_falls_back_before_recording_and_rejects_shape_changes() -> Result<(), Error> {
++    let d = Device::cuda(0);
++    assert!(crate::_cube::eager_cuda(&d));
++    let mut agent = learner(&d, Rule::Double)?;
++    let a = live(1., &[2, 1]);
++    let mut closed = a.clone();
++    closed.next = Step::terminal(Discrete::new([f32::NAN], []), -0.5);
++    assert!(matches!(
++        Replay::schedule(&agent, &[]),
++        Err(Error::EmptyBatch)
++    ));
++    let uneven = [
++        agent.prepare_with_rule(&[&a], Readout::Argmax)?,
++        agent.prepare_with_rule(&[&a, &a], Readout::Argmax)?,
++    ];
++    assert!(matches!(
++        Replay::schedule(&agent, &uneven),
++        Err(Error::Dimensions)
++    ));
++    let batches = [
++        agent.prepare_with_rule(&[&a], Readout::Argmax)?,
++        agent.prepare_with_rule(&[&closed], Readout::Argmax)?,
++        agent.prepare_returns(&[&a], &[0.25])?,
++    ];
++    let mut replay = Replay::schedule(&agent, &batches)?;
++    assert!(matches!(&replay.tapes, Tapes::Labels(_)));
++    let mut reference = agent.clone();
++    for batch in &batches {
++        assert_eq!(
++            replay.update(&mut agent, batch, 0.01)?,
++            reference.at_rate(0.01).prepared(batch)?
++        );
++    }
++    compare(&agent, &reference)
++}
+diff --git a/bench/compare/training/control_profile_checks.py b/bench/compare/training/control_profile_checks.py
+--- a/bench/compare/training/control_profile_checks.py
++++ b/bench/compare/training/control_profile_checks.py
+@@ -169,6 +169,10 @@
+     if spec["engine"] != "gradient" or not build or not build.get("root_gradient"):
+         return set()
+     live = _live_counts(data)
++    # The single-tape worker makes one decision for the complete schedule,
++    # even when the driver later partitions it into independent fit groups.
++    if build.get("single_root_gradient"):
++        return set(range(len(live))) if all(live) else set()
+     if not live[0]:
+         return set()
+     width = 1 if spec["boundary"] == "step" else spec.get("group_steps", len(live))
+diff --git a/bench/compare/tests/q_control/test_control_dispatch.py b/bench/compare/tests/q_control/test_control_dispatch.py
+--- a/bench/compare/tests/q_control/test_control_dispatch.py
++++ b/bench/compare/tests/q_control/test_control_dispatch.py
+@@ -291,6 +291,25 @@
+         spec["method"] = "returns"
+         traces.check_dispatch(report, header, 1)
+ 
++    def test_single_tape_gradient_falls_back_for_the_entire_schedule(self):
++        spec = dict(engine="gradient", method="double", boundary="fit",
++                    steps=6, group_steps=3, sync=1, batch=1)
++        data = {"spec": spec, "samples": [{"discount": x} for x in [1, 1, 1, 1, 1, 0]]}
++        build = dict(eager_cuda=True, grouped_refresh=True, single_root_gradient=True,
++                     reuse_synced_scores=True, root_gradient=True)
++        header = {"problem": data, "build": build}
++        groups = {"refresh_kernel_x": {"calls": 6}, "gemm": {"calls": 44}}
++        report = {"kernel_breakdown": groups}
++        traces.check_dispatch(report, header, 1)
++        traces.check_gemm(report, header, 1, "train", "gemm")
++        data["samples"][-1]["discount"] = 1
++        with self.assertRaisesRegex(ValueError, "expected 12 refresh_kernel_"):
++            traces.check_dispatch(report, header, 1)
++        groups["refresh_kernel_x"]["calls"] = 12
++        groups["gemm"]["calls"] = 54
++        traces.check_dispatch(report, header, 1)
++        traces.check_gemm(report, header, 1, "train", "gemm")
++
+     def test_gradient_refresh_is_one_launch_per_step_only_on_new_binaries(self):
+         spec = {"engine": "gradient", "steps": 3}
+         build = {"eager_cuda": True, "grouped_refresh": True}

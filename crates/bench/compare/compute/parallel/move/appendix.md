@@ -1,0 +1,3 @@
+# Additional Development Controls
+
+After opening the original comparison, the batch mean payment fell between nine and ten successor requests. Before running these additional controls, fix widths nine and ten separately. Add a policy that scores ten moves with probability mean(B) minus nine and otherwise scores nine, before inspecting any successor. Its probability uses all 48 priors. It transfers expected budget across roots. All three additions use the same score decision. Keep the existing gate on the original controls alone. Show the range of mean differences after deleting any single history from the paired scores. Leave the batch schedule fixed for this sensitivity check. Give examples using zero-based history IDs. No new calls.

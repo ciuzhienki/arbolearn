@@ -1,0 +1,514 @@
+diff --git a/bench/compare/training/control_profile_checks.py b/bench/compare/training/control_profile_checks.py
+index 6fe6d4b..f458274 100644
+--- a/bench/compare/training/control_profile_checks.py
++++ b/bench/compare/training/control_profile_checks.py
+@@ -288,7 +288,7 @@ def check_dispatch(report, header, repeat, operation="train"):
+     ):
+         # The same refresh launch also saves the previous loss after
+         # the first update in a gradient fit.
+-        # Recorded roots have 6 columns, 4 target and 4 online tensors.
++        # Recorded roots have 7 columns, 4 target and 4 online tensors.
+         # The optional preceding loss is still within the second chunk.
+         expected["refresh_kernel_"] = steps + len(_root_updates(data, build))
+     if operation == "train" and build.get("row_losses"):
+diff --git a/burn/bench/q_control/rolling/batch.rs b/burn/bench/q_control/rolling/batch.rs
+index 8dc55a5..f44fa56 100644
+--- a/burn/bench/q_control/rolling/batch.rs
++++ b/burn/bench/q_control/rolling/batch.rs
+@@ -108,6 +108,38 @@ impl Batch {
+ 
+     // Slot order is current, taken, base, followed for bootstraps by next, legal ranks, and discounts. Extract views without a device barrier.
+     pub(in crate::dqn) fn recorded_inputs(&self) -> Result<Vec<CubeTensor>, Error> {
++        self.graph_columns(None)
++    }
++
++    // Keep the recording's writable restore slot separate from the constant
++    // source used when every successor is live. Both start with valid row IDs.
++    #[cfg(feature = "profile-root-gradient")]
++    pub(in crate::dqn) fn record_restore(
++        &mut self,
++        device: &Device,
++    ) -> Result<Tensor<2, Int>, Error> {
++        let [n, _] = self.actions.current.dims();
++        let live = self.successors.as_mut().ok_or(Error::Dimensions)?;
++        if live.restore.is_some() || live.next.dims()[0] != n {
++            return Err(Error::Dimensions);
++        }
++        let rows = i32::try_from(n).map_err(|_| Error::Dimensions)?;
++        let identity = || {
++            Tensor::from_data(
++                burn::tensor::TensorData::new((0..rows).collect::<Vec<_>>(), [n, 1]),
++                device,
++            )
++        };
++        live.restore = Some(identity());
++        Ok(identity())
++    }
++
++    // Gradient recordings append restore IDs. Whole-fit recordings still
++    // require a dense, already expanded layout and exactly six bootstrap slots.
++    pub(in crate::dqn) fn graph_columns(
++        &self,
++        identity: Option<&Tensor<2, Int>>,
++    ) -> Result<Vec<CubeTensor>, Error> {
+         let [n, inputs] = self.actions.current.dims();
+         if self.actions.current.is_tracked()
+             || self.actions.taken.dims() != [n, 1]
+@@ -115,7 +147,7 @@ impl Batch {
+         {
+             return Err(Error::Dimensions);
+         }
+-        let mut data = Vec::with_capacity(6);
++        let mut data = Vec::with_capacity(6 + usize::from(identity.is_some()));
+         data.extend([
+             matrix(&self.actions.current)?,
+             indices(&self.actions.taken)?,
+@@ -123,15 +155,28 @@ impl Batch {
+         ]);
+         if let Some(live) = &self.successors {
+             let order = live.argmax_order()?;
+-            if live.restore.is_some()
+-                || live.next.dims() != [n, inputs]
+-                || order.dims()[0] != n
++            let [m, width] = live.next.dims();
++            if m == 0
++                || m > n
++                || width != inputs
++                || order.dims()[0] != m
++                || (live.restore.is_none() && m != n)
++                || (identity.is_none() && live.restore.is_some())
+                 || live.weights.dims() != [n, 1]
+                 || n > u32::MAX as usize / 32
+             {
+                 return Err(Error::Dimensions);
+             }
+             data.extend([matrix(&live.next)?, indices(order)?, matrix(&live.weights)?]);
++            if let Some(identity) = identity {
++                let restore = live.restore.as_ref().unwrap_or(identity);
++                if restore.dims() != [n, 1] {
++                    return Err(Error::Dimensions);
++                }
++                data.push(indices(restore)?);
++            }
++        } else if identity.is_some() {
++            return Err(Error::Dimensions);
+         }
+         let first = data.first().ok_or(Error::Dimensions)?;
+         if data.iter().any(|t| {
+diff --git a/burn/src/_capture/gradient.rs b/burn/src/_capture/gradient.rs
+index d1cfe64..70f1d84 100644
+--- a/burn/src/_capture/gradient.rs
++++ b/burn/src/_capture/gradient.rs
+@@ -287,6 +287,8 @@ pub(crate) struct Gradient<M> {
+     run: Recording<Backward>,
+     slots: Slots,
+     inputs: Vec<CubeTensor>,
++    #[cfg(feature = "profile-root-gradient")]
++    prefixes: Option<std::ops::Range<usize>>,
+     model: M,
+ }
+ 
+@@ -317,10 +319,23 @@ impl<M: Snapshot> Gradient<M> {
+             run,
+             slots,
+             inputs,
++            #[cfg(feature = "profile-root-gradient")]
++            prefixes: None,
+             model,
+         })
+     }
+ 
++    // Opt in only for a contiguous group of initialized input matrices.
++    // The graph must ignore all rows beyond the refreshed prefix.
++    #[cfg(feature = "profile-root-gradient")]
++    pub(crate) fn with_prefixes(mut self, columns: std::ops::Range<usize>) -> Result<Self, Error> {
++        if columns.is_empty() || columns.end > self.inputs.len() {
++            return Err(Error::Dimensions);
++        }
++        self.prefixes = Some(columns);
++        Ok(self)
++    }
++
+     pub(crate) fn check(&self, device: &Device) -> Result<(), Error> {
+         self.run.check_stream()?;
+         if *device != self.run.device {
+@@ -340,7 +355,15 @@ impl<M: Snapshot> Gradient<M> {
+         }
+         let mut inputs = Inputs::default();
+         let mut sources = sources.into_iter();
+-        for dst in &self.inputs {
++        let mut slots = self.inputs.iter();
++        #[cfg(feature = "profile-root-gradient")]
++        if let Some(columns) = &self.prefixes {
++            for dst in slots.by_ref().take(columns.start) {
++                inputs.push(dst, sources.next().ok_or(Error::Dimensions)?)?;
++            }
++            inputs.push_prefixes(slots.by_ref().take(columns.len()), &mut sources)?;
++        }
++        for dst in slots.by_ref() {
+             inputs.push(dst, sources.next().ok_or(Error::Dimensions)?)?;
+         }
+         if sources.next().is_some() {
+diff --git a/burn/src/_cube/refresh/tests.rs b/burn/src/_cube/refresh/tests.rs
+index fbc9b56..57cba98 100644
+--- a/burn/src/_cube/refresh/tests.rs
++++ b/burn/src/_cube/refresh/tests.rs
+@@ -282,3 +282,45 @@ fn packed_reports_reject_wrong_shapes_aliasing_and_non_finite_prefixes() -> Resu
+     );
+     Ok(())
+ }
++
++#[cfg(feature = "profile-root-gradient")]
++#[test]
++fn prefix_slots_preserve_the_suffix_and_check_aliases_before_upload() -> Result<(), Error> {
++    let d = Device::cuda(0);
++    assert!(eager_cuda(&d));
++    let base = BurnTensor::<2>::from_floats([[1., 2.], [3., 4.], [5., 6.]], &d);
++    let dst = raw(&base).ok_or(Error::Dimensions)?;
++    let zeros =
++        |rows, width| raw(&BurnTensor::<2>::zeros([rows, width], &d)).ok_or(Error::Dimensions);
++    let prefix = |src| {
++        let mut inputs = Inputs::default();
++        inputs.push_prefixes([&dst].into_iter(), &mut [src].into_iter())?;
++        inputs.upload(|| Ok(()))
++    };
++    assert_eq!(
++        Inputs::default().push(&dst, zeros(1, 2)?),
++        Err(Error::Dimensions)
++    );
++    assert_eq!(prefix(zeros(4, 2)?), Err(Error::Dimensions));
++    assert_eq!(prefix(zeros(2, 3)?), Err(Error::Dimensions));
++    assert_eq!(prefix(dst.clone()), Err(Error::Dimensions));
++    assert_eq!(
++        prefix(StreamId::allocate().executes(|| zeros(1, 2))?),
++        Err(Error::Dimensions)
++    );
++    let second = zeros(3, 1)?;
++    let mut inputs = Inputs::default();
++    assert_eq!(
++        inputs.push_prefixes(
++            [&dst, &second].into_iter(),
++            &mut [zeros(1, 2)?, zeros(2, 1)?].into_iter()
++        ),
++        Err(Error::Dimensions)
++    );
++    prefix(zeros(1, 2)?)?;
++    assert_eq!(
++        base.try_into_vec_as::<f32>().map_err(|_| Error::Output)?,
++        [0., 0., 3., 4., 5., 6.]
++    );
++    Ok(())
++}
+diff --git a/burn/src/_cube/refresh.rs b/burn/src/_cube/refresh.rs
+index eab2b5a..2e87000 100644
+--- a/burn/src/_cube/refresh.rs
++++ b/burn/src/_cube/refresh.rs
+@@ -49,6 +49,61 @@ pub(crate) struct Inputs(Vec<(CubeTensor, CubeTensor)>);
+ 
+ impl Inputs {
+     pub(crate) fn push(&mut self, dst: &CubeTensor, src: CubeTensor) -> Result<(), Error> {
++        if src.shape() != dst.shape() {
++            return Err(Error::Dimensions);
++        }
++        self.push_checked(dst, src)
++    }
++
++    // The owner guarantees initialized, private slots and masks every suffix
++    // during consumption. All columns in this set share the same live rows.
++    #[cfg(feature = "profile-root-gradient")]
++    pub(crate) fn push_prefixes<'a>(
++        &mut self,
++        slots: impl Iterator<Item = &'a CubeTensor>,
++        sources: &mut impl Iterator<Item = CubeTensor>,
++    ) -> Result<(), Error> {
++        fn matrix(x: &CubeTensor) -> Result<(usize, usize), Error> {
++            let strides: &[usize] = x.meta.strides();
++            let (&[rows, width], &[stride, 1]) = (x.meta.shape().as_slice(), strides) else {
++                return Err(Error::Dimensions);
++            };
++            // Contiguous columns, optionally padded between rows. Verify the
++            // last addressed byte even when the handle represents a subview.
++            let bytes = rows
++                .checked_sub(1)
++                .and_then(|r| r.checked_mul(stride))
++                .and_then(|offset| offset.checked_add(width))
++                .and_then(|end| end.checked_mul(4));
++            if width == 0
++                || stride < width
++                || !matches!(x.dtype, DType::F32 | DType::I32)
++                || x.handle.stream != StreamId::current()
++                || x.handle.service != x.client.service_id()
++                || bytes.is_none_or(|n| n > u32::MAX as usize || n as u64 > x.handle.size_in_used())
++            {
++                return Err(Error::Dimensions);
++            }
++            Ok((rows, width))
++        }
++
++        let mut common = None;
++        for dst in slots {
++            let src = sources.next().ok_or(Error::Dimensions)?;
++            let (n, width) = matrix(dst)?;
++            let (m, other) = matrix(&src)?;
++            if m > n || width != other || common.replace((n, m)).is_some_and(|dims| dims != (n, m))
++            {
++                return Err(Error::Dimensions);
++            }
++            // The existing linear view honors the original strides. The
++            // copy kernel only writes positions in bounds for the source.
++            self.push_checked(dst, src)?;
++        }
++        Ok(())
++    }
++
++    fn push_checked(&mut self, dst: &CubeTensor, src: CubeTensor) -> Result<(), Error> {
+         if src.device != dst.device
+             || src.handle.service != dst.handle.service
+             || dst.handle.stream != StreamId::current()
+@@ -61,7 +116,6 @@ impl Inputs {
+                 src.dtype,
+                 DType::F32 | DType::I32 | DType::Bool(BoolStore::U8 | BoolStore::Native)
+             )
+-            || src.shape() != dst.shape()
+             || !(1..=u32::MAX as usize / 4).contains(&src.shape().num_elements())
+             || src.handle.size() > u64::from(u32::MAX)
+             || dst.handle.size() > u64::from(u32::MAX)
+diff --git a/burn/src/dqn/_replay/roots/tests.rs b/burn/src/dqn/_replay/roots/tests.rs
+index e52b5e4..3875d8e 100644
+--- a/burn/src/dqn/_replay/roots/tests.rs
++++ b/burn/src/dqn/_replay/roots/tests.rs
+@@ -70,10 +70,10 @@ fn equal_selectors_respect_legal_order_and_distinct_critics() -> Result<(), Erro
+             other.target = model(&d, [0., 0., 0., 0., 0., 0., 2., -3.])?.valid();
+             let frozen = other.clone();
+             let data = other.prepare_with_rule(&[row], Readout::Argmax)?;
+-            assert_eq!(
++            assert!(matches!(
+                 replay.select(&other, [&data].into_iter()).1,
+-                Objective::Roots
+-            );
++                Objective::Roots(_)
++            ));
+             let result = replay.update(&mut other, &data, 0.02)?;
+             assert_eq!(
+                 result.loss,
+@@ -117,10 +117,10 @@ fn mixed_edges_manual_sync_and_checkpoint_keep_the_live_clocks() -> Result<(), E
+         agent
+             .restore(&expected.checkpoint().map_err(|_| Error::Output)?)
+             .map_err(|_| Error::Output)?;
+-        assert_eq!(
++        assert!(matches!(
+             replay.select(&agent, [&mixed, &full].into_iter()).1,
+-            Objective::Roots
+-        );
++            Objective::Roots(_)
++        ));
+         let steps = [(&mixed, 0.01), (&full, 0.03), (&mixed, 0.005)];
+         let reports = replay.fit(&mut agent, &steps)?;
+         assert_eq!(reports.len(), steps.len());
+@@ -165,10 +165,10 @@ fn unsupported_groups_use_the_original_supervised_tape() -> Result<(), Error> {
+         StreamId::allocate().executes(|| agent.prepare_with_rule(&[&sample], Readout::Argmax))?;
+     let mut expected = agent.clone();
+     for fallback in [&fixed, &ties, &prior, &foreign] {
+-        assert_eq!(
++        assert!(matches!(
+             replay.select(&agent, [&live, fallback].into_iter()).1,
+             Objective::Labels
+-        );
++        ));
+         let actual = replay.fit(&mut agent, &[(&live, 0.01), (fallback, 0.02)])?;
+         assert_eq!(
+             actual,
+@@ -180,10 +180,10 @@ fn unsupported_groups_use_the_original_supervised_tape() -> Result<(), Error> {
+         compare(&agent, &expected)?;
+     }
+     let mut fixed_graph = Replay::record(agent.model(), &d, &fixed)?;
+-    assert_eq!(
++    assert!(matches!(
+         fixed_graph.select(&agent, [&live].into_iter()).1,
+         Objective::Labels
+-    );
++    ));
+     Ok(())
+ }
+ 
+@@ -255,3 +255,50 @@ fn overflowing_an_unchosen_legal_branch_invalidates_the_whole_fit() -> Result<()
+     assert_eq!(replay.update(&mut agent, &good, 0.01)?.loss, 0.5);
+     Ok(())
+ }
++
++#[test]
++fn changing_live_prefixes_restore_edges_and_reject_stale_ids() -> Result<(), Error> {
++    let d = Device::cuda(0);
++    assert!(crate::_cube::eager_cuda(&d));
++    let mut agent = Dqn::new(
++        model(&d, [1., 0., 0., 1., -1., 0., 0., 0.])?,
++        &d,
++        DqnConfig {
++            rule: Rule::Double,
++            gamma: 1.,
++            sync_every: 2,
++            ..Default::default()
++        },
++    )?;
++    let a = live(2., &[1]);
++    let b = live(7., &[2]);
++    let mut closed = a.clone();
++    closed.next = Step::terminal(Discrete::new([f32::NAN], []), -0.5);
++    let prepare = |rows: [&Row<[f32; 1], ()>; 4]| agent.prepare_with_rule(&rows, Readout::Argmax);
++    let one = prepare([&closed, &b, &closed, &closed])?;
++    let two = prepare([&a, &closed, &closed, &b])?;
++    let full = prepare([&b, &a, &b, &a])?;
++    let bad = prepare([&closed, &a, &b, &closed])?;
++    let mut replay = Replay::record(agent.model(), &d, &one)?;
++    let (.., Objective::Roots(identity)) = replay.select(&agent, [&one, &two, &full].into_iter())
++    else {
++        return Err(Error::Output);
++    };
++    let columns = bad
++        .data
++        .single()
++        .ok_or(Error::Output)?
++        .graph_columns(Some(&identity))?;
++    let mut reference = agent.clone();
++    mark_stale(columns.get(6).ok_or(Error::Output)?);
++    assert!(matches!(
++        replay.fit(&mut agent, &[(&full, 0.01), (&bad, 0.01)]),
++        Err(Error::Cuda(_) | Error::Output)
++    ));
++    compare(&agent, &reference)?;
++    let steps = [(&two, 0.01), (&full, 0.02), (&one, 0.03), (&two, 0.01)];
++    for (report, (batch, rate)) in replay.fit(&mut agent, &steps)?.into_iter().zip(steps) {
++        assert_eq!(report, reference.at_rate(rate).prepared(batch)?);
++    }
++    compare(&agent, &reference)
++}
+diff --git a/burn/src/dqn/_replay/roots.rs b/burn/src/dqn/_replay/roots.rs
+index d6c19e8..3d0b87f 100644
+--- a/burn/src/dqn/_replay/roots.rs
++++ b/burn/src/dqn/_replay/roots.rs
+@@ -1,7 +1,8 @@
+ //! Reuse the ordinary Bellman objective in a private supervised recording.
+ //! Only the eager, ordered argmax case is known to need no host projection.
+ use super::{
+-    Batch, CubeTensor, Device, Dqn, Error, Gradient, PreparedBatch, Snapshot, Target, Tensor, raw,
++    Batch, CubeTensor, Device, Dqn, Error, Gradient, Int, PreparedBatch, Snapshot, Target, Tensor,
++    raw,
+ };
+ use crate::dqn::{DqnConfig, Row, Rule};
+ use burn::module::{ModuleVisitor, Param};
+@@ -12,6 +13,7 @@ use mcts::{
+ 
+ pub(super) struct Tape<M> {
+     pub(super) gradient: Gradient<M>,
++    pub(super) identity: Tensor<2, Int>,
+     selector: Rule,
+ }
+ 
+@@ -25,7 +27,11 @@ fn selector(batch: &PreparedBatch) -> Option<Rule> {
+ // Snapshot implementations are sealed. Both the template and the live
+ // target are visited in module order. Inputs checks every refreshed shape,
+ // dtype, device and destination binding along with the online parameters.
+-fn fields(batch: &Batch, target: &impl Snapshot) -> Result<Vec<CubeTensor>, Error> {
++fn fields(
++    batch: &Batch,
++    target: &impl Snapshot,
++    identity: &Tensor<2, Int>,
++) -> Result<Vec<CubeTensor>, Error> {
+     struct Frozen {
+         slots: Vec<CubeTensor>,
+         invalid: bool,
+@@ -47,7 +53,7 @@ fn fields(batch: &Batch, target: &impl Snapshot) -> Result<Vec<CubeTensor>, Erro
+         }
+     }
+     let mut frozen = Frozen {
+-        slots: batch.recorded_inputs()?,
++        slots: batch.graph_columns(Some(identity))?,
+         invalid: false,
+     };
+     let count = frozen.slots.len();
+@@ -90,7 +96,7 @@ impl<M: Snapshot> Tape<M> {
+             gamma: 1.,
+             ..Default::default()
+         };
+-        let batch = Batch::new(
++        let mut batch = Batch::new(
+             &vec![&row; rows],
+             inputs,
+             outputs,
+@@ -99,14 +105,20 @@ impl<M: Snapshot> Tape<M> {
+             device,
+         )?;
+         let target = initial.snapshot(device)?.valid();
+-        let slots = fields(&batch, &target)?;
++        let identity = batch.record_restore(device)?;
++        let slots = fields(&batch, &target, &identity)?;
+         let gradient = Gradient::record(device, initial, slots, move |model| {
+             // The target is detached. Even after a sync both roles read
+             // their own private slots. Never infer equality from the clock.
+             batch.loss(model, Some(Target::Independent(&target)), None)
+-        })?;
++        })?
++        // Only next and ordered ranks can shrink. Both start fully initialized.
++        // Sealed snapshots process rows independently. The restored child on
++        // every open edge is in the refreshed prefix by construction.
++        .with_prefixes(3..5)?;
+         Ok(Some(Self {
+             gradient,
++            identity,
+             selector: rule,
+         }))
+     }
+@@ -125,10 +137,9 @@ impl<M: Snapshot> Tape<M> {
+ pub(super) fn sources<M: Snapshot>(
+     agent: &Dqn<M>,
+     batch: &Batch,
++    identity: &Tensor<2, Int>,
+ ) -> Result<Vec<CubeTensor>, Error> {
+-    // Full rows alias their read-only sources. For a compact batch the
+-    // existing row gather preserves legal order and zero edge discounts.
+-    fields(&batch.dense_snapshot(&agent.device, None)?, &agent.target)
++    fields(batch, &agent.target, identity)
+ }
+ 
+ #[cfg(all(test, not(feature = "cpu"), not(feature = "fusion")))]
+diff --git a/burn/src/dqn/_replay.rs b/burn/src/dqn/_replay.rs
+index bd96f1c..c2ab28a 100644
+--- a/burn/src/dqn/_replay.rs
++++ b/burn/src/dqn/_replay.rs
+@@ -37,16 +37,15 @@ fn inputs(actions: &Actions, labels: &Tensor<2>) -> Result<[CubeTensor; 3], Erro
+ #[cfg(feature = "profile-root-gradient")]
+ mod roots;
+ 
+-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ enum Objective {
+     Labels,
+     #[cfg(feature = "profile-root-gradient")]
+-    Roots,
++    Roots(Tensor<2, Int>),
+ }
+ 
+ impl Objective {
+     fn sources<M: Snapshot>(
+-        self,
++        &self,
+         agent: &Dqn<M>,
+         data: &Batch,
+         synced: bool,
+@@ -67,7 +66,7 @@ impl Objective {
+                 )
+             }
+             #[cfg(feature = "profile-root-gradient")]
+-            Self::Roots => (None, roots::sources(agent, data)?),
++            Self::Roots(identity) => (None, roots::sources(agent, data, identity)?),
+         };
+         Ok(labels.into_iter().flatten().chain(roots))
+     }
+@@ -120,7 +119,7 @@ impl<M: Snapshot> Replay<M> {
+         if let Some(tape) = self.roots.as_mut()
+             && tape.accepts(_agent, _batches)
+         {
+-            return (&mut tape.gradient, Objective::Roots);
++            return (&mut tape.gradient, Objective::Roots(tape.identity.clone()));
+         }
+         (&mut self.gradient, Objective::Labels)
+     }

@@ -1,0 +1,11 @@
+# Align the loaded vendor libraries on T4
+
+Check the [recovery](study/recovery.md) panel C before any follow-up. All runs passed the numerical comparisons and the three timing gates. Inspection of the loaded libraries then found the same difference at every isolated start. The Python environment had CUDA 12 packages in both sessions. Rust on the recovery host actually loaded `libcublas.so.13.1.1.3` and `libcublasLt.so.13.1.1.3`. JAX on that host and both workers on A reported the CUDA 12 filenames. Preserve all results. Label the original C a mixed-library comparison.
+
+## One controlled diagnostic
+
+The pinned `cudarc` 0.19.10 source in `src/lib.rs`, `get_lib_name_candidates`, tries unversioned shared objects before the major-version names. A host providing an unversioned entry can therefore win even when directories containing a different major- version file come first on the loader path. Test private aliases for the two matrix libraries in the existing isolated CUDA 12 installation. Prepend only that alias directory. Leave the host driver alone. Require the correct library names at **every** recorded start. Retain setup logs and the full receipt. A missing or unexpected library invalidates the alignment claim.
+
+Repeat the same C seeds, measured source inventory, CPU and device request, hardware class, pinned Python packages, Rust compiler, build arguments, process order, call counts, thresholds and statistical calculations once, under the [same cap](study/confirmation.md). Check workload and replay hashes between the two runs. Compare all numerical controls, timing limits, per-task behavior and changes in loaded libraries. The order medians, cold start, memory, clocks and cost remain disclosures. No restarting a performance or accuracy failure. An isolated packaging error before measurement permits one correction. Use the same archived C for the primary comparison, without adding a new independent panel. This checks sensitivity to the runtime environment, with a new allocation on the same provider. The two allocations cannot identify a causal library effect.
+
+This diagnostic can support a recommendation limited to this graph, workload, hardware class and observed runtime versions. It cannot establish that every T4 workload benefits or promote a general training default.

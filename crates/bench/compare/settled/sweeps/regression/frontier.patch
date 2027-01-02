@@ -1,0 +1,165 @@
+--- a/src/rl/planning/proposals/_sweep.rs
++++ b/src/rl/planning/proposals/_sweep.rs
+@@ -100,23 +100,20 @@
+         T: FnMut(&S, &M::Action, &mut Rng) -> Result<Step<S>, D>,
+     {
+         let full = Outcomes::new(plans, roots.len(), self.config.simulations, width);
+-        Ok(self
+-            .run_sweep(roots, guidance, trace, width, full)?
+-            .finish())
+-    }
+-
+-    #[inline]
+-    fn run_sweep<S, D, R: Readout<S, D, M>>(
+-        &mut self,
++        let mut batch = self.frontier(roots, width, trace, full);
++        self.run_sweep(roots, guidance, width, &mut batch)?;
++        Ok(batch.readout.finish())
++    }
++
++    fn frontier<S, R>(
++        &self,
+         roots: &[(u64, &S)],
+-        guidance: Vec<Prediction<M::Parameters>>,
++        width: u32,
+         trace: Lambda,
+-        width: u32,
+         readout: R,
+-    ) -> Result<R, Error<D, M::Error>>
+-    where
+-        M: Proposal<S>,
+-        T: FnMut(&S, &M::Action, &mut Rng) -> Result<Step<S>, D>,
++    ) -> Frontier<S, M::Parameters, R>
++    where
++        M: Proposal<S>,
+     {
+         // For one pass that normally caches outcomes, bound temporary successor rows by the larger axis. Respect all explicit limits.
+         let limit = if self.batch_limit.is_none() && self.config.caches_outcomes() {
+@@ -124,14 +121,27 @@
+         } else {
+             self.limit()
+         };
+-        let budget = self.config.simulations;
+-        let mut batch = Frontier {
++        Frontier {
+             readout,
+             limit,
+             live: Vec::new(),
+             predictions: Vec::new(),
+             trace,
+-        };
++        }
++    }
++
++    fn run_sweep<S, D>(
++        &mut self,
++        roots: &[(u64, &S)],
++        guidance: Vec<Prediction<M::Parameters>>,
++        width: u32,
++        batch: &mut Frontier<S, M::Parameters, impl Readout<S, D, M>>,
++    ) -> Result<(), Error<D, M::Error>>
++    where
++        M: Proposal<S>,
++        T: FnMut(&S, &M::Action, &mut Rng) -> Result<Step<S>, D>,
++    {
++        let budget = self.config.simulations;
+         let scenarios = self.config.schedule.scenarios;
+         let mut streams = Vec::new();
+         for (row, ((seed, state), prediction)) in roots.iter().copied().zip(guidance).enumerate() {
+@@ -147,13 +157,13 @@
+                 let action = self.model.action(candidate);
+                 batch.readout.open(state, &action, candidate, slot)?;
+                 let seed = dynamics.root(scenarios, slot as usize, 0);
+-                self.visit(&mut batch, row, slot as usize, state, &action, seed)?;
++                self.visit(batch, row, slot as usize, state, &action, seed)?;
+             }
+             if budget > width {
+                 streams.push(dynamics);
+             }
+         }
+-        self.finish_sweep(&mut batch)?;
++        self.finish_sweep(batch)?;
+         let mut completed = width;
+         let mut round = 1;
+         while completed < budget {
+@@ -171,18 +181,19 @@
+                     let seed = dynamics.root(scenarios, slot, round);
+                     if let Some(candidate) = candidate {
+                         let action = self.model.action(candidate);
+-                        self.visit(&mut batch, row, slot, state, &action, seed)?;
++                        self.visit(batch, row, slot, state, &action, seed)?;
+                     }
+                 }
+             }
+             // Resolve each slot before revisiting it, even across a batch boundary.
+-            self.finish_sweep(&mut batch)?;
++            self.finish_sweep(batch)?;
+             completed += slots;
+             round += 1;
+         }
+-        Ok(batch.readout)
+-    }
+-
++        Ok(())
++    }
++
++    #[inline]
+     fn visit<S, D>(
+         &mut self,
+         batch: &mut Frontier<S, M::Parameters, impl Readout<S, D, M>>,
+--- a/src/rl/planning/proposals/_sweep/bounded.rs
++++ b/src/rl/planning/proposals/_sweep/bounded.rs
+@@ -152,7 +152,9 @@
+                 .try_reserve_exact(count)
+                 .map_err(|_| sampled::Error::InvalidConfig)?;
+             evidence.active.resize(count, false);
+-            let evidence = self.run_sweep(group, outputs, trace, width, evidence)?;
++            let mut batch = self.frontier(group, width, trace, evidence);
++            self.run_sweep(group, outputs, width, &mut batch)?;
++            let evidence = batch.readout;
+             for (row, bounds) in evidence
+                 .candidates
+                 .chunks_exact(evidence.width)
+--- a/src/rl/planning/proposals/_sweep/outcomes.rs
++++ b/src/rl/planning/proposals/_sweep/outcomes.rs
+@@ -10,7 +10,8 @@
+     budget: u32,
+     width: u32,
+     extra: u32,
+-    probability: [f64; 2],
++    regular: f64,
++    extended: f64,
+ }
+ 
+ impl<'a, C> Outcomes<'a, C> {
+@@ -32,7 +33,8 @@
+             budget,
+             width,
+             extra: passes.extra,
+-            probability: [complete / total, (complete + 1.) / total],
++            regular: complete / total,
++            extended: (complete + 1.) / total,
+         }
+     }
+ }
+@@ -66,7 +68,11 @@
+                 action: candidate,
+                 visits: 0,
+                 mean: 0.,
+-                probability: self.probability[usize::from(slot < self.extra)],
++                probability: if slot < self.extra {
++                    self.extended
++                } else {
++                    self.regular
++                },
+             });
+         Ok(())
+     }
+@@ -115,6 +121,7 @@
+         slots
+     }
+ 
++    #[inline]
+     fn scheduled(
+         &self,
+         row: usize,

@@ -1,0 +1,31 @@
+# Sharing Work in Tracking
+
+## Hypothesis
+
+Unvisited legal actions at a decision node share a completed value and a count of zero. They therefore share an exponential in the standardized Tracking policy. The mass still needs all the individual weights in the same order. But the best unseen competitor is the first one with maximum prior. Test whether using it once speeds up the [device search](../../../../../device/src/kernel/policy.rs) on real hardware. This is a change to execution, with no new tuning input. A change in the root report or final action disqualifies it. These observations cannot check all interior links.
+
+Use the [frozen candidate](mask.patch). For a positive prior, its unvisited weight is the product of that prior and a shared nonnegative factor. Multiplication by that factor, division by a common positive normalizer, and multiplication by the parent count preserve weak order in the working precision. When rounded results tie, the larger prior wins. The earlier slot wins a remaining tie. Zero weights and the case of no positive unseen prior follow the same tie rule. Keep all visited actions in the comparison. Visit them and the first unseen maximum in slot order, including the last bit of a 32-bit mask.
+
+In the [reference](../../../../../device/src/kernel/policy.rs), only a positive prior can alter the supported maximum. If all unseen priors are zero, the completion cannot change this maximum or the denominator. For [double precision](../../../../../device/src/kernel/tilt.rs), the original weight is exactly the prior times the exponential of the scaled gap. The special encoding of tail probabilities applies to single precision alone.
+
+The proof assumes finite scores, a common completed estimate, the same normalization order, and the rounding operations of the reference kernel. Check the actual compiled result. Do not generalize it to rescaled coordinates, single precision with tail recovery, or other compilers from this experiment alone. No part of the proposed branch handles root selection, the first choice, tables of width two or above 32, chance, UCT, PUCT, or nonstandard units. A wider table can still have a node with only one or two legal moves.
+
+## Comparisons
+
+Use [Tag and Stations](../waves/world.md) with two fresh 256-bit commitments. Each panel supplies a different map per game from the reserved `0x74` prefix. Shuffle cases by a domain-separated hash of the key and cell label. For each map, uniformly order starts without replacement using the same generator as [the resident study](../waves/measure.rs). Share prefixes across budgets and configurations. Keep both panels hidden until the worker completes all inputs.
+
+For the original and candidate libraries in one process, compare their resident tree sizes, actions, integer visits and every bit of all reported values, action values, improved policies, and policy values. Count the action array as part of the complete report. Require the visit budget and finite outputs for each row independently. Retain short checksums for diagnostics. Identity is checked by full byte comparisons before computing those checksums.
+
+- Test double-precision Tracking at 32 and 128 visits with 1, 64, and 1,024 roots. Use the default 16 candidates in both games, with a cap of four available actions in Tag. Add T4 in Stations, the independent fixed choice. This gives 18 comparisons.
+- Check the fallback paths at 128 visits with 1 and 1,024 roots. Use single-precision T16, double-precision PUCT and double-precision UCT, all with the default root. This gives 12 checks on unchanged work, including spillover from code size or register pressure.
+- Run two unchanged builds for 18 controls, matching every Tracking workload at both budgets. Run these in a separate process. Compare the first library's output checksums with those of the matching candidate trial.
+
+Measure packing, setup submission, and the first full report separately. The first library goes first and can pay for context startup. Draw no comparison of cold latency from these calls. Measure fresh searches with synchronous action transfer. Include one warm group, then 16 measured groups. Each group uses a uniformly drawn order followed immediately by its reversal. Compare sums of the two clocks per arm. Determine the order from the corresponding bit of an independent 64-bit word per case. Check every action vector against the full report outside timing.
+
+## Decision Rule
+
+Report both panel medians of the candidate to reference time ratio and the median, seventh, and 26th order statistics of the 32 pooled groups. Under independent continuous observations with a common median the two-sided error probability is twice the lower binomial tail through six of 32 fair trials. The sum of these bounds across 48 rows is below 0.026. Consecutive dispatches share a card, clock regime, and map. Treat the intervals as repeatability checks on this machine only. Report latency, effective roots and transitions per second, transfer bytes, and tree storage.
+
+Call a row faster if the upper endpoint is below 0.95 and both map medians are below one. Flag a slowdown if the lower endpoint exceeds 1.05 and both map medians exceed one. Flag timing confounding if an unchanged-build panel median leaves [0.98, 1.02] or its pooled interval leaves [0.95, 1.05] for any control shape. Treat a gain as robust to the control only when the candidate upper endpoint divided by the matching control lower endpoint is also below 0.95. This is a sensitivity check on a pair of noisy ratios. Neither a neutral decision nor a failure to detect harm proves equivalence.
+
+Advance the exact patch to broader engineering validation only with all identity checks, no control flag, no slowdown in any active or fallback row, and for each game at least one fixed pairing of batch size and configuration that is faster and robust to the control at both budgets. In addition, require a pooled upper endpoint below 1.05 for every active and fallback row. Inspect the unrounded results without deleting unfavorable cells. A failure at narrow widths can motivate a separate, independently tested implementation. It cannot authorize a width cutoff selected here. This trial alone cannot establish portability or change the default search policy.

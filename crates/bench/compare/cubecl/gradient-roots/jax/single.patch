@@ -1,0 +1,98 @@
+--- a/bench/compare/training/control_config.py
++++ b/bench/compare/training/control_config.py
+@@ -140,7 +140,17 @@
+             cli.error(
+                 "--group-steps needs --boundary fit and burn, gradient, rolling or a CPU schedule"
+             )
+-        if args.jax_static or args.jax_unroll > width or getattr(args, "hlo", False):
++        whole = (
++            args.engine == "rolling"
++            and width == args.steps
++            and not args.defer_losses
++            and not args.jax_controls
++        )
++        if (
++            (args.jax_static and not whole)
++            or args.jax_unroll > width
++            or getattr(args, "hlo", False)
++        ):
+             cli.error(
+                 "--group-steps needs a scan with unroll at most the group size and no HLO dump"
+             )
+@@ -195,6 +205,25 @@
+     if cpu_async is not None:
+         jax.config.update("jax_cpu_enable_async_dispatch", cpu_async)
+     jax.config.update("jax_default_matmul_precision", "highest")
++
++
++def jax_input(record):
++    """One synchronized group already exposes every loss at the end of a fit."""
++    spec = record["problem"]["spec"]
++    if not record.get("jax_static") or "group_steps" not in spec:
++        return record
++    if (
++        spec["engine"] != "rolling"
++        or spec["boundary"] != "fit"
++        or spec["group_steps"] != spec["steps"]
++        or spec.get("defer_losses")
++        or record.get("jax_controls")
++        or record.get("model_transfer")
++        or record["backend"] != "gpu"
++    ):
++        raise ValueError("expected one complete resident rolling group")
++    shape = {k: v for k, v in spec.items() if k != "group_steps"}
++    return record | {"problem": record["problem"] | {"spec": shape}}
+
+
+ def jax_options(args):
+--- a/bench/compare/training/control.py
++++ b/bench/compare/training/control.py
+@@ -18,6 +18,7 @@
+     check_spec,
+     configure,
+     controller_request,
++    jax_input,
+     jax_options,
+     pair_order,
+     process,
+@@ -327,7 +328,7 @@
+     if name == "jax":
+         if replay is None:
+             raise ValueError("JAX requires an initialized replay")
+-        result = call(worker, replay | jax_options(args))
++        result = call(worker, jax_input(replay | jax_options(args)))
+         check_cpu_dispatch(args, result)
+     else:
+         result = require_host_result(read(worker))
+--- a/bench/compare/training/control_profile.py
++++ b/bench/compare/training/control_profile.py
+@@ -22,6 +22,7 @@
+     check_spec,
+     configure,
+     execution_options,
++    jax_input,
+     jax_options,
+     process,
+     profile_environment,
+@@ -92,7 +93,11 @@
+
+ def begin_worker(args, w, spec, problem):
+     """Verify the worker that runs the experiment, including a JAX peer."""
+-    header = require_host_result(read(w)) if problem is None else call(w, problem)
++    header = (
++        require_host_result(read(w))
++        if problem is None
++        else call(w, jax_input(problem))
++    )
+     if header["backend"] != ("cpu" if args.cpu else "gpu"):
+         raise ValueError("unexpected worker backend")
+     replay = problem or header
+@@ -255,7 +260,7 @@
+         check_spec(problem, spec)
+         if args.operation == "train":
+             execution["jax_successor_rows"] = jax_successor_rows(problem)
+-        requests.insert(0, problem)
++        requests.insert(0, jax_input(problem))
+         program = [sys.executable, JAX_WORKER]
+     args.output.parent.mkdir(parents=True, exist_ok=True)
+     if args.hlo:

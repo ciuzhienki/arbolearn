@@ -1,0 +1,33 @@
+--- a/src/_capture.rs
++++ b/src/_capture.rs
+@@ -45,15 +45,21 @@
+         let dispatch = device.as_dispatch();
+         Dispatch::graph_prepare(dispatch).map_err(|_| Error::Cuda("preparing a Burn graph"))?;
+-        // Keep outputs alive through each warmup. Lazy fusion can otherwise
+-        // discard the work whose scratch space needs to be populated.
+-        for _ in 0..3 {
+-            let out = make()?;
+-            device
+-                .sync()
+-                .map_err(|_| Error::Cuda("synchronizing before graph capture"))?;
+-            drop(out);
++        // 0.23 plans storage before recording. Planning runs must be
++        // closed with their outputs still live, without reads or barriers.
++        let window = Window(device);
++        for run in 0..4 {
++            if run != 0 {
++                Dispatch::graph_start_run(dispatch)
++                    .map_err(|_| Error::Cuda("starting a Burn planning run"))?;
++            }
++            let planned = make()?;
++            let settled = Dispatch::graph_end_run(dispatch)
++                .map_err(|_| Error::Cuda("finishing a Burn planning run"))?;
++            drop(planned);
++            if settled {
++                break;
++            }
+         }
+         Dispatch::graph_start_capture(dispatch).map_err(|_| Error::Cuda("opening Burn graph"))?;
+-        let window = Window(device);
+         let output = make()?;
+         std::mem::forget(window);

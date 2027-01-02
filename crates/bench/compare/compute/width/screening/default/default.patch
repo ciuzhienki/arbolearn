@@ -1,0 +1,408 @@
+--- a/src/rl/mdp/_lookahead.rs
++++ b/src/rl/mdp/_lookahead.rs
+@@ -271,10 +271,14 @@
+         limit: usize,
+         rule: R,
+     ) -> Result<Iteration<R>, Error> {
+-        Sweep::new(self, rule)?.solve::<false>(gamma, tolerance, limit)
++        Sweep::new(self, rule)?.solve(gamma, tolerance, limit, Scans::Dense)
+     }
+ 
+     /// Synchronous maximizing updates from zero. Ties use the lower index. Check [`Solution::residual`] for convergence, particularly at a discount of one.
++    ///
++    /// Long solves can skip provably losing scores. The check starts after ten complete sweeps and falls back to full scans when two consecutive checks together save fewer than one action per state on average. Results include the same final residual check as [`Self::dense_value_iteration`].
++    ///
++    /// The optional cache costs four indices and two `f64` numbers per state. Its payload is limited to one eighth of the transition table. Use [`Self::dense_value_iteration`] to rule out that allocation or [`Self::screened_value_iteration`] to try screening earlier and on narrower tables.
+     ///
+     /// # Errors
+     ///
+@@ -285,36 +289,51 @@
+         tolerance: f64,
+         limit: usize,
+     ) -> Result<Solution, Error> {
+-        self.maximize::<false>(gamma, tolerance, limit)
+-    }
+-
+-    /// Compute the same solution as [`Self::value_iteration`], skipping actions whose scores provably cannot win this check.
+-    ///
+-    /// Useful for many updates with wide action sets and persistent gaps. Each check recomputes the leaders. Close contests can require a full scan. The first nine checks always use full scans, and narrow models stay on that path.
+-    ///
+-    /// Screening requests four extra indices and two `f64` values per state. If reservation fails, the solver continues with full scans. Use [`Self::value_iteration`] for short runs or to avoid this allocation.
++        self.maximize(gamma, tolerance, limit, Scans::Automatic)
++    }
++
++    /// Run [`Self::value_iteration`] with a full scan of every legal action on every check and no screening cache.
+     ///
+     /// # Errors
+     ///
+-    /// Same checks as [`Self::value_iteration`], including non-finite scores of losing actions.
+-    pub fn screened_value_iteration(
++    /// Same checks as [`Self::value_iteration`].
++    pub fn dense_value_iteration(
+         &self,
+         gamma: f64,
+         tolerance: f64,
+         limit: usize,
+     ) -> Result<Solution, Error> {
+-        self.maximize::<true>(gamma, tolerance, limit)
+-    }
+-
+-    fn maximize<const SCREEN: bool>(
++        self.maximize(gamma, tolerance, limit, Scans::Dense)
++    }
++
++    /// Compute the same solution as [`Self::value_iteration`], skipping actions whose scores provably cannot win this check.
++    ///
++    /// Useful for many updates with wide action sets and persistent gaps. Each check recomputes the leaders. Close contests can require a full scan. The first nine checks always use full scans, and narrow models stay on that path.
++    ///
++    /// Screening requests four extra indices and two `f64` values per state. If reservation fails, the solver continues with full scans. Use [`Self::dense_value_iteration`] to avoid this allocation.
++    ///
++    /// # Errors
++    ///
++    /// Same checks as [`Self::value_iteration`], including non-finite scores of losing actions.
++    pub fn screened_value_iteration(
+         &self,
+         gamma: f64,
+         tolerance: f64,
+         limit: usize,
+     ) -> Result<Solution, Error> {
++        self.maximize(gamma, tolerance, limit, Scans::Screened)
++    }
++
++    fn maximize(
++        &self,
++        gamma: f64,
++        tolerance: f64,
++        limit: usize,
++        scans: Scans,
++    ) -> Result<Solution, Error> {
+         let mut sweep = Sweep::new(self, Rule::Argmax)?;
+         sweep.choices.resize(self.states(), None);
+-        let result = sweep.solve::<SCREEN>(gamma, tolerance, limit)?;
++        let result = sweep.solve(gamma, tolerance, limit, scans)?;
+         Ok(Solution {
+             values: result.policy.source.values,
+             actions: sweep.choices,
+@@ -322,6 +341,13 @@
+             residual: result.residual,
+         })
+     }
++}
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum Scans {
++    Dense,
++    Automatic,
++    Screened,
+ }
+ 
+ // Keep the maximizing path streaming. Other rules reuse a single row of storage at every depth.
+@@ -477,23 +503,26 @@
+         Ok(())
+     }
+ 
+-    fn solve<const SCREEN: bool>(
++    fn solve(
+         &mut self,
+         gamma: f64,
+         tolerance: f64,
+         limit: usize,
++        scans: Scans,
+     ) -> Result<Iteration<R>, Error> {
+         Self::validate(gamma, tolerance, limit)?;
+         let mut values = vec![0.; self.model.states()];
+         let mut next = values.clone();
+         let mut sweeps = 0;
+-        // Delay the optional inspection until the tenth check so it adds at most one outcome read per ten dense visits. Allow at least one more check to benefit from it.
+-        const WARMUP: usize = 9;
+-        let mut rivals = None;
++        // Only accepted sweeps count towards the inspection budget. The automatic path also needs at least two chances to repay that full traversal of the laws.
++        let warmup = match scans {
++            Scans::Automatic if limit >= 12 && self.model.actions() > 3 => 10,
++            Scans::Screened if limit > 9 => 9,
++            _ => 0,
++        };
++        let mut rivals: Option<_rivals::Rivals> = None;
++        let mut previous = 0;
+         loop {
+-            if SCREEN && sweeps == WARMUP && limit > WARMUP && gamma > 0. {
+-                rivals = _rivals::Rivals::new(self.model, &values);
+-            }
+             let residual = if let Some(cache) = &mut rivals {
+                 cache.apply(self.model, &mut self.choices, &values, gamma, &mut next)?
+             } else {
+@@ -506,6 +535,24 @@
+                     residual,
+                 });
+             }
++            if let Some(cache) = &mut rivals {
++                // The first pass establishes the bounds. Count actual omissions over the next two checks and every overlapping pair thereafter.
++                let saved = cache.saved.saturating_add(previous);
++                previous = cache.saved;
++                if scans == Scans::Automatic && sweeps > warmup + 1 && saved < values.len() {
++                    rivals = None;
++                } else {
++                    cache.propagate(&values, gamma, &next)?;
++                }
++            }
++            // The discounted residual is only a cost hint. It never stops iteration or changes the tolerance.
++            if sweeps + 1 == warmup
++                && gamma > 0.
++                && (scans == Scans::Screened
++                    || (gamma * residual > tolerance && _rivals::fits(self.model)))
++            {
++                rivals = _rivals::Rivals::new(self.model, &next);
++            }
+             std::mem::swap(&mut values, &mut next);
+             sweeps += 1;
+         }
+--- a/src/rl/mdp/_lookahead/_rivals.rs
++++ b/src/rl/mdp/_lookahead/_rivals.rs
+@@ -1,6 +1,8 @@
+ //! Bound the increase in every competing score over one synchronous greedy sweep.
+ 
+ use super::{Error, Mdp, Row};
++use crate::rl::mdp::Branch;
++use std::mem::size_of_val;
+ use std::ops::Range;
+ 
+ #[cfg(test)]
+@@ -14,7 +16,31 @@
+     reward: f64,
+ }
+ 
++// Do not let the bounds occupy more than one eighth of this model. Count only the action slots, legal indices and actual outcomes, even when a clone shares them. The slot storage alone often suffices.
++pub(super) fn fits(model: &Mdp) -> bool {
++    let per_state =
++        (8 * size_of::<Bound>()).saturating_sub(model.actions() * size_of::<Vec<Branch>>());
++    if per_state == 0 {
++        return true;
++    }
++    let Some(mut need) = per_state.checked_mul(model.states()) else {
++        return false;
++    };
++    for row in &*model.rows {
++        need = need.saturating_sub(size_of_val(row.legal.as_slice()));
++        for law in &*row.actions {
++            need = need.saturating_sub(size_of_val(law.as_slice()));
++            if need == 0 {
++                return true;
++            }
++        }
++    }
++    false
++}
++
+ pub(super) struct Rivals {
++    pub(super) saved: usize,
++    high: f64,
+     bounds: Vec<Bound>,
+     radius: f64,
+     margin: f64,
+@@ -86,6 +112,8 @@
+         //
+         // Two evaluations cost at most (16b + 6e)R. Round the larger 32bR outward. With varying discounts zero must also be a candidate for the largest change, even when every continuation decreases.
+         Some(Self {
++            saved: 0,
++            high: 0.,
+             bounds,
+             radius,
+             margin: 32. * error,
+@@ -102,6 +130,7 @@
+         next: &mut [f64],
+     ) -> Result<f64, Error> {
+         let mut high = self.floor;
++        self.saved = 0;
+         let mut residual = 0_f64;
+         for (((row, bound), choice), (q, old)) in model
+             .rows
+@@ -113,7 +142,8 @@
+             *q = if row.legal.is_empty() {
+                 0.
+             } else {
+-                let (action, score) = bound.best(row, gamma, values)?;
++                let (action, score, saved) = bound.best(row, gamma, values)?;
++                self.saved += saved;
+                 *choice = Some(action);
+                 score
+             };
+@@ -122,6 +152,18 @@
+             residual = residual.max(delta.abs());
+             high = high.max(delta);
+         }
++        self.high = high;
++        Ok(residual)
++    }
++
++    // Only needed on accepted checks that will use the bounds again.
++    pub(super) fn propagate(
++        &mut self,
++        values: &[f64],
++        gamma: f64,
++        next: &[f64],
++    ) -> Result<(), Error> {
++        let high = self.high;
+         // Many adjacent states depend on the same interval of successors.
+         let mut previous = 0..0;
+         let mut local = high;
+@@ -151,14 +193,19 @@
+             let change = gamma.mul_add(upper.next_up(), slack).next_up();
+             bound.ceiling = (bound.ceiling + change).next_up();
+         }
+-        Ok(residual)
++        Ok(())
+     }
+ }
+ 
+ impl Bound {
+     // Legal positions refer to the same immutable row throughout a solve. A tie on a reopened earlier slot must also restore that score's zero sign.
+     #[inline]
+-    fn best(&mut self, row: &Row, gamma: f64, values: &[f64]) -> Result<(usize, f64), Error> {
++    fn best(
++        &mut self,
++        row: &Row,
++        gamma: f64,
++        values: &[f64],
++    ) -> Result<(usize, f64, usize), Error> {
+         let n = row.legal.len();
+         let mut first = 0;
+         let mut last = 0;
+@@ -186,8 +233,10 @@
+             Ok(())
+         };
+         scan(self.leaders.clone(), &mut best)?;
++        let mut saved = 0;
+         if self.leaders.len() < n {
+             if best > self.ceiling {
++                saved = n - self.leaders.len();
+                 outside = outside.max(self.ceiling);
+             } else {
+                 scan(0..self.leaders.start, &mut best)?;
+@@ -200,6 +249,6 @@
+         } else {
+             outside
+         };
+-        Ok((*row.legal.get(first).ok_or(Error::Shape)?, best))
+-    }
+-}
++        Ok((*row.legal.get(first).ok_or(Error::Shape)?, best, saved))
++    }
++}
+--- a/src/rl/mdp/_lookahead/_rivals/_tests.rs
++++ b/src/rl/mdp/_lookahead/_rivals/_tests.rs
+@@ -11,7 +11,7 @@
+ }
+ 
+ fn check(model: &Mdp, limit: usize) -> Solution {
+-    let dense = model.value_iteration(1., 0., limit).unwrap();
++    let dense = model.dense_value_iteration(1., 0., limit).unwrap();
+     let result = model.screened_value_iteration(1., 0., limit).unwrap();
+     assert_eq!(result.actions, dense.actions);
+     assert_eq!(result.sweeps, dense.sweeps);
+@@ -47,11 +47,13 @@
+     rivals
+         .apply(&model, &mut actions, &[0.; 2], 1., &mut next)
+         .unwrap();
++    rivals.propagate(&[0.; 2], 1., &next).unwrap();
+     assert_eq!(rivals.bounds[0].successors, 0..1);
+     assert!((1.0..1.01).contains(&rivals.bounds[0].ceiling));
+     rivals
+         .apply(&model, &mut actions, &next, 1., &mut [0.; 2])
+         .unwrap();
++    rivals.propagate(&next, 1., &[2., 2e6]).unwrap();
+     // Reopening the constant rival would reset its score to zero. Only skipping it propagates both observed increases.
+     assert!((2.0..2.01).contains(&rivals.bounds[0].ceiling));
+     check(&model, 30);
+@@ -141,6 +143,7 @@
+     rivals
+         .apply(&model, &mut actions, &old, 1., &mut next)
+         .unwrap();
++    rivals.propagate(&old, 1., &next).unwrap();
+     assert_eq!(actions[0], Some(1));
+     // In units of epsilon the successor moves by 0.375 while the rounded score jumps from 64.25 to 65.
+     let mut last = [0.; 2];
+@@ -188,3 +191,84 @@
+         Error::Iteration
+     );
+ }
++
++#[test]
++fn automatic_gates_and_late_failure_keep_the_dense_result() {
++    let unit = f64::from_bits((1023_u64 + 1016) << 52);
++    for width in [4, 5, 6, 7, 8, 9, 64] {
++        let mut row = vec![edge(0, -unit, 1.); width];
++        row[0] = edge(0, -247. * unit, 1.);
++        let failing = Mdp::new(0, vec![row]).unwrap();
++        for solve in [
++            Mdp::value_iteration,
++            Mdp::dense_value_iteration,
++            Mdp::screened_value_iteration,
++        ] {
++            assert_eq!(solve(&failing, 1., 0., 100).unwrap_err(), Error::NonFinite);
++        }
++
++        // A terminal state counts towards storage even when it contributes no actions.
++        let mut row = vec![edge(0, 0., 1.); width];
++        row[width - 1] = edge(0, 1., 1.);
++        let full = Mdp::new(0, vec![row.clone()]).unwrap();
++        let fixed = size_of::<Vec<Branch>>();
++        let live = size_of::<usize>() + size_of::<Branch>();
++        let bytes = 8 * size_of::<Bound>();
++        assert_eq!(fits(&full), width * (fixed + live) >= bytes);
++        let sparse = Mdp::new(0, vec![row, vec![vec![]; width]]).unwrap();
++        assert_eq!(fits(&sparse), width * (2 * fixed + live) >= 2 * bytes);
++        for model in [&full, &sparse] {
++            for limit in [9, 10, 11, 12, 13, 18, 33, 64] {
++                let expected = check(model, limit);
++                let actual = model.value_iteration(1., 0., limit).unwrap();
++                assert_eq!(expected.actions, actual.actions);
++                assert_eq!(expected.sweeps, actual.sweeps);
++                assert_eq!(expected.residual.to_bits(), actual.residual.to_bits());
++                assert!(
++                    expected
++                        .values
++                        .iter()
++                        .zip(&actual.values)
++                        .all(|(a, b)| a.to_bits() == b.to_bits())
++                );
++            }
++        }
++    }
++}
++
++#[test]
++fn stable_winners_need_not_certify_a_single_skip() {
++    // All increasing continuation bounds include zero. With falling scores
++    // the previous runner-up remains above the next leader.
++    let rows = (0..9)
++        .map(|s| {
++            (0..8)
++                .map(|a| {
++                    let next = s % 2 + a;
++                    if a == 7 {
++                        edge(next, -1000., 0.)
++                    } else {
++                        edge(next, -1. - a as f64 * 0.5, 1.)
++                    }
++                })
++                .collect()
++        })
++        .collect();
++    let model = Mdp::new(0, rows).unwrap();
++    let mut values = [-16.; 9];
++    let mut next = [0.; 9];
++    let mut actions = [None; 9];
++    let mut tracker = Rivals::new(&model, &values).unwrap();
++    for _ in 0..3 {
++        tracker
++            .apply(&model, &mut actions, &values, 1., &mut next)
++            .unwrap();
++        assert_eq!(actions, [Some(0); 9]);
++        assert_eq!(tracker.saved, 0);
++        tracker.propagate(&values, 1., &next).unwrap();
++        std::mem::swap(&mut values, &mut next);
++    }
++    let result = model.value_iteration(1., 0., 100).unwrap();
++    assert_eq!(result.values, vec![-100.; 9]);
++    assert_eq!(result.actions, vec![Some(0); 9]);
++}

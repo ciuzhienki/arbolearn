@@ -1,0 +1,104 @@
+--- a/src/kernel/unary_float.rs
++++ b/src/kernel/unary_float.rs
+@@ -143,6 +143,7 @@
+         Trunc,
+         Erf,
+         Recip,
++        Relu,
+     }
+
+     #[derive(CubeLaunch, CubeType)]
+@@ -163,6 +164,11 @@
+                 BasicFloatUnaryKind::Log1p => Vector::log1p(input),
+                 BasicFloatUnaryKind::Sqrt => Vector::sqrt(input),
+                 BasicFloatUnaryKind::Abs => Vector::abs(input),
++                BasicFloatUnaryKind::Relu => {
++                    // Preserve NaN and map both signed zeros to positive zero.
++                    let zero = Vector::zero();
++                    select_many(input.less_equal(&zero), zero, input)
++                }
+                 BasicFloatUnaryKind::Sign => {
+                     let zero = Vector::zero();
+                     let one = Vector::one();
+--- a/src/kernel/binary_float.rs
++++ b/src/kernel/binary_float.rs
+@@ -7,6 +7,7 @@
+ use burn_backend::cubecl::dtype_to_storage_type;
+ use cubecl::{
+     calculate_cube_count_elemwise,
++    num_traits::Zero,
+     prelude::*,
+     std::tensor::layout::linear::{LinearView, LinearViewMut},
+ };
+@@ -31,6 +32,21 @@
+ impl<T: Float, N: Size> BinaryOpFloat<T, N> for ArcTan2Op {
+     fn execute(lhs: Vector<T, N>, rhs: Vector<T, N>) -> Vector<T, N> {
+         Vector::atan2(lhs, rhs)
++    }
++}
++
++pub(crate) struct ReluBackwardOp;
++
++impl BinaryOpFloatFamily for ReluBackwardOp {
++    type BinaryOp<C: Float, N: Size> = Self;
++}
++
++#[cube]
++impl<T: Float, N: Size> BinaryOpFloat<T, N> for ReluBackwardOp {
++    fn execute(lhs: Vector<T, N>, rhs: Vector<T, N>) -> Vector<T, N> {
++        // Discard a non-finite incoming gradient on an inactive branch.
++        let zero = Vector::zero();
++        select_many(lhs.less_equal(&zero), zero, rhs)
+     }
+ }
+
+--- a/src/ops/activation.rs
++++ b/src/ops/activation.rs
+@@ -1,4 +1,44 @@
+-use crate::CubeBackend;
+-use burn_backend::ops::ActivationOps;
++use crate::{
++    CubeBackend,
++    kernel::{self, ReluBackwardOp, unary_basic},
++    tensor::CubeTensor,
++};
++use burn_backend::{
++    get_or_init_device_settings,
++    ops::{ActivationOps, FloatTensorOps},
++};
+
+-impl ActivationOps<Self> for CubeBackend {}
++impl ActivationOps<Self> for CubeBackend {
++    fn relu(tensor: CubeTensor) -> CubeTensor {
++        if tensor.meta.num_elements() == 0 {
++            return tensor;
++        }
++        if !tensor.dtype.is_float() || tensor.qparams.is_some() {
++            return masked(tensor.clone(), tensor);
++        }
++        unary_basic::launch(kernel::untile(tensor), |_| {
++            unary_basic::BasicFloatUnaryKind::Relu
++        })
++    }
++
++    fn relu_backward(output: CubeTensor, grad: CubeTensor) -> CubeTensor {
++        // The binary kernel binds both buffers with a single element type.
++        // Keep the mask path for mixed precision and broadcasted gradients.
++        if output.dtype != grad.dtype
++            || !output.dtype.is_float()
++            || output.qparams.is_some()
++            || grad.qparams.is_some()
++            || output.device != grad.device
++            || output.meta.shape() != grad.meta.shape()
++        {
++            return masked(output, grad);
++        }
++        kernel::launch_binop_float::<ReluBackwardOp>(kernel::untile(output), kernel::untile(grad))
++    }
++}
++
++fn masked(output: CubeTensor, values: CubeTensor) -> CubeTensor {
++    let dtype = get_or_init_device_settings::<CubeBackend>(&output.device).bool_dtype;
++    let mask = CubeBackend::float_lower_equal_elem(output, 0f32.into(), dtype);
++    CubeBackend::float_mask_fill(values, mask, 0f32.into())
++}

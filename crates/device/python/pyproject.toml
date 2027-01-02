@@ -1,0 +1,12 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "arbolearn-native"
+requires-python = ">=3.12"
+dynamic = ["version"]
+
+[tool.maturin]
+python-source = "python"
+module-name = "arbolearn_native._native"

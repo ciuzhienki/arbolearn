@@ -1,0 +1,198 @@
+--- a/burn/src/_network.rs
++++ b/burn/src/_network.rs
+@@ -199,12 +199,28 @@
+     // The caller owns the ordinary device input in [training; auxiliary]
+     // order. Only the leading rows participate in the two-layer adjoint.
+     #[cfg(all(feature = "profile-graph", feature = "cube-lt"))]
++    #[cfg(test)]
+     pub(crate) fn forward_prefix(
+         &self,
+         all: &Tensor<2>,
+         train_rows: usize,
+     ) -> Option<(Tensor<2>, Tensor<2>)> {
+         let [rows, _] = all.dims();
++        if !(1..rows).contains(&train_rows) {
++            return None;
++        }
++        let (scores, full) = self.forward_block(all, train_rows, None)?;
++        Some((scores, full.narrow(0, train_rows, rows - train_rows)))
++    }
++
++    #[cfg(all(feature = "profile-graph", feature = "cube-lt"))]
++    pub(crate) fn forward_block(
++        &self,
++        all: &Tensor<2>,
++        train_rows: usize,
++        original: Option<&Tensor<2>>,
++    ) -> Option<(Tensor<2>, Tensor<2>)> {
++        let [rows, features] = all.dims();
+         let device = all.device();
+         if self.reduce
+             || !(1..rows).contains(&train_rows)
+@@ -222,12 +238,19 @@
+                 return None;
+             }
+         }
+-        let input = dense::first(all, train_rows).autodiff();
++        // The private replay column contains the same prefix. The
++        // forward pass uses all rows and only the adjoint needs this input.
++        let input = if let Some(x) = original {
++            if x.is_tracked() || x.dims() != [train_rows, features] || x.device() != device {
++                return None;
++            }
++            x.clone().inner().autodiff()
++        } else {
++            dense::first(all, train_rows).autodiff()
++        };
+         let (hidden, full) = dense::prefix::<true>(&self.hidden, &input, all.clone())?;
+         let (scores, full) = dense::prefix::<false>(&self.output, &hidden, full)?;
+-        scores
+-            .is_tracked()
+-            .then(|| (scores, full.narrow(0, train_rows, rows - train_rows)))
++        scores.is_tracked().then_some((scores, full))
+     }
+ 
+     /// Import a frozen [`Self::export`] for inference or a fresh optimizer.
+--- a/burn/src/_cube/root.rs
++++ b/burn/src/_cube/root.rs
+@@ -15,6 +15,7 @@
+ fn first_kernel(
+     width: u32,
+     roots: u32,
++    selector_offset: u32,
+     critic: LinearView<'_, f32>,
+     selector: LinearView<'_, f32>,
+     order: LinearView<'_, i32>,
+@@ -63,7 +64,7 @@
+             if rank != i32::MAX {
+                 let y = critic.read_checked(i);
+                 let x = if comptime!(separate) {
+-                    selector.read_checked(i)
++                    selector.read_checked(i + selector_offset as usize)
+                 } else {
+                     y
+                 };
+@@ -104,7 +105,24 @@
+     order: &BurnTensor<2, Int>,
+     edges: Option<Edges<'_>>,
+ ) -> Option<BurnTensor<2>> {
++    first_maximum_at(target, online, order, edges, 0)
++}
++
++pub(crate) fn first_maximum_at(
++    target: &BurnTensor<2>,
++    online: Option<&BurnTensor<2>>,
++    order: &BurnTensor<2, Int>,
++    edges: Option<Edges<'_>>,
++    start: usize,
++) -> Option<BurnTensor<2>> {
+     let [roots, columns] = target.dims();
++    let end = start.checked_add(roots)?;
++    let offset = u32::try_from(start.checked_mul(columns)?).ok()?;
++    if end.checked_mul(columns)? > i32::MAX as usize
++        || online.map_or(start != 0, |q| q.dims() != [end, columns])
++    {
++        return None;
++    }
+     let rows = match edges {
+         Some(edges) => edges.rows(roots)?,
+         None => roots,
+@@ -127,9 +145,9 @@
+     if order.dtype != DType::I32
+         || order.meta.is_tiled()
+         || order.handle.size() > u64::from(u32::MAX)
+-        || [&online, &order]
+-            .iter()
+-            .any(|t| t.device != target.device || t.shape() != target.shape())
++        || online.device != target.device
++        || order.device != target.device
++        || order.shape() != target.shape()
+     {
+         return None;
+     }
+@@ -171,6 +189,7 @@
+         dim,
+         columns as u32,
+         roots as u32,
++        offset,
+         target.into_linear_view(),
+         online.into_linear_view(),
+         order.into_linear_view(),
+--- a/burn/bench/q_control/joint.rs
++++ b/burn/bench/q_control/joint.rs
+@@ -68,11 +68,13 @@
+         {
+             // Once recording has used the joined buffer, never mask a
+             // partial failure by silently submitting a second forward.
+-            let (scores, selector) = online.forward_prefix(all, n).ok_or(Error::Output)?;
++            let (scores, selector) = online
++                .forward_block(all, n, Some(&self.actions.current))
++                .ok_or(Error::Output)?;
+             let [m, _] = live.next.dims();
+             let width = online.outputs();
+             if scores.dims() != [n, width]
+-                || selector.dims() != [m, width]
++                || selector.dims() != [n.checked_add(m).ok_or(Error::Dimensions)?, width]
+                 || scores.dtype() != burn::backend::DType::F32
+                 || selector.dtype() != burn::backend::DType::F32
+                 || !scores.is_tracked()
+@@ -81,7 +83,27 @@
+                 return Err(Error::Output);
+             }
+             let values = forward(*frozen, live.next.clone())?;
+-            let targets = live.readout(&self.base, values, || Ok(Some(selector)))?;
++            // Index the selector suffix through the same legal-root
++            // kernel. Other readouts keep the ordinary Burn slice.
++            #[cfg(feature = "cube-root")]
++            if matches!(&live.root, Readout::Weighted(crate::dqn::RootRule::Argmax))
++                && let super::Support::Order(ranks) = &live.support
++                && let Some(labels) = crate::_cube::root::first_maximum_at(
++                    &values,
++                    Some(&selector),
++                    ranks,
++                    Some(crate::_backup::Edges {
++                        reward: &self.base,
++                        discount: &live.weights,
++                        restore: live.restore.as_ref(),
++                    }),
++                    n,
++                )
++            {
++                return self.actions.score_loss(scores, labels, None);
++            }
++            let targets =
++                live.readout(&self.base, values, || Ok(Some(selector.narrow(0, n, m))))?;
+             return self.actions.score_loss(scores, targets, None);
+         }
+         self.loss(online, Some(target), None)
+@@ -163,3 +185,30 @@
+         Ok(())
+     })
+ }
++
++#[cfg(all(
++    test,
++    feature = "cube-root",
++    not(feature = "cpu"),
++    not(feature = "fusion")
++))]
++#[test]
++fn suffix_scores_use_legal_order_and_skip_the_training_prefix() -> Result<(), Error> {
++    use crate::_cube::root::first_maximum_at;
++    use burn::tensor::{Int, TensorData};
++    let d = Device::cuda(0);
++    if !crate::_cube::eager_cuda(&d) {
++        return Ok(());
++    }
++    let orders = Tensor::<2, Int>::from_data(TensorData::new(vec![1i32, 0, 0, 1], [2, 2]), &d);
++    let online = Tensor::<2>::from_floats([[f32::NAN, 0.], [1., 1.], [2., 1.]], &d);
++    let target = Tensor::<2>::from_floats([[3., 7.], [8., 9.]], &d);
++    let scores = |start| first_maximum_at(&target, Some(&online), &orders, None, start);
++    let y = scores(1).ok_or(Error::Dimensions)?;
++    assert_eq!(crate::_network::read(y)?, [7., 8.]);
++    for offset in [0, 2, usize::MAX] {
++        assert!(scores(offset).is_none());
++    }
++    assert!(first_maximum_at(&target, None, &orders, None, 1).is_none());
++    Ok(())
++}

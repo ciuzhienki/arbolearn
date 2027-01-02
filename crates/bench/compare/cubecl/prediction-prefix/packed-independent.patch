@@ -1,0 +1,14 @@
+diff --git a/burn/src/dqn/_replay/roots.rs b/burn/src/dqn/_replay/roots.rs
+index 3d0b87f..b785eb9 100644
+--- a/burn/src/dqn/_replay/roots.rs
++++ b/burn/src/dqn/_replay/roots.rs
+@@ -70,6 +70,9 @@ impl<M: Snapshot> Tape<M> {
+         device: &Device,
+         example: &PreparedBatch,
+     ) -> Result<Option<Self>, Error> {
++        if !M::INDEPENDENT_ROWS {
++            return Ok(None);
++        }
+         let Some(rule) = selector(example) else {
+             return Ok(None);
+         };

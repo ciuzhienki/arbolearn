@@ -1,0 +1,840 @@
+--- a/bench/compare/compute/parallel/endpoints/analyze.py
++++ b/bench/compare/compute/parallel/endpoints/analyze.py
+@@ -1,4 +1,4 @@
+-"""Frozen per-panel accounting, paired timing tests and descriptive error checks."""
++"""Frozen per-panel accounting, paired timing tests, and descriptive error checks."""
+ 
+ import json
+ import math
+--- a/bench/compare/compute/parallel/endpoints/measure/baselines.rs
++++ b/bench/compare/compute/parallel/endpoints/measure/baselines.rs
+@@ -1,5 +1,4 @@
+-//! Same scored-action law, different work schedules. Each list
+-//! sampler also runs with the other sampler's scalar estimator.
++//! Same scored-action law, different work schedules. Each list sampler also runs with the other sampler's scalar estimator.
+ 
+ use crate::input::Row;
+ #[path = "../../conditioning/project.rs"]
+@@ -83,8 +82,7 @@
+     }
+ }
+ 
+-/// Retain literal tickets, with the optimized integer reduction used by
+-/// the new sampler. Skip the old adapter's additional anchor calculation.
++/// Retain literal tickets, with the optimized integer reduction used by the new sampler. Skip the old adapter's additional anchor calculation.
+ pub fn literal(
+     row: &Row,
+     (low, high): (u64, u64),
+--- a/bench/compare/compute/parallel/endpoints/measure/input.rs
++++ b/bench/compare/compute/parallel/endpoints/measure/input.rs
+@@ -1,5 +1,4 @@
+-//! The root forecasts for Go are measured lookups. Only the Stations
+-//! online path runs the trained CPU network during each action request.
++//! The root forecasts for Go are measured lookups. Only the Stations online path runs the trained CPU network during each action request.
+ 
+ #[path = "../../neural/model.rs"]
+ pub mod model;
+--- a/bench/compare/compute/parallel/endpoints/measure/worker.rs
++++ b/bench/compare/compute/parallel/endpoints/measure/worker.rs
+@@ -362,8 +362,7 @@
+                 .sum::<f64>()
+         })
+         .sum::<f64>();
+-    // The exact law uses integer multipliers. Separate the change from
+-    // evaluating a real exponential at the same supplied scores.
++    // The exact law uses integer multipliers. Separate the change from evaluating a real exponential at the same supplied scores.
+     let mut tv = 0f64;
+     let mut gap = 0f64;
+     for row in &inputs.rows {
+--- a/bench/compare/compute/parallel/endpoints/receipts.py
++++ b/bench/compare/compute/parallel/endpoints/receipts.py
+@@ -1,4 +1,4 @@
+-"""Validate every pass, including setup, warmup and the slowest jobs."""
++"""Validate every pass, including setup, warmup, and the slowest jobs."""
+ 
+ import math
+ 
+--- a/examples/posterior/main.rs
++++ b/examples/posterior/main.rs
+@@ -1,9 +1,7 @@
+ //! Four independent scored draws in one model batch.
+ //!
+-//! Run `cargo run --example posterior`. Each action's integer weight
+-//! is its prior times a deterministic multiplier between 64 and 192.
+-//! The first sample is for play. Neither the sample frequency nor the
+-//! normalized weights of the queried actions give its true probability.
++//! Run `cargo run --example posterior`. Each action's integer weight is its prior times a deterministic multiplier between 64 and 192.
++//! The first sample is for play. Neither the sample frequency nor the normalized weights of the queried actions give its true probability.
+ 
+ use arbolearn::rng::Rng;
+ use sampler::Plan;
+@@ -62,12 +60,13 @@
+ 
+ #[cfg(all(feature = "rl", feature = "search"))]
+ fn check_planner(draws: &[(usize, f64)], value: f64, expected: &Rng) -> Result<(), Box<dyn Error>> {
++    use arbolearn::rl::control::Collector;
+     use arbolearn::rl::planning::{ActionValues, Measured, Planner};
+     use arbolearn::rl::{Discrete, Policy};
+ 
+     let model = ActionValues::new(|state: &usize, a: usize| score(*state, a));
+     let mut planner = Planner::new(Measured::new(model), 0);
+-    let mut teacher = service::Teacher {
++    let teacher = service::Teacher {
+         planner: &mut planner,
+         prior: |_: &Discrete<usize, usize>, a: usize| prior(a),
+         bounds: BOUNDS,
+@@ -75,12 +74,22 @@
+     };
+     let obs = Discrete::new(TARGET, (0..64).collect::<Vec<_>>());
+     let mut rng = Rng::new(9);
+-    let decision = teacher.act(&obs, &mut rng)?;
+-    let actual = decision.info.draws.map(|s| (s.action, s.score));
+-    if draws != actual || value != decision.info.value || *expected != rng {
++    let mut actor = Collector::new(service::ForTraining::new(teacher));
++    let decision = actor.act(&obs, &mut rng)?;
++    let info = &decision.info.targets;
++    let actual = info.draws.map(|s| (s.action, s.score));
++    if draws != actual || value != info.training.value || *expected != rng {
+         return Err("mismatched one-step policy".into());
+     }
+     let counts = planner.evaluator.counts();
++    let weights: Vec<_> = obs.actions.iter().copied().map(prior).collect();
++    let student = vec![1. / weights.len() as f64; weights.len()];
++    let gradient = info.training.logit_gradient(&weights, &student)?;
++    let norm = gradient.iter().map(|v| v * v).sum::<f64>().sqrt();
++    println!(
++        "Conditional probability {:.6}, estimated logit gradient norm {norm:.6}",
++        decision.info.probability
++    );
+     println!(
+         "Planner picked {} with {} initial and {} successor rows in {} successor batch",
+         decision.action, counts.initial_rows, counts.recurrent_rows, counts.recurrent_batches
+--- a/examples/posterior/sampler.rs
++++ b/examples/posterior/sampler.rs
+@@ -1,6 +1,8 @@
+ //! A single batch of independent scored draws. The model must be fixed.
+ //! A terminal ticket is always accepted. See the endpoint proof in the research tree.
+ 
++#[path = "behavior.rs"]
++pub mod behavior;
+ #[path = "sampler/index.rs"]
+ mod index;
+ #[cfg(test)]
+@@ -12,6 +14,7 @@
+ #[path = "sampler/value.rs"]
+ pub(crate) mod value;
+ use index::Index;
++pub use value::Training;
+ 
+ fn product(a: u64, b: u64) -> u128 {
+     u128::from(a) * u128::from(b)
+@@ -38,8 +41,7 @@
+     }
+ }
+ 
+-// Reuse the union scratch. Zero or MAX means new to this list, one
+-// means seen once. Later positions are stored with an offset of two.
++// Reuse the union scratch. Zero or MAX means new to this list, one means seen once. Later positions are stored with an offset of two.
+ fn compact(mut row: Vec<usize>, slots: &mut [usize]) -> Option<Vec<usize>> {
+     for j in 0..row.len() {
+         let state = slots.get_mut(*row.get(j)?)?;
+@@ -90,8 +92,7 @@
+         })
+     }
+ 
+-    // When a list averages at most one ticket per menu slot, try
+-    // that many literal tickets. Preserve all of them on overflow.
++    // When a list averages at most one ticket per menu slot, try that many literal tickets. Preserve all of them on overflow.
+     fn prefix(
+         &mut self,
+         low: u64,
+@@ -176,8 +177,7 @@
+     Open,
+ }
+ 
+-// Includes the gap before the terminal. A label spanning it can still
+-// win before the terminal, even if the given word has no adjacent repeats.
++// Includes the gap before the terminal. A label spanning it can still win before the terminal, even if the given word has no adjacent repeats.
+ fn winner(
+     row: &[usize],
+     prior: &[u64],
+@@ -239,6 +239,7 @@
+ }
+ 
+ pub struct Plan {
++    size: usize,
+     low: u64,
+     high: u64,
+     total: u64,
+@@ -286,6 +287,7 @@
+             *i = *slots.get(*i).ok_or("missing slot")?;
+         }
+         Ok(Self {
++            size: prior.len(),
+             low,
+             high,
+             total,
+--- a/examples/posterior/sampler/index.rs
++++ b/examples/posterior/sampler/index.rs
+@@ -1,5 +1,4 @@
+-//! Cumulative integer weights with temporary removals. All sums are
+-//! bounded by the original checked total, even while restoring a row.
++//! Cumulative integer weights with temporary removals. All sums are bounded by the original checked total, even while restoring a row.
+ 
+ pub(super) struct Index {
+     tree: Vec<u64>,
+--- a/examples/posterior/sampler/tests.rs
++++ b/examples/posterior/sampler/tests.rs
+@@ -11,8 +11,7 @@
+ 
+ #[test]
+ fn a_deleted_middle_can_win_before_the_last_appearance() {
+-    // Word [0, 0, 1], H = 3, L = 1, m = [2, 1]. Reject first and last
+-    // retained copies of 0. A hidden 0 wins with probability 1/5.
++    // Word [0, 0, 1], H = 3, L = 1, m = [2, 1]. Reject first and last retained copies of 0. A hidden 0 wins with probability 1/5.
+     let mut wins = 0;
+     for digit in 0..5 {
+         let mut tape = [(2, 1), (5, digit), (2, 1)].into_iter();
+--- a/examples/posterior/sampler/value.rs
++++ b/examples/posterior/sampler/value.rs
+@@ -1,11 +1,19 @@
+-//! One pass per order. Integrate the possible pilot sizes while
+-//! expanding the pilot after each new label in the held-out list.
++//! One pass per order. Integrate the possible pilot sizes while expanding the pilot after each new label in the held-out list.
+ 
+ use super::Plan;
++
++#[path = "gradient.rs"]
++mod gradient;
++#[cfg(test)]
++#[path = "gradient_tests.rs"]
++mod gradient_tests;
++pub use gradient::Training;
++use gradient::{Step, Trace};
+ 
+ #[derive(Clone, Copy)]
+ struct Point {
+     count: u64,
++    increment: u64,
+     score: f64,
+     weight: f64,
+     extra: f64,
+@@ -38,6 +46,7 @@
+                 let above = (multiplier - low) as f64;
+                 Point {
+                     count,
++                    increment: multiplier - low,
+                     score,
+                     weight: count as f64 * multiplier as f64,
+                     extra: count as f64 * (above / high as f64),
+@@ -61,6 +70,7 @@
+         list: impl Iterator<Item = &'a usize>,
+         seen: &mut [u8],
+         epoch: u8,
++        mut training: Option<&mut Trace>,
+     ) -> Result<f64, &'static str> {
+         let mut z = [1., 0., 0., 0.];
+         let (mut norm, mut carry, mut value) = (0., 0., 0.);
+@@ -75,14 +85,27 @@
+             *stamp = epoch;
+             remaining -= 1;
+             let row = *self.rows.get(i).ok_or("missing row")?;
+-            // Before adding i, all smaller pilots have expanded to the
+-            // same prefix. They can now share one continuation.
++            // Before adding i, all smaller pilots have expanded to the same prefix. They can now share one continuation.
+             let incoming = carry / (prior + extra);
+             let (take, pass) = if remaining == 0 {
+                 (row.take + self.end * row.pass, self.repeat * row.pass)
+             } else {
+                 (row.take, row.pass)
+             };
++            if let Some(trace) = training.as_deref_mut() {
++                trace.discover(
++                    self,
++                    row,
++                    Step {
++                        i,
++                        known: count,
++                        extra,
++                        incoming,
++                        envelope: prior,
++                        final_discovery: remaining == 0,
++                    },
++                );
++            }
+             value += incoming * (extra * mean + prior * take * row.score);
+             carry = incoming * prior * pass;
+ 
+@@ -93,8 +116,7 @@
+             extra += row.extra;
+             prior = (self.total - count) as f64 + self.stop * count as f64;
+ 
+-            // Scaled probabilities that the first three lists discovered
+-            // exactly this prefix. The fourth list can add zero labels.
++            // Scaled probabilities that the first three lists discovered exactly this prefix. The fourth list can add zero labels.
+             let ratio = self.end * (self.total as f64 / prior);
+             let repeats = self.more * (count as f64 / self.total as f64);
+             let mut prev = z[0];
+@@ -114,6 +136,9 @@
+         }
+         if remaining > 0 || norm <= 0. {
+             return Err("incomplete discovery order");
++        }
++        if let Some(trace) = training {
++            trace.finish(self, count, extra, carry, norm)?;
+         }
+         Ok((value + carry * mean) / norm)
+     }
+@@ -129,19 +154,39 @@
+     lists: &[Vec<usize>],
+ ) -> Result<f64, &'static str> {
+     let readout = Readout::new(total, low, high, prior, m, q);
+-    let mut seen = vec![0; prior.len()];
+-    let mut value = 0.;
+-    for k in 0..4 {
+-        let (left, right) = lists.split_at_checked(k).ok_or("missing list")?;
+-        let word = right.iter().chain(left).flatten();
+-        value += readout.ordered(word.clone(), &mut seen, 2 * k as u8 + 1)?;
+-        value += readout.ordered(word.rev(), &mut seen, 2 * k as u8 + 2)?;
+-    }
+-    bounded(value / 8., q)
+-}
+-
+-// Keep exact constants. Correct only roundoff within the reference
+-// tolerance. A larger excursion is an error even inside the unit interval.
++    readout.all(lists, q, None)
++}
++
++impl Readout {
++    fn all(
++        &self,
++        lists: &[Vec<usize>],
++        q: &[f64],
++        mut training: Option<&mut Trace>,
++    ) -> Result<f64, &'static str> {
++        let mut seen = vec![0; self.rows.len()];
++        let mut value = 0.;
++        for k in 0..4 {
++            let (left, right) = lists.split_at_checked(k).ok_or("missing list")?;
++            let word = right.iter().chain(left).flatten();
++            value += self.ordered(
++                word.clone(),
++                &mut seen,
++                2 * k as u8 + 1,
++                training.as_deref_mut(),
++            )?;
++            value += self.ordered(
++                word.rev(),
++                &mut seen,
++                2 * k as u8 + 2,
++                training.as_deref_mut(),
++            )?;
++        }
++        bounded(value / 8., q)
++    }
++}
++
++// Keep exact constants. Correct only rounding errors within the reference tolerance. A larger excursion is an error even inside the unit interval.
+ pub(crate) fn bounded(value: f64, scores: &[f64]) -> Result<f64, &'static str> {
+     let lo = scores.iter().copied().fold(f64::INFINITY, f64::min);
+     let hi = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+@@ -155,14 +200,7 @@
+     /// Return a floating estimate before consuming the four draws.
+     /// Use the original scores in the order of `needs`.
+     pub fn value(&self, m: &[u64], scores: &[f64]) -> Result<f64, &'static str> {
+-        if self.rows.len() != 4
+-            || m.len() != self.needs.len()
+-            || scores.len() != m.len()
+-            || m.iter().any(|x| !(self.low..=self.high).contains(x))
+-            || scores.iter().any(|x| !(-1.0..=1.0).contains(x))
+-        {
+-            return Err("expected four lists and valid paid rows");
+-        }
++        self.check_replies(m, scores)?;
+         rotations(
+             self.total,
+             self.low,
+@@ -172,6 +210,27 @@
+             scores,
+             &self.rows,
+         )
++    }
++
++    /// Compute the bounded payoff and a separate signed correction for training in one sweep over each order.
++    pub fn training(&self, m: &[u64], scores: &[f64]) -> Result<Training, &'static str> {
++        self.check_replies(m, scores)?;
++        let readout = Readout::new(self.total, self.low, self.high, &self.prior, m, scores);
++        let mut trace = Trace::new(self);
++        let value = readout.all(&self.rows, scores, Some(&mut trace))?;
++        Ok(trace.target(value))
++    }
++
++    fn check_replies(&self, m: &[u64], scores: &[f64]) -> Result<(), &'static str> {
++        if self.rows.len() != 4
++            || m.len() != self.needs.len()
++            || scores.len() != m.len()
++            || m.iter().any(|x| !(self.low..=self.high).contains(x))
++            || scores.iter().any(|x| !(-1.0..=1.0).contains(x))
++        {
++            return Err("expected four lists and valid paid rows");
++        }
++        Ok(())
+     }
+ }
+ 
+@@ -213,7 +272,7 @@
+                 let read = Readout::new(p.iter().sum(), l, h, &prior, &m, &q);
+                 let mut seen = vec![0; order.len()];
+                 let path: Vec<_> = (0..order.len()).collect();
+-                let value = read.ordered(path.iter(), &mut seen, 1).unwrap();
++                let value = read.ordered(path.iter(), &mut seen, 1, None).unwrap();
+                 assert!((-1. - 1e-11..=1. + 1e-11).contains(&value));
+                 let csv = |xs: &[u64]| {
+                     xs.iter()
+--- a/examples/posterior/service.rs
++++ b/examples/posterior/service.rs
+@@ -7,10 +7,13 @@
+ #[path = "service/tests.rs"]
+ mod tests;
+ 
++use crate::sampler::behavior::Context;
++use arbolearn::rl::control::{ActionProbability, EpsilonGreedy};
+ use arbolearn::rl::planning::{Model, PlanError, Planner};
+ use arbolearn::rl::{Decision, Discrete, Policy};
+ use arbolearn::rng::Rng;
+-use sampler::Plan;
++use sampler::{Plan, Training};
++use std::hash::Hash;
+ 
+ #[derive(Clone, Copy, Debug, PartialEq)]
+ pub struct Sample<A> {
+@@ -25,8 +28,7 @@
+     pub value: f64,
+ }
+ 
+-/// Both functions and the model must be deterministic and independent of
+-/// which other actions are evaluated. Supply the prior before inference.
++/// Both functions and the model must be deterministic and independent of which other actions are evaluated. Supply the prior before inference.
+ pub struct Teacher<'a, M, A, P, F> {
+     pub planner: &'a mut Planner<M, A>,
+     pub prior: P,
+@@ -84,6 +86,134 @@
+         obs: &Discrete<S, A>,
+         rng: &mut Rng,
+     ) -> Result<Decision<A, Label<A>>, PlanError> {
++        self.ask(obs, rng)?.act(rng)
++    }
++}
++
++/// Use the same model requests to estimate a gradient and record the conditional mass of the first winner.
++pub struct ForTraining<T> {
++    teacher: T,
++    exploration: EpsilonGreedy,
++}
++
++impl<T> ForTraining<T> {
++    pub fn new(teacher: T) -> Self {
++        Self {
++            teacher,
++            exploration: EpsilonGreedy::GREEDY,
++        }
++    }
++
++    /// Configure exploration here, before wrapping in `Collector::new`. A separate outer mixture may need a base mass below the binary64 range even when the final probability is ordinary.
++    #[must_use]
++    pub fn with_exploration(mut self, exploration: EpsilonGreedy) -> Self {
++        self.exploration = exploration;
++        self
++    }
++}
++
++#[derive(Debug)]
++pub struct Step<A> {
++    pub draws: [Sample<A>; 4],
++    pub training: Training,
++    context: Context<A>,
++    exploration: EpsilonGreedy,
++}
++
++impl<S, A, M, P, F> Policy<Discrete<S, A>> for ForTraining<Teacher<'_, M, A, P, F>>
++where
++    A: Copy + Eq + Hash,
++    M: Model<S, A, Utility = f64>,
++    P: Fn(&Discrete<S, A>, A) -> u64,
++    F: Fn(A, f64) -> u64,
++{
++    type Action = A;
++    type Info = Step<A>;
++    type Error = PlanError;
++
++    fn act(
++        &mut self,
++        obs: &Discrete<S, A>,
++        rng: &mut Rng,
++    ) -> Result<Decision<A, Step<A>>, PlanError> {
++        // Exploration can choose any observed action. Keep hard exclusions out of the observation.
++        if self
++            .teacher
++            .planner
++            .spec
++            .exclude
++            .iter()
++            .any(|a| obs.actions.contains(a))
++        {
++            return Err(PlanError::InvalidPolicy);
++        }
++        let e = self.exploration.epsilon();
++        if e > 0. && e / obs.actions.len() as f64 == 0. {
++            return Err(PlanError::InvalidPolicy);
++        }
++        let batch = self.teacher.ask(obs, rng)?;
++        let training = batch
++            .plan
++            .training(&batch.m, &batch.scores)
++            .map_err(|_| PlanError::InvalidPolicy)?;
++        let context = Context::new(&obs.actions, &batch.plan, &batch.m)
++            .map_err(|_| PlanError::InvalidPolicy)?;
++        let mut trial = rng.clone();
++        let draws = batch.draw(&mut trial)?;
++        let action = if e == 0. {
++            draws[0].action
++        } else {
++            // Sample from the mixture given the realized winner. For replay integrate over that winner with Context instead of recording the probability given the winner.
++            let scores: Vec<_> = obs
++                .actions
++                .iter()
++                .map(|a| f64::from(*a == draws[0].action))
++                .collect();
++            self.exploration
++                .choose(obs, &scores, &mut trial)
++                .map_err(|_| PlanError::InvalidPolicy)?
++                .action
++        };
++        *rng = trial;
++        Ok(Decision {
++            action,
++            info: Step {
++                draws,
++                training,
++                context,
++                exploration: self.exploration,
++            },
++        })
++    }
++}
++
++impl<S, A: Copy + Eq, T> ActionProbability<Discrete<S, A>, A, Step<A>> for ForTraining<T> {
++    fn action_probability(
++        &self,
++        obs: &Discrete<S, A>,
++        decision: &Decision<A, Step<A>>,
++        action: &A,
++    ) -> Option<f64> {
++        let info = &decision.info;
++        let e = info.exploration.epsilon();
++        if e == 0. {
++            return info.context.probability(action);
++        }
++        if !obs.actions.contains(action) {
++            return Some(0.);
++        }
++        info.context
++            .mixed(action, 1. - e, e / obs.actions.len() as f64)
++    }
++}
++
++impl<A: Copy + Eq, M, P, F> Teacher<'_, M, A, P, F> {
++    fn ask<S>(&mut self, obs: &Discrete<S, A>, rng: &Rng) -> Result<Batch<A>, PlanError>
++    where
++        M: Model<S, A, Utility = f64>,
++        P: Fn(&Discrete<S, A>, A) -> u64,
++        F: Fn(A, f64) -> u64,
++    {
+         let live: Vec<_> = obs
+             .actions
+             .iter()
+@@ -94,15 +224,14 @@
+             return Err(PlanError::NoAction);
+         }
+         let prior: Vec<_> = live.iter().map(|&a| (self.prior)(obs, a)).collect();
+-        four(&live, &prior, self.bounds, rng, &self.multiplier, |paid| {
++        prepare(&live, &prior, self.bounds, rng, &self.multiplier, |paid| {
+             query(self.planner, obs, &live, paid)
+         })
+     }
+ }
+ 
+ /// Apply the same teacher directly to an already validated legal menu.
+-/// The caller supplies distinct actions in prior order. Return one
+-/// deterministic (action, score) per requested slot, in request order.
++/// The caller supplies distinct actions in prior order. Return one deterministic (action, score) per requested slot, in request order.
+ pub fn four<A: Copy + Eq>(
+     actions: &[A],
+     prior: &[u64],
+@@ -111,6 +240,25 @@
+     multiplier: impl Fn(A, f64) -> u64,
+     evaluate: impl FnOnce(&[usize]) -> Result<Vec<(A, f64)>, PlanError>,
+ ) -> Result<Decision<A, Label<A>>, PlanError> {
++    prepare(actions, prior, (low, high), rng, multiplier, evaluate)?.act(rng)
++}
++
++struct Batch<A> {
++    plan: Plan,
++    replies: Vec<(A, f64)>,
++    m: Vec<u64>,
++    scores: Vec<f64>,
++    trial: Rng,
++}
++
++fn prepare<A: Copy + Eq>(
++    actions: &[A],
++    prior: &[u64],
++    (low, high): (u64, u64),
++    rng: &Rng,
++    multiplier: impl Fn(A, f64) -> u64,
++    evaluate: impl FnOnce(&[usize]) -> Result<Vec<(A, f64)>, PlanError>,
++) -> Result<Batch<A>, PlanError> {
+     if actions.len() != prior.len() {
+         return Err(PlanError::InvalidPolicy);
+     }
+@@ -127,27 +275,54 @@
+         return Err(PlanError::InvalidPolicy);
+     }
+     let m: Vec<_> = replies.iter().map(|&(a, q)| multiplier(a, q)).collect();
+-    let q: Vec<_> = replies.iter().map(|&(_, q)| q).collect();
+-    let value = plan.value(&m, &q).map_err(|_| PlanError::InvalidPolicy)?;
+-    let won = plan
+-        .finish(&m, &mut next)
+-        .map_err(|_| PlanError::InvalidPolicy)?;
+-    let sample = |&i: &usize| -> Result<_, PlanError> {
+-        let &(action, score) = replies.get(i).ok_or(PlanError::InvalidPolicy)?;
+-        let &multiplier = m.get(i).ok_or(PlanError::InvalidPolicy)?;
+-        Ok(Sample {
+-            action,
+-            multiplier,
+-            score,
++    let scores: Vec<_> = replies.iter().map(|&(_, q)| q).collect();
++    Ok(Batch {
++        plan,
++        replies,
++        m,
++        scores,
++        trial,
++    })
++}
++
++impl<A: Copy> Batch<A> {
++    fn act(self, rng: &mut Rng) -> Result<Decision<A, Label<A>>, PlanError> {
++        let value = self
++            .plan
++            .value(&self.m, &self.scores)
++            .map_err(|_| PlanError::InvalidPolicy)?;
++        let draws = self.draw(rng)?;
++        Ok(Decision {
++            action: draws[0].action,
++            info: Label { draws, value },
+         })
+-    };
+-    let [a, b, c, d] = won.as_slice() else {
+-        return Err(PlanError::InvalidPolicy);
+-    };
+-    let draws = [sample(a)?, sample(b)?, sample(c)?, sample(d)?];
+-    *rng = trial;
+-    Ok(Decision {
+-        action: draws[0].action,
+-        info: Label { draws, value },
+-    })
+-}
++    }
++
++    fn draw(self, rng: &mut Rng) -> Result<[Sample<A>; 4], PlanError> {
++        let Self {
++            plan,
++            replies,
++            m,
++            mut trial,
++            ..
++        } = self;
++        let won = plan
++            .finish(&m, &mut || trial.next_u64())
++            .map_err(|_| PlanError::InvalidPolicy)?;
++        let sample = |&i: &usize| -> Result<_, PlanError> {
++            let &(action, score) = replies.get(i).ok_or(PlanError::InvalidPolicy)?;
++            let &multiplier = m.get(i).ok_or(PlanError::InvalidPolicy)?;
++            Ok(Sample {
++                action,
++                multiplier,
++                score,
++            })
++        };
++        let [a, b, c, d] = won.as_slice() else {
++            return Err(PlanError::InvalidPolicy);
++        };
++        let draws = [sample(a)?, sample(b)?, sample(c)?, sample(d)?];
++        *rng = trial;
++        Ok(draws)
++    }
++}
+--- a/examples/posterior/service/tests.rs
++++ b/examples/posterior/service/tests.rs
+@@ -304,3 +304,160 @@
+         assert_eq!(stream, Rng::new(407));
+     }
+ }
++
++#[test]
++fn training_records_the_first_word_and_keeps_the_original_tape() {
++    use arbolearn::rl::control::Collector;
++    let obs = obs();
++    let weights: Vec<_> = obs.actions.iter().map(|&a| prior(&obs, a)).collect();
++    for seed in 0..96 {
++        let mut p = planner(Fault::None, 3);
++        p.spec.exclude.clear();
++        let mut rng = Rng::new(seed);
++        let original = Teacher {
++            planner: &mut p,
++            prior,
++            bounds: (1, 9),
++            multiplier: mass,
++        }
++        .act(&obs, &mut rng)
++        .unwrap();
++        let mut recorded = Rng::new(seed);
++        let mut other = planner(Fault::None, 3);
++        other.spec.exclude.clear();
++        let teacher = Teacher {
++            planner: &mut other,
++            prior,
++            bounds: (1, 9),
++            multiplier: mass,
++        };
++        let result = Collector::new(ForTraining::new(teacher))
++            .act(&obs, &mut recorded)
++            .unwrap();
++        let info = result.info.targets;
++        assert_eq!(result.action, original.action);
++        assert_eq!(info.draws, original.info.draws);
++        assert_eq!(info.training.value.to_bits(), original.info.value.to_bits());
++        assert_eq!(recorded, rng);
++        assert_eq!(p.evaluator.inner.calls, other.evaluator.inner.calls);
++        assert_eq!(p.evaluator.counts(), other.evaluator.counts());
++        assert_eq!(
++            Some(result.info.probability),
++            info.context.probability(&result.action)
++        );
++        let probs: Vec<_> = obs
++            .actions
++            .iter()
++            .map(|a| info.context.probability(a).unwrap())
++            .collect();
++        assert!((probs.iter().sum::<f64>() - 1.).abs() < 1e-13);
++        assert!(probs.contains(&0.));
++        assert!(result.info.probability > 0.);
++        let student = vec![1. / weights.len() as f64; weights.len()];
++        let g = info.training.logit_gradient(&weights, &student).unwrap();
++        assert!(g.iter().sum::<f64>().abs() < 1e-12);
++    }
++}
++
++#[test]
++fn exploration_uses_the_executed_action_even_outside_the_first_list() {
++    use arbolearn::rl::control::{Collector, EpsilonGreedy};
++    let obs = obs();
++    let mut outside = 0;
++    for seed in 0..128 {
++        let mut p = planner(Fault::None, 4);
++        p.spec.exclude.clear();
++        let teacher = Teacher {
++            planner: &mut p,
++            prior,
++            bounds: (1, 9),
++            multiplier: mass,
++        };
++        let mut actor = Collector::new(
++            ForTraining::new(teacher).with_exploration(EpsilonGreedy::new(0.25).unwrap()),
++        );
++        let result = actor.act(&obs, &mut Rng::new(seed)).unwrap();
++        let info = &result.info.targets;
++        let conditional = info.context.probability(&result.action).unwrap();
++        assert_eq!(
++            result.info.probability,
++            0.75 * conditional + 0.25 / obs.actions.len() as f64
++        );
++        if conditional == 0. {
++            assert_ne!(info.draws[0].action, result.action);
++            outside += 1;
++        }
++    }
++    assert!(outside > 0);
++}
++
++#[test]
++fn training_rejects_hidden_exclusions_and_restores_the_stream_on_error() {
++    use arbolearn::rl::control::Collector;
++    let obs = obs();
++    for masked in [true, false] {
++        let mut p = planner(if masked { Fault::None } else { Fault::Nan }, 2);
++        if !masked {
++            p.spec.exclude.clear();
++        }
++        let saved = p.spec.exclude.clone();
++        let teacher = Teacher {
++            planner: &mut p,
++            prior,
++            bounds: (1, 9),
++            multiplier: mass,
++        };
++        let mut rng = Rng::new(300);
++        assert!(
++            Collector::new(ForTraining::new(teacher))
++                .act(&obs, &mut rng)
++                .is_err()
++        );
++        assert_eq!(rng, Rng::new(300));
++        assert_eq!(p.spec.exclude, saved);
++        assert!(p.evaluator.inner.handles.is_empty());
++        assert_eq!(p.evaluator.counts().initial_rows, usize::from(!masked));
++    }
++}
++
++#[test]
++fn mix_before_rounding_a_positive_but_unrepresentable_mass() {
++    use arbolearn::rl::{control::Collector, planning::ActionValues};
++    let h = 1 + (1_u64 << 60);
++    for (n, seed, originals, replacement) in
++        [(19, 20, [12, 5, 3, 0], 3), (64, 2, [36, 16, 58, 43], 29)]
++    {
++        let obs = Discrete::new(0usize, (0..n).collect::<Vec<usize>>());
++        let mut planner = Planner::new(ActionValues::new(|_: &usize, _: usize| 0.), 0);
++        let teacher = ForTraining::new(Teacher {
++            planner: &mut planner,
++            prior: |_: &Observation, _| 1,
++            bounds: (1, h),
++            multiplier: |_, _| h - 1,
++        });
++        let e = EpsilonGreedy::new(0.25).unwrap();
++        let mut stream = Rng::new(seed);
++        // A generic collector has to round the conditional probability before mixing.
++        let mut outer = Collector::new(teacher).with_exploration(e);
++        assert!(outer.act(&obs, &mut stream).is_err());
++        assert_eq!(stream, Rng::new(seed));
++        let original = outer.policy.act(&obs, &mut Rng::new(seed)).unwrap();
++        let mut actor = Collector::new(outer.policy.with_exploration(e));
++        let result = actor.act(&obs, &mut stream).unwrap();
++        assert_eq!(result.action, replacement);
++        let info = &result.info.targets;
++        assert_eq!(info.draws.map(|s| s.action), originals);
++        assert_eq!(info.context.probability(&replacement), None);
++        assert_eq!(result.info.probability, 0.25 / n as f64);
++
++        assert_eq!(info.training, original.info.training);
++        let mut impossible = Collector::new(
++            actor
++                .policy
++                .with_exploration(EpsilonGreedy::new(f64::from_bits(1)).unwrap()),
++        );
++        let saved = stream.clone();
++        assert!(impossible.act(&obs, &mut stream).is_err());
++        assert_eq!(saved, stream);
++    }
++}

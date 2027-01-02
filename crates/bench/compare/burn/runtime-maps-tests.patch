@@ -1,0 +1,96 @@
+--- a/src/runtime/memory_management.rs
++++ b/src/runtime/memory_management.rs
+@@ -303,3 +303,41 @@
+         self.hash_set.insert(node_id);
+     }
+ }
++
++#[cfg(test)]
++mod runtime_maps {
++    use super::*;
++
++    #[test]
++    fn registering_the_same_id_keeps_the_original_reference() {
++        let mut memory = GraphMemoryManagement::default();
++        let key = NodeRefCount::new(NodeId::new());
++        let id = *key;
++        memory.register(key.clone(), &[]);
++        memory.register(NodeRefCount::new(id), &[]);
++        memory.consume_node(id);
++        assert!(memory.maybe_useful());
++        drop(key);
++        memory.consume_node(id);
++        assert!(memory.nodes.is_empty() && memory.leaves.is_empty());
++    }
++
++    #[test]
++    fn consuming_a_shared_input_keeps_the_other_leaf_branch() {
++        let [a, x, y] = core::array::from_fn(|_| NodeId::new());
++        let mut memory = GraphMemoryManagement::default();
++        let mut right = GraphMemoryManagement::default();
++        let survivor = NodeRefCount::new(y);
++        memory.register(NodeRefCount::new(a), &[]);
++        memory.register(NodeRefCount::new(x), &[Parent::new(a, true)]);
++        right.register(survivor.clone(), &[Parent::new(a, true)]);
++        memory.extend(right);
++        memory.consume_node(a);
++        memory.consume_node(x);
++        memory.free_unavailable_nodes(|_| panic!("cleaned a live branch"));
++        assert!(memory.nodes.contains_key(&y) && memory.leaves.contains(&y));
++        drop(survivor);
++        memory.consume_node(y);
++        assert!(memory.nodes.is_empty() && memory.leaves.is_empty());
++    }
++}
+--- a/src/graph/traversal.rs
++++ b/src/graph/traversal.rs
+@@ -54,3 +54,49 @@
+         Step::parents(self.as_ref())
+     }
+ }
++
++#[cfg(test)]
++mod runtime_maps {
++    use super::*;
++
++    struct Inputs(Vec<Parent>);
++    impl TraversalItem for Inputs {
++        fn parents(&self) -> &[Parent] {
++            &self.0
++        }
++    }
++
++    #[test]
++    fn registration_order_preserves_traversal_and_missing_nonleaf_errors() {
++        let [a, b, c, z] = core::array::from_fn(|_| NodeId::new());
++        for reverse in [false, true] {
++            let mut graph = HashMap::new();
++            let mut steps = [
++                (a, Inputs(vec![])),
++                (b, Inputs(vec![Parent::new(a, true)])),
++                (c, Inputs(vec![Parent::new(a, true)])),
++                (
++                    z,
++                    Inputs(vec![
++                        Parent::new(b, false),
++                        Parent::new(c, false),
++                        Parent::new(c, false),
++                    ]),
++                ),
++            ];
++            if reverse {
++                steps.reverse();
++            }
++            graph.extend(steps);
++            assert_eq!(
++                GraphTraversal.collect_steps(z, &graph),
++                Ok(vec![z, c, a, b])
++            );
++            graph.remove(&a);
++            assert_eq!(GraphTraversal.collect_steps(z, &graph), Ok(vec![z, c, b]));
++            graph.remove(&b);
++            assert_eq!(GraphTraversal.collect_steps(z, &graph), Err(b));
++            assert_eq!(graph.len(), 2);
++        }
++    }
++}

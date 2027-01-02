@@ -1,0 +1,306 @@
+--- a/burn/examples/braking/offline/priority.rs
++++ b/burn/examples/braking/offline/priority.rs
+@@ -9,6 +9,10 @@
+
+ #[path = "priority/windows.rs"]
+ pub(crate) mod windows;
++
++#[cfg(test)]
++#[path = "priority/ab.rs"]
++mod ab;
+
+ const UPDATES: [usize; 5] = [64, 128, 256, 512, 1024];
+
+@@ -62,10 +66,10 @@
+ fn train(
+     rows: &[Sample],
+     seed: u64,
+-    evaluation: u64,
+     alpha: f64,
+     beta: f64,
+-    schedule: Schedule,
++    schedule: impl Fn(u64) -> (f64, Rule),
++    mut checkpoint: impl FnMut(&Dqn<Mlp>, Duration) -> Result<()>,
+ ) -> Result<()> {
+     let mut agent = network(seed)?;
+     let mut replay = PrioritizedTrainer::new(
+@@ -88,7 +92,7 @@
+             replay
+                 .update(|draws, next| {
+                     let batch = draws.iter().map(|s| *s.row).collect::<Vec<_>>();
+-                    let (rate, rule) = schedule.step(agent.updates());
++                    let (rate, rule) = schedule(agent.updates());
+                     let step = agent.at_rate(rate);
+                     if alpha == 0. {
+                         // Leave masses unchanged. This also gives every policy
+@@ -106,13 +110,7 @@
+                 .ok_or("replay stopped early")?;
+         }
+         elapsed += start.elapsed();
+-        print!(
+-            "seed {seed} alpha {alpha:.1} beta {beta:.1} anneal {} soften {} train_ms {:.2}  ",
+-            schedule.anneal,
+-            schedule.soften,
+-            elapsed.as_secs_f64() * 1000.
+-        );
+-        score(&agent, evaluation)?;
++        checkpoint(&agent, elapsed)?;
+     }
+     Ok(())
+ }
+@@ -140,7 +138,23 @@
+                 soften: variant & 2 != 0,
+             };
+             for &(alpha, beta) in &methods {
+-                train(&rows, seed, evaluation, alpha, beta, schedule)?;
++                train(
++                    &rows,
++                    seed,
++                    alpha,
++                    beta,
++                    |i| schedule.step(i),
++                    |agent, elapsed| {
++                        print!(
++                            "seed {seed} alpha {alpha:.1} beta {beta:.1} anneal {} soften {} train_ms {:.2}  ",
++                            schedule.anneal,
++                            schedule.soften,
++                            elapsed.as_secs_f64() * 1000.
++                        );
++                        score(agent, evaluation)?;
++                        Ok(())
++                    },
++                )?;
+             }
+         }
+         variants.rotate_left(1);
+--- /dev/null
++++ b/burn/examples/braking/offline/priority/ab.rs
+@@ -0,0 +1,228 @@
++//! Frozen validation and crossed rollouts for the offline priority experiment.
++use super::super::{Cart, End, EpsilonGreedy, LIMIT, Rng, View};
++use super::{Mlp, Result, Rule, Sample, Schedule, collect, train};
++use arbolearn::rl::{
++    Decision, EpisodeStart, Policy, Report, evaluate_batch, evaluate_batch_with, select_by_return,
++    training::cosine_decay,
++};
++use arbolearn_burn::dqn::QPolicy;
++use arbolearn_validation::PairedGate;
++use serde_json::{Value, json};
++use std::cell::Cell;
++
++type Actor = QPolicy<Mlp, EpsilonGreedy>;
++const N: usize = 128;
++const STAGES: [u64; 3] = [256, 512, 1024];
++
++struct Validation {
++    seed: u64,
++    trials: Vec<Report>,
++    stop: Option<bool>,
++}
++
++impl Validation {
++    fn observe(&mut self, actor: &mut Actor) -> Result<()> {
++        self.trials.push(evaluate_batch(
++            Cart::default,
++            actor,
++            self.seed,
++            32,
++            LIMIT,
++            32,
++        )?);
++        if self.trials.len() == 2 {
++            let winner = select_by_return(0..2, |&i| {
++                self.trials.get(i).cloned().ok_or("missing validation")
++            })?;
++            self.stop = Some(winner.choice == 0);
++        }
++        Ok(())
++    }
++
++    fn choices(self) -> Result<Value> {
++        let read = |&i: &usize| self.trials.get(i).cloned().ok_or("missing validation");
++        let post = select_by_return(0..3, read)?;
++        let guarded = PairedGate::new(-4.0..=2.5, 0.05)?.select(0..3, read)?;
++        let stop = self.stop.ok_or("missing interim decision")?;
++        let steps = self.trials.iter().map(length).collect::<Vec<_>>();
++        Ok(json!({
++            "seed": self.seed, "mean": post.means, "steps": steps, "stop": stop,
++            "early": if stop {0} else {post.choice},
++            "post": post.choice, "guard": guarded.selection.choice,
++        }))
++    }
++}
++
++fn length(report: &Report) -> usize {
++    report.episodes().iter().map(|e| e.steps).sum()
++}
++
++struct Test {
++    report: Report,
++    stopped: Vec<bool>,
++}
++
++impl Test {
++    fn run(actor: &mut Actor, seed: u64) -> Result<Self> {
++        let mut stopped = vec![false; N];
++        let report = evaluate_batch_with(
++            Cart::default,
++            actor,
++            seed,
++            N,
++            LIMIT,
++            32,
++            |i, env, episode, _| {
++                if let Some(slot) = stopped.get_mut(i) {
++                    *slot = episode.end == End::Terminated && env.stopped();
++                }
++            },
++        )?;
++        Ok(Self { report, stopped })
++    }
++
++    fn summary(&self) -> Value {
++        let failures = self
++            .stopped
++            .iter()
++            .enumerate()
++            .filter_map(|(i, &ok)| (!ok).then_some(i))
++            .collect::<Vec<_>>();
++        json!({
++            "reward": self.report.mean_reward(), "steps": length(&self.report),
++            "timeouts": self.report.truncated(), "failed": failures,
++        })
++    }
++}
++
++fn crossed(old: &Actor, new: &Actor, from: &Test, to: &Test) -> Result<Vec<Value>> {
++    let mut records = Vec::with_capacity(N);
++    for ((before, after), start) in from
++        .report
++        .episodes()
++        .iter()
++        .zip(to.report.episodes())
++        .zip(EpisodeStart::sequence(from.report.seed()))
++    {
++        let (mut a, mut b) = (old.clone(), new.clone());
++        let drift = Cell::new(false);
++        let flag = &drift;
++        let pair = move |obs: &View, rng: &mut Rng| -> Result<Decision<[usize; 2]>> {
++            let mut other = rng.clone();
++            let first = a.act(obs, rng)?.action;
++            let second = b.act(obs, &mut other)?.action;
++            if other != *rng {
++                flag.set(true);
++            }
++            Ok(Decision::new([first, second]))
++        };
++        let trial = start.cross(Cart::default(), pair, LIMIT)?;
++        let [[aa, ab], [ba, bb]] = trial.paths;
++        records.push(json!({
++            "prefix": trial.common_steps, "split": trial.fork.is_some(),
++            "matched": aa.episode == *before && bb.episode == *after,
++            "rng": !drift.get(),
++            "r": [aa.episode.reward, ab.episode.reward, ba.episode.reward, bb.episode.reward],
++            "steps": [aa.episode.steps, ab.episode.steps, ba.episode.steps, bb.episode.steps],
++        }));
++    }
++    Ok(records)
++}
++
++fn fit(rows: &[Sample], seed: u64, evaluation: u64, method: &str) -> Result<Value> {
++    let joint = method == "joint";
++    let schedule = Schedule {
++        anneal: joint,
++        soften: joint,
++    };
++    let rates = cosine_decay(1024, 0.003, 0.0003)
++        .ok_or("invalid decay")?
++        .collect::<Vec<_>>();
++    let mut validation = [1009, 2017].map(|offset| Validation {
++        seed: evaluation + offset,
++        trials: Vec::new(),
++        stop: None,
++    });
++    let mut actors = Vec::new();
++    train(
++        rows,
++        seed,
++        1.,
++        1.,
++        |step| {
++            if method == "cosine" {
++                (rates[step as usize], Rule::Argmax)
++            } else {
++                schedule.step(step)
++            }
++        },
++        |agent, _| {
++            if agent.updates() < 256 {
++                return Ok(());
++            }
++            if STAGES.get(actors.len()) != Some(&agent.updates()) {
++                return Err("wrong stage".into());
++            }
++            let mut actor = agent.policy(EpsilonGreedy::GREEDY);
++            for split in &mut validation {
++                split.observe(&mut actor)?;
++            }
++            actors.push(actor);
++            Ok(())
++        },
++    )?;
++    let splits = validation
++        .into_iter()
++        .map(Validation::choices)
++        .collect::<Result<Vec<_>>>()?;
++    // The reserved evaluation stream is first touched after both decisions.
++    let tests = actors
++        .iter_mut()
++        .map(|actor| Test::run(actor, evaluation))
++        .collect::<Result<Vec<_>>>()?;
++    let [_, from, to] = tests.as_slice() else {
++        return Err("short test list".into());
++    };
++    let [_, old, new] = actors.as_slice() else {
++        return Err("short policy list".into());
++    };
++    let pair = to.report.paired_rewards(&from.report)?;
++    let diagnosis = if method == "flat" {
++        crossed(old, new, from, to)?
++    } else {
++        Vec::new()
++    };
++    Ok(json!({
++        "seed": seed, "evaluation": evaluation, "method": method,
++        "validation": splits, "test": tests.iter().map(Test::summary).collect::<Vec<_>>(),
++        "delta": pair.mean_delta, "raised": pair.higher, "lowered": pair.lower, "cross": diagnosis,
++    }))
++}
++
++#[test]
++fn offline_late_validation() -> Result<()> {
++    let panel = std::env::var("BRAKE_PANEL")?;
++    let indices = match panel.as_str() {
++        "pilot" => 0..2,
++        "a" => 0..12,
++        "b" => 12..24,
++        _ => return Err("unknown panel".into()),
++    };
++    for i in indices {
++        let mut arms = ["flat", "joint", "cosine"];
++        let (seed, evaluation) = if panel == "pilot" {
++            (31, 913)
++        } else {
++            arms.rotate_left(i as usize % 3);
++            (6230101 + 97 * i, 8730101 + 10007 * i)
++        };
++        let rows = collect(seed + 1)?;
++        for arm in arms {
++            let mut record = fit(&rows, seed, evaluation, arm)?;
++            record["index"] = json!(i);
++            record["panel"] = json!(panel);
++            println!("\nBRAKE {}", record);
++        }
++    }
++    Ok(())
++}

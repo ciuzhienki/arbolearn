@@ -1,0 +1,34 @@
+# Does Updating the Source Weight Help?
+
+The [exploration diagnostic](../factorial/README.md) left one question open. Evidence changed both the initial source weight and how it evolves. At a common initial weight, does updating that weight improve return in both guard assignments? Freeze this test before either new panel. The game and earlier results are public. Only the two new seed ranges are blind.
+
+## Intervention and Budget
+
+Use only AE with the original and swapped [guard assignments](../layout/protocol.md#paired-intervention). The two paying routes are split in the original and together after the swap. Retain 48 stages, a guard probability of 0.78, a slip rate of 0.09, and eight paired games per history. The exploration coefficient stays at 0.25 and the guard window at four revealed outcomes. Earlier [development choices](../../../../measurements/samples.md) (`../matched/development.tsv`) picked this combination for both Evidence and Half. Quarter at this setting connects to the earlier diagnostic. Its individually selected coefficient was zero.
+
+Apply the [same estimates and likelihood update](../trust/protocol.md#decisions) and break ties by ascending route index. All three policies update the delivery estimates and guard predictor. Evidence (E) starts at 50% source weight per destination and revises that weight after each attempt there. Half (H) fixes it at 50% and Quarter (Q) at 25%. Hold the history, probes, source fit, and all environmental draws fixed across policies and assignments. Reset play statistics before each game. Require E and H to choose the same first action on each game. Count games and stages with different choices. Later observations can differ. This measures the total effect of enabling the update.
+
+One history pays for 72 source steps, 98 source probes, and 98 target probes once across both assignments and all three policies. Count three primitive steps and eight route scores per decision. E also updates a likelihood. This gives 205,824 preparation steps, 1,769,472 decisions, 5,308,416 live steps, 14,155,776 scores, and 589,824 likelihood updates. There is no new tuning, practice, or early stopping.
+
+## Tests
+
+Each observation is a history. Subtract integer point totals within a history, then divide by 384 stages. The primary contrast is E minus H in each assignment. H minus Q measures the change in initial weight held fixed throughout play. E minus Q tests the combined change. Check that the first two differences sum to the third. For each contrast, also subtract the together result from the split result. Report these nine paired means with [stratified normal intervals](../layout/protocol.md#decisions), each at two-sided error `0.025 / 9`. Mark a direction only for a positive standard error, an interval strictly on that side of zero, and both panel means strictly on that side.
+
+Support a **consistent return gain from updating** only if E minus H has positive direction in both assignments. Neither bridge contrast nor the cross-assignment difference can rescue that test. Report negative and inconclusive cells separately. A failure does not show equivalence. Also express each return gain per game and compare it with one cumulative point, or 1/48 per stage. One point is the smallest nonzero difference between possible game totals. This reference measures practical size and adds no threshold for a positive direction. These normal intervals can miss rare extreme losses. As a sensitivity check, also report independent-history Hoeffding intervals at the same nominal error per mean. Use half width `R × sqrt(2 × log(18 / 0.025) / 768)`, where R bounds the absolute difference per stage. R is 4 for a direct comparison and 8 for a difference across assignments. The full ranges have widths 8 and 16. Report this sensitivity analysis separately, outside the 5% family. These intervals do not enter the decision.
+
+For each direct contrast and instructor quality, count histories where the first policy loses more than 12 cumulative points averaged over eight games. This requires a total below −96. Report exact one-sided Clopper-Pearson upper bounds at error `0.025 / 12`. Count losses in the other direction and severe losses on individual games descriptively. Report an additional risk check for the update. It passes only if all four E minus H upper bounds are below 5%, following the [earlier risk criterion](../matched/protocol.md). At most seven severe losses in each group of 384 can pass. This check cannot establish safety on individual games or justify a default change. The nine normal intervals and twelve upper bounds nominally share 5% family error. Assume that consecutive history seeds provide independent histories and that the severe count follows a binomial law within each instructor quality.
+
+## Commitments
+
+Each panel starts at the first six bytes of a local 32-byte draw read as a big-endian integer times 65536. Use 384 consecutive histories in each, with 192 per instructor quality. Even seeds receive higher quality instruction. Reject any overlap between panels or with earlier studies, including the layout panels. The exploration diagnostic reused the layout seeds exactly. They are therefore covered by the same overlap check. There is no external custodian or independent timestamp.
+
+- A uses `38553524359889af526d6bd8da73eb3b459bda98e6d0a4562004b4fe7d2f379c`.
+- B uses `fc81eb9d6d78710ced2e8e81a63419dd53fcf3faa97df609544a59bffc691c41`.
+
+Use all 768 histories without exclusion or replacement. Stop and recommit on a seed collision. Only inspect status and elapsed time until both panels finish. After an interruption, preserve the partial output and restart unchanged in a new directory. Independently replay every setup, action, return, and cost. Treat any change after opening the results as exploratory. This tests new seeds for one game and one exploration setting.
+
+## Checks before Opening the Panels
+
+The initial local fingerprint was `b050acc2ac3fff548b70e5ad2bbbd187cebe57d6f055df900c5543b66a6396d7`. After review we clarified the practical scale, uncertainty, and seed checks and added [generated source hashes](generated.sha256). We also added an end-to-end test for all three policies under both assignments on public seeds 901 and 902. Each build runs the test before collection. Count its 536 setup steps, 4,608 decisions, 13,824 live steps, 36,864 scores, and 1,536 likelihood updates separately from the sample. The test supplies no observations to this study.
+
+Use Python 3.12.12 and Rust 1.101.0 on x86-64 Linux. Compile with edition 2024, `-C opt-level=3`, and `-C codegen-units=1`. Run one worker and Python compression on one logical core. Python shares the range reader with the collector and reuses the earlier Python reconstruction. Independence from Rust cannot rule out a shared misunderstanding of the game.

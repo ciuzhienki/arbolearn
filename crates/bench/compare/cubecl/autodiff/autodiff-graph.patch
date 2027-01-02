@@ -1,0 +1,79 @@
+--- a/src/runtime/graph.rs
++++ b/src/runtime/graph.rs
+@@ -223,29 +223,23 @@
+         };
+ 
+-        // We collect all graphs of parents and of the current node based on their origin node id.
+-        let mut graphs = BTreeMap::<NodeId, Arc<Graph>>::new();
+-
+-        if let Some(val) = self.graphs.get(&node) {
+-            graphs.insert(val.origin, val.clone());
+-        }
+-
+-        for parent in parents {
+-            match self.graphs.get(&parent.id) {
+-                Some(graph) => graphs.insert(graph.origin, graph.clone()),
+-                None => continue,
+-            };
++        // Reserve a sorted map only when distinct graphs need to merge.
++        let mut seen = core::iter::once(&node)
++            .chain(parents.iter().map(|parent| &parent.id))
++            .filter_map(|id| self.graphs.get(id));
++        let Some(mut main) = seen.next() else {
++            return GraphAnalysis::NoCollision(self.new_graph(node));
++        };
++        let mut graphs = BTreeMap::new();
++        for graph in seen {
++            if graph.origin == main.origin {
++                main = graph;
++            } else {
++                graphs.insert(graph.origin, graph.clone());
++            }
+         }
+-
+         if graphs.is_empty() {
+-            return match self.graphs.get(&node) {
+-                Some(old) => GraphAnalysis::NoCollision(old.clone()),
+-                None => GraphAnalysis::NoCollision(self.new_graph(node)),
+-            };
++            return GraphAnalysis::NoCollision(main.clone());
+         }
+-
+-        if graphs.len() == 1 {
+-            return GraphAnalysis::NoCollision(graphs.into_values().next().unwrap());
+-        }
+-
++        graphs.insert(main.origin, main.clone());
+         GraphAnalysis::Collisions(graphs)
+     }
+@@ -346,2 +340,30 @@
+     Collisions(BTreeMap<NodeId, Arc<Graph>>),
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn repeated_parents_and_merges_keep_the_oldest_origin() {
++        let mut locator = GraphLocator::default();
++        let [a, b, c, missing, x, y, z] = core::array::from_fn(|_| NodeId::new());
++        let parent = |id| Parent::new(id, false);
++        let first = locator.select(a, &[]);
++        let second = locator.select(b, &[]);
++        let third = locator.select(c, &[parent(missing)]);
++        assert_eq!(third.origin, c);
++
++        let one = locator.select(x, &[parent(missing), parent(b), parent(b)]);
++        assert!(Arc::ptr_eq(&one, &second));
++        let same = locator.select(y, &[parent(x), parent(b)]);
++        assert!(Arc::ptr_eq(&same, &second));
++        let merged = locator.select(x, &[parent(c), parent(c), parent(a)]);
++        assert!(Arc::ptr_eq(&merged, &first));
++        for id in [a, b, c, x, y] {
++            assert!(Arc::ptr_eq(&locator.select(id, &[]), &first));
++        }
++        let reused = locator.select(z, &[parent(y), parent(a)]);
++        assert!(Arc::ptr_eq(&reused, &first));
++    }
++}

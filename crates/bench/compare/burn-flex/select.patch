@@ -1,0 +1,89 @@
+--- a/crates/burn-flex/src/ops/bool.rs
++++ b/crates/burn-flex/src/ops/bool.rs
+@@ -565,6 +565,31 @@
+     use crate::{Flex, FlexTensor};
+
+     #[test]
++    fn test_bool_select_preserves_dtype() {
++        use burn_std::BoolDType;
++
++        let indices = FlexTensor::from_data(TensorData::from([1i32, 0, 1]));
++        let check = |input: FlexTensor, dim, expected: &[u8]| {
++            let dtype = input.dtype();
++            let selected = Flex::bool_select(input, dim, indices.clone());
++            assert_eq!(selected.dtype(), dtype);
++            assert_eq!(selected.bytes(), expected);
++        };
++        for store in [BoolDType::Native, BoolDType::U8] {
++            let mask =
++                crate::ops::comparison::make_bool_tensor(vec![1, 1, 0, 1], [2, 2].into(), store);
++            // Both 2-D axes, including views with an offset or non-unit stride.
++            check(mask.clone(), 0, &[0, 1, 1, 1, 0, 1]);
++            check(mask.narrow(0, 1, 1), 1, &[1, 0, 1]);
++            check(mask.transpose(0, 1), 0, &[1, 1, 1, 0, 1, 1]);
++            // The general kernel has separate slice and element paths.
++            let grid = mask.reshape([1, 2, 2].into());
++            check(Flex::bool_flip(grid.clone(), &[2]), 1, &[1, 0, 1, 1, 1, 0]);
++            check(grid, 2, &[1, 1, 1, 1, 0, 1]);
++        }
++    }
++
++    #[test]
+     fn test_bool_into_int_u8() {
+         let t = FlexTensor::from_data(TensorData::from([true, false, true]));
+         let result = Flex::bool_into_int(t, IntDType::U8);
+--- a/crates/burn-flex/src/ops/gather_scatter.rs
++++ b/crates/burn-flex/src/ops/gather_scatter.rs
+@@ -652,6 +652,8 @@
+     dim: usize,
+     indices: FlexTensor,
+ ) -> FlexTensor {
++    // The storage element can differ from the logical dtype for booleans.
++    let dtype = tensor.dtype();
+     let tensor = tensor.to_contiguous();
+     let indices = indices.to_contiguous();
+
+@@ -691,7 +693,7 @@
+             dim,
+         );
+         let bytes = Bytes::from_elems(result);
+-        return FlexTensor::new(bytes, Layout::contiguous(output_shape), E::dtype());
++        return FlexTensor::new(bytes, Layout::contiguous(output_shape), dtype);
+     }
+
+     // General N-D case
+@@ -770,7 +772,7 @@
+         };
+
+         let bytes = Bytes::from_elems(result);
+-        return FlexTensor::new(bytes, Layout::contiguous(output_shape), E::dtype());
++        return FlexTensor::new(bytes, Layout::contiguous(output_shape), dtype);
+     }
+
+     // Use bulk copies for contiguous slices
+@@ -797,7 +799,7 @@
+     }
+
+     let bytes = Bytes::from_elems(result);
+-    FlexTensor::new(bytes, Layout::contiguous(output_shape), E::dtype())
++    FlexTensor::new(bytes, Layout::contiguous(output_shape), dtype)
+ }
+
+ /// Optimized 2D select with bulk row copies when dim=0.
+@@ -1560,6 +1562,16 @@
+     }
+
+     #[test]
++    fn test_select_preserves_dtype_of_numeric_bytes() {
++        // The same u8 kernel also serves ordinary unsigned integers.
++        let tensor = FlexTensor::from_data(TensorData::from([2u8, 255]));
++        let indices = FlexTensor::from_data(TensorData::from([1i32, 0, 1]));
++        let result = select::<u8>(tensor, 0, indices);
++        assert_eq!(result.dtype(), DType::U8);
++        assert_eq!(result.bytes(), &[255, 2, 255]);
++    }
++
++    #[test]
+     fn test_select_with_i32_indices() {
+         let tensor = FlexTensor::from_data(TensorData::new(
+             vec![1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0],

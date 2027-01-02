@@ -1,0 +1,11 @@
+[package]
+name = "arbolearn-sampling"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+license = "MIT"
+description = "Exact integer sampling from mutable counts and bounded posterior weights"
+publish = false
+
+[lints]
+workspace = true

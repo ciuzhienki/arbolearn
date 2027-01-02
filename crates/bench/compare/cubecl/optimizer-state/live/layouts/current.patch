@@ -1,0 +1,91 @@
+--- a/burn/bench/q_control/joint.rs
++++ b/burn/bench/q_control/joint.rs
+@@ -68,7 +68,9 @@
+         {
+             // Once recording has used the joined buffer, never mask a
+             // partial failure by silently submitting a second forward.
+-            let (scores, selector) = online.forward_block(all, n).ok_or(Error::Output)?;
++            let (scores, selector) = online
++                .forward_block(all, &self.actions.current)
++                .ok_or(Error::Output)?;
+             let [m, _] = live.next.dims();
+             let width = online.outputs();
+             if scores.dims() != [n, width]
+--- a/burn/src/_network.rs
++++ b/burn/src/_network.rs
+@@ -196,20 +196,24 @@
+         self
+     }
+ 
+-    // The caller owns the ordinary device input in [training; auxiliary]
+-    // order. Reuse its prefix in the adjoint so the forward and backward
+-    // read the same input storage. Return all detached scores to let the
+-    // selector index the suffix without materializing a second tensor.
++    // Project [training; auxiliary] once. The caller owns the original
++    // training rows, identical to the leading block in all. The tape
++    // sees only that block. Inference may read the whole detached output.
+     #[cfg(all(feature = "profile-graph", feature = "cube-lt"))]
+     pub(crate) fn forward_block(
+         &self,
+         all: &Tensor<2>,
+-        train_rows: usize,
++        input: &Tensor<2>,
+     ) -> Option<(Tensor<2>, Tensor<2>)> {
+-        let [rows, _] = all.dims();
++        let [rows, width] = all.dims();
++        let [n, features] = input.dims();
+         let device = all.device();
+         if self.reduce
+-            || !(1..rows).contains(&train_rows)
++            || !(1..rows).contains(&n)
++            || width != features
++            || input.is_tracked()
++            || input.device() != device
++            || input.dtype() != burn::backend::DType::F32
+             || device.is_autodiff()
+             || !crate::_cube::eager_cuda(&device)
+             || all.dtype() != burn::backend::DType::F32
+@@ -224,7 +228,7 @@
+                 return None;
+             }
+         }
+-        let input = dense::first(all, train_rows).autodiff();
++        let input = input.clone().inner().autodiff();
+         let (hidden, full) = dense::prefix::<true>(&self.hidden, &input, all.clone())?;
+         let (scores, full) = dense::prefix::<false>(&self.output, &hidden, full)?;
+         scores.is_tracked().then_some((scores, full))
+--- a/burn/src/_network/dense.rs
++++ b/burn/src/_network/dense.rs
+@@ -39,7 +39,11 @@
+ mod flex;
+ #[cfg(any(feature = "cpu-fast", feature = "cube-linear"))]
+ mod project;
+-#[cfg(all(feature = "profile-graph", feature = "cube-lt"))]
++#[cfg(all(
++    feature = "profile-graph",
++    feature = "cube-lt",
++    any(feature = "profile-rolling", all(test, not(feature = "cpu")))
++))]
+ pub(crate) use project::first;
+ #[cfg(all(feature = "profile-graph", feature = "cube-lt"))]
+ pub(super) use project::prefix;
+--- a/burn/src/_network/dense/prefix_tests.rs
++++ b/burn/src/_network/dense/prefix_tests.rs
+@@ -7,10 +7,15 @@
+ use burn::tensor::Tensor;
+ 
+ impl Mlp {
+-    // Materialize the suffix only to compare it with a separate call.
++    // The isolated probe has no pre-existing training input. Materialize
++    // the detached suffix here only for comparison with separate calls.
+     fn forward_prefix(&self, all: &Tensor<2>, n: usize) -> Option<(Tensor<2>, Tensor<2>)> {
+-        let (scores, full) = self.forward_block(all, n)?;
+         let [rows, _] = all.dims();
++        if !(1..rows).contains(&n) || all.is_autodiff() {
++            return None;
++        }
++        let input = super::first(all, n).autodiff();
++        let (scores, full) = self.forward_block(all, &input)?;
+         Some((scores, full.narrow(0, n, rows - n)))
+     }
+ }

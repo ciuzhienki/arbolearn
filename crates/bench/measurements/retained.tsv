@@ -1,0 +1,21 @@
+path	role	purpose
+crates/bench/compare/compute/parallel/motion/plan.txt	protocol	Fix trajectory layout, charge boundaries and hardware acceptance gates for parallel generation.
+crates/bench/compare/compute/parallel/move/plan.txt	protocol	Fix the action comparisons and decision thresholds on the observed menus.
+crates/bench/compare/compute/parallel/runs/development/protocol.txt	protocol	Specify the workload and the candidate selection and correction rule before development.
+crates/bench/compare/cubecl/optimizer-state/published/labelled/timing/bound/versions.txt	protocol	Frozen benchmark design, versions, or source hashes.
+crates/bench/compare/cubecl/optimizer-state/published/labelled/timing/jax/arithmetic/versions.txt	protocol	Frozen benchmark design, versions, or source hashes.
+crates/bench/compare/cubecl/optimizer-state/published/labelled/timing/jax/protocol.txt	protocol	Frozen benchmark design, versions, or source hashes.
+crates/bench/compare/cubecl/optimizer-state/published/labelled/timing/jax/versions.txt	protocol	Frozen benchmark design, versions, or source hashes.
+crates/bench/compare/cubecl/optimizer-state/published/labelled/timing/versions.txt	protocol	Frozen benchmark design, versions, or source hashes.
+crates/bench/compare/cubecl/optimizer-state/published/labelled/timing/window/versions.txt	protocol	Frozen benchmark design, versions, or source hashes.
+crates/bench/compare/patches.tsv	protocol	Patch digests, directions, and historical base commits.
+crates/bench/compare/python/requirements/cpu.txt	protocol	Pinned packages for comparison environments.
+crates/bench/compare/python/requirements/cuda.txt	protocol	Pinned packages for comparison environments.
+crates/bench/compare/training/supervised/archive/columns/versions.txt	protocol	Recorded tool versions for the supervised comparison.
+crates/bench/compare/training/supervised/archive/gpu/versions.txt	protocol	Recorded tool versions for the supervised comparison.
+crates/bench/compare/training/supervised/controls/columns/versions.txt	protocol	Recorded tool versions for the supervised comparison.
+crates/bench/measurements/clock.sha256	manifest	Additional inputs for the timing follow-up, including the digest of the shared CPU inventory.
+crates/bench/measurements/compute.sha256	manifest	Checksums of the shared CPU sources, frozen controls, protocols, and reviewers for the six compute studies.
+crates/bench/measurements/migration.sha256	manifest	Exact source inventory at migration, including uncommitted crate and experiment changes.
+crates/bench/measurements/retained.tsv	manifest	Permitted protocol and metadata files with their purpose.
+data/catalog.json	manifest	Names every external record with its size, digest, provenance, and reproduction commands.

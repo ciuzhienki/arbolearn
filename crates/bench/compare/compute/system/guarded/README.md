@@ -1,0 +1,67 @@
+# Choosing a Projection Span for Inventory Replay
+
+**The two-update rule failed to beat a tuned fixed choice on Mix.** On Arm it took longer in 79 of 80 pairs. On x86-64 it took longer in 53. After charging tuning once, a fixed span of eight updates took the least total fit time among Pair, Static, EightStep, and Cursor over these 320 blind fits. Keep the ordinary Cursor as the default. The registered test compares Pair with Static. The totals for EightStep against Cursor warrant a separate comparison, especially given the x86-64 clock spikes and the lack of natural fallback cases. The replay is available in advance and has only 13 possible input features, a favorable setting for indexing.
+
+## What Changed after the Failure
+
+The [earlier run](../window/README.md) stopped after a numerical difference in recovery. Now every method that builds a table discards it when it contains a single feature and uses the ordinary CPU cursor for that span. All current and successor batches have at least four rows. Construction still costs time and memory. A [new registration](protocol.md) fixed this change, 96 fresh seeds, and the same workloads before training.
+
+On each processor, one deployment passed six offline tests and one attempt completed all four panels. Each host ran 3,584 measured fits, 1,376,256 updates, and 960 in-memory restarts. Across hosts, 336 observations agreed on the packed replay, loss and state digests, and greedy actions for both models. On each host the harness required exact equality between each method and ordinary training. The [counts](../../../../measurements/samples.md) (`fallback.tsv`) show **zero discarded tables** across 1,344 calibration tables on each host and 68,515 blind tables on Arm and 64,675 on x86-64. These are related tables built on shared inputs. Only batch size four could fit all distinct orders at one stock level. Counting table starts at that size gives 336 calibration and 6,513 blind tables per CPU. Of these blind tables, 86 were rebuilt after a cut and only 22 covered just one remaining update. The two CPUs used the same streams. They provide separate hardware checks on one set of inputs. This run cannot measure the fallback cost or show that it prevented a mismatch.
+
+For scale, a [separate screen](../../../../measurements/samples.md) (`../single/selection.tsv`) found eight seeds in 35,707 with a single feature left after update 31 of a multi-feature, 32-update first span on Mix. Applying that fraction to 80 Mix seeds gives only 0.018 such cases. The screen stopped at eight cases. This calculation illustrates the limited exposure at that cut and span. It gives no general fallback rate for other cuts, spans, or workloads.
+
+To reconstruct the denominator, use the [block choices](../../../../measurements/samples.md) (`choices.tsv`) for size four. Spans of 8, 16, and 32 imply four, two, and one table per block. Count Pair twice for the interrupted repeat. This gives 6,427 planned blind tables. Add one per cut in a size-four block for each interrupted fit that chose a table there. These 86 extra builds include 22 at update 31, where the suffix contains just one update. Calibration contributes 16 fits per fixed method, with three such blocks each.
+
+The [offline tests](safety.rs) did exercise that branch. With four real orders and outcomes returning to zero stock, they forced a single feature both before and after interruption. The interrupted fit discarded four tables covering 65 updates. The checks also compared each row position at table sizes 2 through 13 and 16 against a four-row reference for one initialization. They cannot establish equality for arbitrary weights or other matrix kernels. A [separate diagnostic](../single/README.md) selects real replays with one feature remaining after a cut and checks gradients and both Adam moments.
+
+## Paired Times
+
+**Cursor** uses the ordinary CPU path. **EightStep** builds a table over each group of eight updates. **Static** tunes a fixed choice by batch size on eight development and eight validation seeds. **Pair** inspects the first two updates of each 32-update block. It picks Cursor if either update contains more distinct inputs than the batch size. Otherwise it picks EightStep if the combined set exceeds that size, or a table covering all 32 updates if it fits. At size 16 the known support limit of 13 gives a full table without probing. Mix therefore includes blocks with no feature probe. Its result cannot be attributed to probing alone. Neither Six nor Eight showed a material gain over Static.
+
+Entries are medians of 80 reference times divided by the paired Pair times, with simultaneous sign intervals. A value above one favors Pair. The [primary test](protocol.md) requires the lower bound, both blind panel medians, and both order medians to exceed 1.05 against Static on Mix on both processors.
+
+| CPU | Workload | Cursor / Pair | EightStep / Pair | Static / Pair |
+|---|---|---|---|---|
+| Arm | Mix | 1.070 [1.064, 1.075] | 0.979 [0.971, 0.984] | 0.963 [0.954, 0.967] |
+| Arm | Change | 1.064 [1.058, 1.073] | 0.972 [0.966, 0.978] | 0.956 [0.950, 0.967] |
+| Arm | Six | 0.984 [0.980, 0.990] | 0.965 [0.957, 0.970] | 0.964 [0.956, 0.969] |
+| Arm | Eight | 1.039 [1.033, 1.045] | 0.963 [0.957, 0.969] | 0.962 [0.957, 0.970] |
+| x86-64 | Mix | 1.111 [1.090, 1.144] | 0.979 [0.962, 0.997] | 0.979 [0.951, 1.003] |
+| x86-64 | Change | 1.090 [1.064, 1.119] | 0.981 [0.956, 0.999] | 0.981 [0.959, 1.012] |
+| x86-64 | Six | 1.016 [0.994, 1.045] | 0.967 [0.944, 1.003] | 0.962 [0.942, 0.985] |
+| x86-64 | Eight | 1.089 [1.067, 1.115] | 0.971 [0.949, 1.002] | 0.988 [0.966, 1.010] |
+
+All eight combinations passed the registered [clock and repeat checks](../../../../measurements/samples.md) (`controls.tsv`). On Mix against Static, the Arm result stayed within the practical band of 20/21 to 1.05. The x86-64 result remained unresolved. Both missed the primary improvement threshold. In the [full comparison](../../../../measurements/samples.md) (`summary.tsv`) the only material gains were against Cursor on Mix and Change on both hosts and on Eight on x86-64. None of the eight references produced a material regression by the median rule.
+
+Individual [bad cases](../../../../measurements/samples.md) (`cases.tsv`) still matter. On x86-64, Pair took more than 1.25 times as long as Static in seven pairs, including two on Mix. On Six in blind B at trial 9 it took 6.921 ms against 3.701 ms. Repeating Cursor itself produced 18 spikes beyond a factor of 1.25 across 320 x86-64 comparisons, reaching 1.751. These count both directions of the repeat ratio. Peak observed CPU pressure was 3.57% on that host. Every x86-64 workload had at least one repeat spike. This vetoes deployment for every x86-64 comparison, independently of the registered median tests. Treat the x86-64 times as descriptive for deployment. Arm had no repeat spikes or severe Pair slowdowns. Even repeat controls that pass the median rules can miss short interruptions.
+
+## How Much to Precompute
+
+The [tuned selections](../../../../measurements/samples.md) (`selection.tsv`) used Cursor at batch size four on both CPUs. At sizes 6, 8, and 16, Arm selected eight updates and x86-64 selected 8, 16, and 16 respectively. The [Pair choices](../../../../measurements/samples.md) (`choices.tsv`) on Mix included 762 full tables out of 960 blocks. At size four alone it used Cursor only 57 times out of 240. Lower setup frequency can mean more projections of stock levels absent from the current batch. On Mix, Pair used a median of 4,062.5 hidden rows per fit against 3,807 for Static on Arm and 3,913.5 for Static on x86-64. Its peak active payload reached 25,928 bytes against 19,592 and 21,704 respectively. Probe time was only 14.48 and 11.90 microseconds per fit at the median. These separate medians describe the work and cannot isolate individual causes of the time difference.
+
+The following descriptive totals sum measured fit times in seconds on all four blind workloads, counting all 320 fits of each policy. Static alone requires calibration here. Charging it once over 320 fits favors the methods that need no tuning. The totals exclude shared preparation, warmup, and checks. We calculated totals before rounding.
+
+| CPU | Cursor | Pair | EightStep | Static | Calibration | Static with Calibration |
+|---|---|---|---|---|---|---|
+| Arm | 2.078 | 1.996 | 1.935 | 1.918 | 0.414 | 2.331 |
+| x86-64 | 1.443 | 1.338 | 1.319 | 1.305 | 0.283 | 1.587 |
+
+EightStep took 6.9% less total fit time than Cursor on Arm and 8.6% less on x86-64. The registered intervals do not cover that direct contrast. Before calibration, Static took 17.2 ms less than EightStep on Arm and 14.5 ms less on x86-64. On Six the two methods used the same span of eight throughout, yet their x86-64 totals differed by 7.0 ms. The other x86-64 differences, EightStep minus Static, were +8.9 ms for Mix, +0.5 ms for Change, and −1.8 ms for Eight. These totals cannot predict how many fits would recover the cost of tuning.
+
+Across all arms, [panel time](../../../../measurements/samples.md) (`checks.tsv`) totaled 56.12 seconds on Arm and 40.20 seconds on x86-64, including 22.46 and 15.25 seconds of measured fits respectively. The Arm calibration and blind panels took 1.40 and 54.72 seconds, including warmup. The x86-64 counterparts took 1.13 and 39.07 seconds. Measured blind fits took 22.04 and 14.97 seconds, including 2.09 and 1.41 seconds in recovery fits.
+
+## Interpreting the Clocks
+
+Each fit has 384 updates. Mix changes the number of recent distinct state and order pairs among 4, 6, 8, and 16 every 32 updates. The behavior policy and observation rate also vary. Change moves the next behavior and rate to just after the two inspected updates. Six and Eight hold batch size fixed while arrivals and policies vary. The [original protocol](../window/protocol.md) specifies the schedules. The environment samples real Inventory transitions. The order and arrival schedules come from the study design. The tests hold out replay streams, feature values, and initial weights within one task and one set of dynamics.
+
+The [cost table](../../../../measurements/samples.md) (`costs.tsv`) reports medians separately and totals for the fit clock. Fit time includes packing, model and optimizer setup, training, target updates, export, and disposal. Probe time includes dispatch even for fixed methods. Lookup includes table construction and scratch allocation. Update time includes projection work, gradient updates, target synchronization, cleanup, and instrumentation. The ordinary cursor counts legal output slots per update, while tables derive counts per span. This difference can affect small timing contrasts. Payload measures active array data, including compact offsets and the target shadow. It excludes spare capacity, temporary hash storage, and metadata. All methods use the same optimizer and gradient code.
+
+The [checks](../../../../measurements/samples.md) (`checks.tsv`) count all measured fits including recovery, plus panel time with one complete warmup per child. Generation includes the unused sample rows from constructing the standard feature map. Shared time includes collecting the Inventory trajectory, choosing replay rows, and generating the starting model. The fit clock excludes both. The additional restore diagnostic also pays to export and compare state before and after each restart. It indexes to the planned boundary before an interruption and rebuilds the unfinished part on resume. This deliberately charges repeated work. The restore column measures that checked restart with state export. The projection setup and probe columns include any repeated indexing and selection. There is no claim about storage I/O.
+
+## Evidence and Limits
+
+Both CPU builds used Rust and Cargo 1.101.0, cargo-zigbuild 0.24.0, Zig 0.17.1, and the release profile with `cpu-fast,mlp-plan`. Each fit used one training thread pinned to CPU 2. The processors reported [HW1](../../../../measurements/hardware.md) and [HW8](../../../../measurements/hardware.md). Both processors reported an unknown frequency governor throughout. Checking for changes between two unknown values supplies no evidence of stable frequency. We cannot rule out host interference. The [local seed commitment](seeds.sha256) has no outside custodian. Arm and x86-64 use the same streams and supply separate timing checks. Each pair of panels contributes 80 seed processes on one machine. The 25th and 56th ordered ratios give a simultaneous error bound below 0.03251 across 72 comparisons under independent signs. Persistent load, allocator state, and changes in frequency can invalidate that approximation. A repeat control can detect some of these effects.
+
+The Rust checks require byte equality for every finite loss, both Adam moments, final weights, target weights, exported networks, and step counts. They compare greedy actions for both networks at all stock levels. The [Python reconstruction](model.py) independently checks the replay and counted work. It cannot exclude a common numerical error in the shared optimizer or gradient. The known bound of 13 distinct features favors indexing. No inference follows for a large continuous state space, a streaming learner that cannot see a full block, or a different network shape.
+
+See [reproduction and archive checks](reproduce.md) for the ordinary tests, complete review, and training from scratch.

@@ -1,0 +1,262 @@
+--- a/crates/burn/examples/average.rs
++++ b/crates/burn/examples/average.rs
+@@ -183,13 +183,12 @@
+     let (mut agent, mut history) = paused.resume(device)?;
+     let batch = replay(&agent)?;
+     history.advance(&mut agent, &batch, TOTAL)?;
+-    from_mean(device, agent.config(), history.finish()?)
+-}
+-
+-fn from_mean(device: &Device, config: DqnConfig, mean: MlpWeights) -> Result<Policy> {
++    from_mean(device, history.finish()?)
++}
++
++fn from_mean(device: &Device, mean: MlpWeights) -> Result<Policy> {
+     let model = Mlp::from_weights(&mean, device)?;
+-    // Create a temporary learner to take a policy snapshot. Keep the original learner separately for further training.
+-    Ok(Dqn::new(model, device, config)?.policy(EpsilonGreedy::GREEDY))
++    Ok(QPolicy::from_model(model, device, EpsilonGreedy::GREEDY)?)
+ }
+ 
+ fn main() -> Result<()> {
+--- a/crates/burn/examples/average/tests.rs
++++ b/crates/burn/examples/average/tests.rs
+@@ -39,10 +39,18 @@
+     assert_eq!(history.finish()?, offline);
+     assert_ne!(plain.model().export()?, offline);
+     let model = Mlp::from_weights(&offline, &device)?;
+-    let oracle = Dqn::new(model, &device, plain.config())?.policy(EpsilonGreedy::GREEDY);
++    let mut oracle = Dqn::new(model, &device, plain.config())?.policy(EpsilonGreedy::GREEDY);
+     let views = states();
+     let expected = oracle.values(&views.each_ref())?;
+-    assert_eq!(run(&device, false)?.values(&views.each_ref())?, expected);
++    let mut deployed = run(&device, false)?;
++    assert_eq!(deployed.values(&views.each_ref())?, expected);
++    for view in &views {
++        use arbolearn::rl::Policy as _;
++        assert_eq!(
++            deployed.act(view, &mut Rng::new(7))?,
++            oracle.act(view, &mut Rng::new(7))?
++        );
++    }
+     assert!(expected.iter().all(|row| row.len() == 2 && row[0] > row[1]));
+     let last = plain
+         .policy(EpsilonGreedy::GREEDY)
+@@ -161,7 +169,7 @@
+             };
+             let trained = Instant::now();
+             let policy = if let Some(weights) = mean {
+-                from_mean(&d, agent.config(), weights)?
++                from_mean(&d, weights)?
+             } else {
+                 agent.policy(EpsilonGreedy::GREEDY)
+             };
+--- a/crates/burn/src/_inference/policy.rs
++++ b/crates/burn/src/_inference/policy.rs
+@@ -1,7 +1,8 @@
+ //! Share legal action scoring and root readout across frozen models.
+ 
+ use super::Inference;
+-use crate::{_network::check_slots, Error, Network};
++use crate::_network::{check_parameters, check_slots, check_width};
++use crate::{Error, Network};
+ use arbolearn::rl::control::{Behavior, DecisionRule};
+ use arbolearn::rl::{
+     ActionEstimate, ActionEvaluator, ActionQuery, BatchInput, BatchPolicy, Decision, Discrete,
+@@ -13,15 +14,9 @@
+ 
+ /// Apply a root decision rule to one contiguous block of frozen scores.
+ ///
+-/// Use [supervised outputs](crate::supervised::Supervised::policy) or
+-/// [a Q network](crate::Dqn::policy). Action IDs index the selected block
+-/// from zero. Legal order controls tie breaking. The snapshot keeps its
+-/// original weights across later updates.
++/// Freeze a [standalone model](Self::from_model), [supervised outputs](crate::supervised::Supervised::policy), or [a Q network](crate::Dqn::policy). Action IDs index the selected block from zero. Legal order controls tie breaking. The snapshot keeps its original weights across later updates.
+ ///
+-/// The rule sees raw scores. For a categorical model these are logits.
+-/// Greedy play selects a most probable legal action. A logit alone has
+-/// no interpretation as an expected return. Supply scores in payoff
+-/// units for value estimation and off-policy backups.
++/// The rule sees raw scores. For a categorical model these are logits. Greedy play selects a most probable legal action. A logit alone has no interpretation as an expected return. Supply scores in payoff units for value estimation and off-policy backups.
+ #[derive(Clone, Debug)]
+ pub struct ScorePolicy<M, R = RootRule> {
+     head: Inference<M>,
+@@ -197,6 +192,22 @@
+ }
+ 
+ impl<M: Network, R> ScorePolicy<M, R> {
++    /// Freeze a model on the requested device without creating a learner. Every output column represents one action. Use [`crate::Mlp::from_weights`] to load exported weights first. Checking the weights can synchronize the device.
++    ///
++    /// # Errors
++    ///
++    /// Rejects invalid widths and duplicate parameter IDs under the same rules as [`crate::Dqn::new`]. Parameter validation can fail on a device read and returns [`Error::NonFiniteLoss`] for non-finite weights. [`Self::values`] checks the observations and outputs at prediction time.
++    pub fn from_model(model: M, device: &crate::Device, exploration: R) -> Result<Self, Error> {
++        check_width(model.inputs())?;
++        check_width(model.outputs())?;
++        check_parameters(&model)?;
++        let device = device.clone().without_autodiff();
++        let mut policy = Self::snapshot(&model, &device, exploration);
++        policy.head.model = policy.head.model.to_device(&device);
++        crate::_adam::parameters::validate_all(&policy.head.model)?;
++        Ok(policy)
++    }
++
+     pub(crate) fn snapshot(model: &M, device: &crate::Device, exploration: R) -> Self {
+         Self::block(model, device, 0..model.outputs(), exploration)
+     }
+--- a/crates/burn/src/dqn/_tests/_custom.rs
++++ b/crates/burn/src/dqn/_tests/_custom.rs
+@@ -1,6 +1,49 @@
+-//! The same parameter can feed many branches but must appear only once
+-//! in the module tree consumed by the optimizer.
++//! The same parameter can feed many branches but must appear only once in the module tree.
+ use super::*;
++
++#[test]
++fn a_standalone_policy_checks_declared_and_actual_shapes() -> Result<(), Error> {
++    #[derive(Module, Debug)]
++    struct Identity {
++        #[module(skip)]
++        inputs: usize,
++        #[module(skip)]
++        outputs: usize,
++    }
++    impl Network for Identity {
++        fn inputs(&self) -> usize {
++            self.inputs
++        }
++        fn outputs(&self) -> usize {
++            self.outputs
++        }
++        fn forward(&self, input: Tensor<2>) -> Tensor<2> {
++            assert!(!input.is_autodiff());
++            input
++        }
++    }
++
++    let d = device().autodiff();
++    let build =
++        |inputs, outputs| QPolicy::from_model(Identity { inputs, outputs }, &d, RootRule::Argmax);
++    for bad in [0, i32::MAX as usize + 1, usize::MAX] {
++        assert_eq!(build(bad, 2).err(), Some(Error::Dimensions));
++        assert_eq!(build(2, bad).err(), Some(Error::Dimensions));
++    }
++    let view = Discrete::new([1., 1.], [1, 0]);
++    assert_eq!(build(2, 3)?.values(&[&view]), Err(Error::Output));
++    let mut policy = build(2, 2)?;
++    assert_eq!(policy.act(&view, &mut Rng::new(7))?.action, 1);
++    assert_eq!(
++        policy.values(&[&Discrete::new([1., 1.], [0, 0])]),
++        Err(Error::Control(DataError::DuplicateAction))
++    );
++    assert_eq!(
++        policy.values(&[&Discrete::new([1., 1.], [2])]),
++        Err(Error::ActionSlot)
++    );
++    Ok(())
++}
+ 
+ #[derive(Module, Debug)]
+ struct Branches {
+@@ -16,6 +59,9 @@
+         3
+     }
+     fn forward(&self, x: Tensor<2>) -> Tensor<2> {
++        if !x.is_autodiff() {
++            assert!(!self.first.weights.val().is_autodiff());
++        }
+         let second = self.second.as_ref().unwrap_or(&self.first);
+         self.first.forward(x.clone()) + second.forward(x)
+     }
+@@ -25,22 +71,22 @@
+ fn sharing_one_weight_is_valid_but_registering_it_twice_is_not() -> Result<(), Error> {
+     let device = device();
+     let first = Scores::new(&device, [1.; 3]);
+-    let make = |second| {
+-        Dqn::new(
+-            Branches {
+-                first: first.clone(),
+-                second,
+-            },
+-            &device,
+-            DqnConfig::default(),
+-        )
++    let model = |second| Branches {
++        first: first.clone(),
++        second,
+     };
++    assert!(matches!(
++        QPolicy::from_model(model(Some(first.clone())), &device, RootRule::Argmax),
++        Err(Error::DuplicateParameter)
++    ));
++    let make = |second| Dqn::new(model(second), &device, DqnConfig::default());
+     assert!(matches!(
+         make(Some(first.clone())),
+         Err(Error::DuplicateParameter)
+     ));
+     let mut shared = make(None)?;
+     let mut independent = make(Some(Scores::new(&device, [1.; 3])))?;
++    let frozen = QPolicy::from_model(shared.model().clone(), &device, RootRule::Argmax)?;
+     let batch = shared.prepare_returns(&[&row()], &[0.])?;
+     assert_eq!(
+         shared.update_prepared(&batch)?,
+@@ -54,11 +100,11 @@
+     );
+     assert!(updated[2] < 1.);
+     assert!(read(shared.model().first.weights.val())?[2] < 1.);
+-    Ok(())
+-}
+-
+-// A common custom-layer bug wraps an inference-only singleton result in
+-// a new tracked leaf. Its loss has a tape but no route to the model.
++    assert_eq!(frozen.values(&[&row().observation])?, [vec![2., 2.]]);
++    Ok(())
++}
++
++// A common custom-layer bug wraps an inference-only singleton result in a new tracked leaf. Its loss has a tape but no route to the model.
+ #[derive(Module, Debug)]
+ struct DetachedSingleton {
+     inner: Scores,
+@@ -155,9 +201,11 @@
+     let model = WideOutput {
+         model: Scores::new(&device, [1.; 3]),
+     };
++    let direct = QPolicy::from_model(model.clone(), &device, EpsilonGreedy::UNIFORM)?;
+     let mut agent = Dqn::new(model, &device, DqnConfig::default())?;
+     let batch = agent.prepare_returns(&[&row()], &[0.])?;
+     let obs = row().observation;
++    assert_eq!(direct.values(&[&obs]), Err(Error::Output));
+     assert_eq!(
+         agent.policy(EpsilonGreedy::UNIFORM).values(&[&obs]),
+         Err(Error::Output)
+@@ -186,8 +234,7 @@
+                         ..DqnConfig::default()
+                     },
+                 )?;
+-                // The clock alone suggests equal networks here. Simulate an
+-                // independently supplied target with the opposite ranking.
++                // The clock alone suggests equal networks here. Simulate an independently supplied target with the opposite ranking.
+                 agent.target = Scores::new(&dev, [0., -1., 3.]);
+                 agent.target.evaluated = agent.online.evaluated.clone();
+                 Ok(agent)
+@@ -216,8 +263,7 @@
+                 } else {
+                     0
+                 };
+-                // One online call for each loss, one target call for every
+-                // live successor, and a selector only when scores differ.
++                // One online call for each loss, one target call for every live successor, and a selector only when scores differ.
+                 assert_eq!(counter.load(Ordering::Relaxed) - before, 6 + 5 + extra);
+                 seen += 6;
+             }
+@@ -236,6 +282,10 @@
+         for net in [model(bad), model(bad).freeze()] {
+             let calls = net.evaluated.clone();
+             assert!(matches!(
++                QPolicy::from_model(net.clone(), &d, RootRule::Argmax),
++                Err(Error::NonFiniteLoss)
++            ));
++            assert!(matches!(
+                 Dqn::new(net.clone(), &d, DqnConfig::default()),
+                 Err(Error::NonFiniteLoss)
+             ));

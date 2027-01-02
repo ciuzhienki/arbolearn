@@ -1,0 +1,78 @@
+--- a/src/ops/activation.rs
++++ b/src/ops/activation.rs
+@@ -1,4 +1,31 @@
+-use crate::CubeBackend;
+-use burn_backend::ops::ActivationOps;
++use crate::{
++    CubeBackend,
++    kernel::{
++        ReluBackwardOp, launch_binop_float,
++        unary_basic::{self, BasicFloatUnaryKind},
++    },
++};
++use burn_backend::{
++    get_or_init_device_settings,
++    ops::{ActivationOps, FloatTensorOps},
++    tensor::FloatTensor,
++};
+ 
+-impl ActivationOps<Self> for CubeBackend {}
++impl ActivationOps<Self> for CubeBackend {
++    fn relu(tensor: FloatTensor<Self>) -> FloatTensor<Self> {
++        if tensor.meta.num_elements() == 0 {
++            return tensor;
++        }
++        unary_basic::launch(tensor, |_| BasicFloatUnaryKind::Relu)
++    }
++
++    fn relu_backward(output: FloatTensor<Self>, grad: FloatTensor<Self>) -> FloatTensor<Self> {
++        if output.dtype != grad.dtype {
++            // The binary launcher interprets both arguments with a single dtype.
++            let bool_dtype = get_or_init_device_settings::<Self>(&output.device).bool_dtype;
++            let mask = Self::float_lower_equal_elem(output, 0f32.into(), bool_dtype);
++            return Self::float_mask_fill(grad, mask, 0f32.into());
++        }
++        launch_binop_float::<ReluBackwardOp>(output, grad)
++    }
++}
+--- a/src/kernel/unary_float.rs
++++ b/src/kernel/unary_float.rs
+@@ -144,4 +144,5 @@
+         Erf,
+         Recip,
++        Relu,
+     }
+ 
+@@ -164,4 +165,9 @@
+                 BasicFloatUnaryKind::Sqrt => Vector::sqrt(input),
+                 BasicFloatUnaryKind::Abs => Vector::abs(input),
++                BasicFloatUnaryKind::Relu => {
++                    // A maximum could replace a NaN with zero.
++                    let zero = Vector::zero();
++                    select_many(input.less_equal(&zero), zero, input)
++                }
+                 BasicFloatUnaryKind::Sign => {
+                     let zero = Vector::zero();
+--- a/src/kernel/binary_float.rs
++++ b/src/kernel/binary_float.rs
+@@ -20,4 +20,20 @@
+     /// Execute a binary operation.
+     fn execute(lhs: Vector<C, N>, rhs: Vector<C, N>) -> Vector<C, N>;
++}
++
++pub(crate) struct ReluBackwardOp;
++
++impl BinaryOpFloatFamily for ReluBackwardOp {
++    type BinaryOp<C: Float, N: Size> = Self;
++}
++
++#[cube]
++impl<T: Float, N: Size> BinaryOpFloat<T, N> for ReluBackwardOp {
++    fn execute(output: Vector<T, N>, grad: Vector<T, N>) -> Vector<T, N> {
++        // Compare in the same direction as the default ActivationOps.
++        // Preserve the incoming gradient for NaN, zero it at both signed zeros.
++        let zero = Vector::zero();
++        select_many(output.less_equal(&zero), zero, grad)
++    }
+ }
+ 

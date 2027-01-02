@@ -1,0 +1,57 @@
+--- a/src/rl/mdp/_lookahead/_rivals.rs
++++ b/src/rl/mdp/_lookahead/_rivals.rs
+@@ -148,7 +148,7 @@
+                 local
+             };
+             let slack = (self.margin * self.radius.max(bound.reward)).next_up();
+-            let change = gamma.mul_add(upper.next_up(), slack).next_up();
++            let change = increment(gamma, upper, slack);
+             bound.ceiling = (bound.ceiling + change).next_up();
+         }
+         Ok(residual)
+@@ -203,3 +203,14 @@
+         Ok((*row.legal.get(first).ok_or(Error::Shape)?, best))
+     }
+ }
++
++// Advancing zero gives the smallest subnormal. At a spacing of at least four
++// such units the fused term rounds back to slack, even at unit discount.
++#[inline]
++fn increment(gamma: f64, upper: f64, slack: f64) -> f64 {
++    if upper == 0. && slack >= 4. * f64::MIN_POSITIVE {
++        slack.next_up()
++    } else {
++        gamma.mul_add(upper.next_up(), slack).next_up()
++    }
++}
+--- a/src/rl/mdp/_lookahead/_rivals/_tests.rs
++++ b/src/rl/mdp/_lookahead/_rivals/_tests.rs
+@@ -188,3 +188,28 @@
+         Error::Iteration
+     );
+ }
++
++#[test]
++fn skipping_the_fused_increment_is_bit_exact_including_the_smallest_slacks() {
++    let normal = f64::MIN_POSITIVE;
++    let small = 4. * normal;
++    for slack in [
++        f64::from_bits(65),
++        normal.next_down(),
++        normal.next_up(),
++        small.next_down(),
++        small,
++        small.next_up(),
++        1e-200,
++        1.,
++        f64::MAX / 16.,
++    ] {
++        for upper in [-0., 0., 0_f64.next_up(), -1., 2.] {
++            for gamma in [0., 0.25, 0.5, 1_f64.next_down(), 1.] {
++                let direct = gamma.mul_add(upper.next_up(), slack).next_up();
++                assert_eq!(increment(gamma, upper, slack).to_bits(), direct.to_bits());
++            }
++        }
++    }
++    assert_eq!(increment(1., -0., f64::from_bits(65)).to_bits(), 67);
++}

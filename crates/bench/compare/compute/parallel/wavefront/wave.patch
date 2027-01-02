@@ -1,0 +1,1683 @@
+--- a/bench/compare/compute/parallel/spread/driver/tasks.rs
++++ b/bench/compare/compute/parallel/spread/driver/tasks.rs
+@@ -69,11 +69,12 @@
+             let value = (rng.next_u64() % 65) as f64 / 64.0 - 0.5;
+             let actions = (0..width)
+                 .map(|i| {
++                    if pattern == "chain" && i != 0 { return None; }
+                     if sparse && i + 3 < width && rng.next_u64() % 8 != 0 {
+                         return None;
+                     }
+-                    let prior = (1 + rng.next_u64() % 7) as f64;
+-                    let reward = (rng.next_u64() % 17) as f64 / 128.0 - 0.0625;
++                    let prior = if pattern=="skew" && i != 0 { 1e-6 } else { (1 + rng.next_u64() % 7) as f64 };
++                    let reward = if pattern=="skew" {if i==0 { 0.25 } else { -1.0 }} else { (rng.next_u64() % 17) as f64 / 128.0 - 0.0625 };
+                     Some(Edge {
+                         prior,
+                         child: rng.next_u64() as usize % SIZE,
+@@ -137,7 +138,7 @@
+         } else {
+             assert!(matches!(
+                 pattern,
+-                "same" | "chance" | "sparse" | "mixed" | "one"
++                "same" | "chance" | "sparse" | "mixed" | "one" | "chain" | "skew"
+             ));
+             model(n, width, pattern, &mut rng)
+         };
+@@ -158,6 +159,7 @@
+         }
+         let config = Config {
+             budget,
++            search_single_action: pattern == "chain",
+             gumbel_scale: if pattern == "chance" { 0.5 } else { 0.0 },
+             seed,
+             rollout_seed: seed.rotate_left(21) as u32,
+--- /dev/null
++++ b/crates/device/src/bin/demo.rs
+@@ -0,0 +1,53 @@
++//! Run three assignments against one retained set of visits.
++#[path = "demo/tasks.rs"]
++mod tasks;
++#[path = "demo/words.rs"]
++mod words;
++use std::{io::{self, BufRead}, time::Instant};
++use arbolearn::root::{Rule,TreeRule};
++use arbolearn_device::cuda::schedule;
++use words::{Words,Payoff,equal,checksum};
++
++fn main() {
++    println!("case\ttask\tarm\tns\twords\thash\tretained");
++    for line in io::stdin().lock().lines() {
++        let line = line.unwrap();
++        let items: Vec<_> = line.split_whitespace().collect();
++        let [label, _, seed, n, a, b, precision, pattern, order] = items.as_slice() else {
++            panic!("bad request");
++        };
++        let batch=tasks::Batch::new(seed.parse().unwrap(),n.parse().unwrap(),a.parse().unwrap(),b.parse().unwrap(),precision,pattern);
++        let _ = batch.stones;
++        let make = || {
++            if batch.single {
++                batch.table.to_f32().unwrap().cuda(0).search_forest(&batch.roots,batch.config).unwrap()
++            } else {
++                batch.table.cuda(0).search_forest(&batch.roots,batch.config).unwrap()
++            }
++        };
++        let mut forest = make();
++        let original = forest.columns().unwrap().words();
++        let arms: Vec<u32>=order.split(',').map(|x|x.parse().unwrap()).collect();
++        let greedy=TreeRule::from(Rule::GREEDY);
++        let rules=[greedy,TreeRule{keep_prediction:true,..greedy},Rule::Visits.into()];
++        macro_rules! time {
++            ($name:expr, $run:expr) => {{
++                schedule(0);
++                let reference = $run.words();
++                for &arm in &arms {
++                    schedule(arm);
++                    let start=Instant::now();
++                    let x=$run;
++                    let ns=start.elapsed().as_nanos();
++                    let output=x.words();
++                    equal(&output,&reference,label);
++                    println!("{}\t{}\t{}\t{}\t{}\t{:016x}\t{}",label,$name,arm,ns,output.len(),checksum(&reference),forest.tree_bytes());
++                }
++            }};
++        }
++        time!("labels",forest.targets(Rule::GREEDY,Rule::Visits).unwrap());
++        time!("value",forest.revalue(0,Rule::Visits).unwrap().values(Rule::GREEDY).unwrap());
++        time!("rank",forest.revalue_many::<Payoff,3>(rules,&batch.priors).unwrap());
++        equal(&forest.columns().unwrap().words(),&original,label);
++    }
++}
+--- a/crates/device/src/cuda/targets/search/project.rs
++++ b/crates/device/src/cuda/targets/search/project.rs
+@@ -218,7 +218,7 @@
+         };
+         let policy = Buffer::allocate::<f64>(c, self.rows * width);
+         let value = Buffer::allocate::<f64>(c, self.rows * coordinates);
+-        // Only the thread processing this row touches its request. Overwrite
++        // Only the row leader reads its request. Overwrite
+         // that word with the status after consuming the requested slot.
+         let status = match output {
+             Output::Queries(ids) => Buffer::owned(c, ids),
+@@ -227,7 +227,35 @@
+             }
+         };
+         if let Some(t) = &self.trees {
+-            let (grid, block) = crate::cuda::traversal(c, self.rows);
++            if crate::cuda::SCHEDULE.get()==0 {let (grid, block) = crate::cuda::traversal(c, self.rows);
++            let (frozen, data) = self.workspace(t);
++            super::reference::labels::launch::<F>(
++                c,
++                grid,
++                block,
++                t.params.arg(),
++                t.tree.arg(),
++                frozen.arg(),
++                data.arg(),
++                self.result.arg(),
++                self.scores.arg(),
++                mode,
++                parameter,
++                k,
++                trace_decay,
++                prior_limit,
++                root_mode,
++                root_parameter,
++                root_k,
++                prior_buffer.arg(),
++                cap,
++                policy.arg(),
++                value.arg(),
++                status.arg(),
++                selected,
++                collect,
++                prior,
++            );} else {let (grid, block) = super::valuation(c, self.rows);
+             let (frozen, data) = self.workspace(t);
+             labels::launch::<F>(
+                 c,
+@@ -255,7 +283,7 @@
+                 selected,
+                 collect,
+                 prior,
+-            );
++            );}
+         } else {
+             let scores = if F::SINGLE {
+                 let scores = Buffer::allocate::<f64>(c, self.scores.len);
+--- a/crates/device/src/cuda/targets/search/ranked.rs
++++ b/crates/device/src/cuda/targets/search/ranked.rs
+@@ -120,8 +120,8 @@
+                 let (other_mode, other_parameter, other_k, other_trace, other_limit) =
+                     tree_parameters(rule.others, players)?;
+                 let values = Buffer::allocate::<f64>(client, count);
+-                let (grid, block) = crate::cuda::traversal(client, rows);
+-                revalue::update::launch(
++                if crate::cuda::SCHEDULE.get()==0 {let (grid, block) = crate::cuda::traversal(client, rows);
++                crate::kernel::reference::revalue::update::launch(
+                     client,
+                     grid,
+                     block,
+@@ -144,7 +144,31 @@
+                     other_trace,
+                     other_limit,
+                     values.arg(),
+-                );
++                );} else {let (grid, block) = super::valuation(client, rows);
++                revalue::wave::update::launch(
++                    client,
++                    grid,
++                    block,
++                    trees.params.arg(),
++                    trees.tree.arg(),
++                    frozen.arg(),
++                    data.arg(),
++                    self.result.arg(),
++                    status.arg(),
++                    pass,
++                    players,
++                    mode,
++                    parameter,
++                    k,
++                    trace_decay,
++                    prior_limit,
++                    other_mode,
++                    other_parameter,
++                    other_k,
++                    other_trace,
++                    other_limit,
++                    values.arg(),
++                );}
+                 outputs.push(values.handle);
+             }
+         }
+--- a/crates/device/src/cuda/targets/search/snapshot.rs
++++ b/crates/device/src/cuda/targets/search/snapshot.rs
+@@ -128,8 +128,8 @@
+             status.arg(),
+         );
+         if let Some(pass) = pass {
+-            let (grid, block) = crate::cuda::traversal(client, self.rows);
+-            revalue::update::launch(
++            if crate::cuda::SCHEDULE.get()==0 {let (grid, block) = crate::cuda::traversal(client, self.rows);
++            crate::kernel::reference::revalue::update::launch(
+                 client,
+                 grid,
+                 block,
+@@ -152,7 +152,31 @@
+                 pass.trace_decay,
+                 pass.prior_limit,
+                 scores.arg(),
+-            );
++            );} else {let (grid, block) = super::valuation(client, self.rows);
++            revalue::wave::update::launch(
++                client,
++                grid,
++                block,
++                pass.params.arg(),
++                pass.tree.arg(),
++                pass.frozen.arg(),
++                pass.data.arg(),
++                self.result.arg(),
++                status.arg(),
++                0u32,
++                player,
++                pass.mode,
++                pass.parameter,
++                pass.k,
++                pass.trace_decay,
++                pass.prior_limit,
++                pass.mode,
++                pass.parameter,
++                pass.k,
++                pass.trace_decay,
++                pass.prior_limit,
++                scores.arg(),
++            );}
+         }
+         client
+             .read_one(status.handle)
+--- a/crates/device/src/cuda/targets/search.rs
++++ b/crates/device/src/cuda/targets/search.rs
+@@ -123,6 +123,364 @@
+ // Fuse validation, the interior pass and the full actor-dependent readout. Only the final labels and status are downloaded.
+ #[cube(launch)]
+ fn labels<F: Float>(
++    params: &[u32],
++    tree: &[u32],
++    frozen: &[f32],
++    data: &mut [f64],
++    result: &[u32],
++    scores: &[F],
++    mode: u32,
++    parameter: f64,
++    k: u32,
++    trace_decay: f64,
++    prior_limit: f64,
++    root_mode: u32,
++    root_parameter: f64,
++    root_k: u32,
++    priors: &[f64],
++    cap: f64,
++    policy: &mut [f64],
++    value: &mut [f64],
++    status: &mut [u32],
++    #[comptime] selected: bool,
++    #[comptime] collect: bool,
++    #[comptime] prior: bool,
++) {
++    let rows = status.len();
++    let (row, grouped, leader) = revalue::wave::assignment(rows);
++    if row < rows {
++        let mut eligible = check(
++            row,
++            rows,
++            params[1] as usize,
++            params[2] as usize,
++            F::max_value(),
++            result,
++            scores,
++        );
++        if eligible > 0 && eligible <= params[1] {
++            let expanded = result[row + 2 * rows];
++            let mut request = 0xffff_ffffu32;
++            if comptime![selected] && leader {
++                request = status[row];
++            }
++            let code = revalue::wave::targets(
++                params,
++                row,
++                expanded,
++                tree,
++                frozen,
++                data,
++                mode,
++                parameter,
++                k,
++                trace_decay,
++                prior_limit,
++                priors,
++                root_mode,
++                root_parameter,
++                root_k,
++                cap,
++                request,
++                policy,
++                value,
++                grouped,
++                leader,
++                prior,
++            );
++            if comptime![collect] && leader && code == 0 {
++                eligible = mark_play(row, rows, params[1] as usize, result, policy);
++            }
++            eligible = revalue::projection_status(eligible, code);
++        }
++        if leader {
++            status[row] = eligible;
++        }
++    }
++}
++
++fn valuation(client: &Client, rows: usize) -> (CubeCount, CubeDim) {
++    let sm = client
++        .properties()
++        .hardware
++        .num_streaming_multiprocessors
++        .unwrap_or_default() as usize;
++    let arm=crate::cuda::SCHEDULE.get(); if arm!=1 && rows<=sm.saturating_mul(if arm==2 {8} else {arm as usize}) {
++        (
++            CubeCount::Static(rows as u32, 1, 1),
++            CubeDim::new_1d(crate::kernel::rows::WIDTH),
++        )
++    } else {
++        crate::cuda::traversal(client, rows)
++    }
++}
++
++impl<F: crate::plan::Precision + Float + CubeElement> CudaSearch<'_, F> {
++    /// Run a fresh search and retain the visited slots in one player's coordinates. No Q or policy matrix crosses the host boundary. The result owns a snapshot that survives later searches. Single-precision trees widen the visited scores on the device. Double-precision trees can also use [`CudaSearch::run_decisions`] for the original improved policy.
++    ///
++    /// # Errors
++    ///
++    /// Every row must be a decision with at least one visit. Enable [`crate::Config::search_single_action`] for forced moves. Invalid coordinates, numerical failures, and bad transitions are reported as in [`Self::run_columns`] and [`crate::Columns::targets_with`].
++    pub fn run_roots(&mut self, player: usize) -> Result<CudaRootBatch, Error> {
++        self.check_player(player)?;
++        self.launch();
++        self.snapshot(player)
++    }
++
++    fn check_player(&self, player: usize) -> Result<(), Error> {
++        if player >= self.model.players {
++            return Err(Error::Dimensions);
++        }
++        Ok(())
++    }
++
++    fn snapshot(&self, player: usize) -> Result<CudaRootBatch, Error> {
++        self.source().snapshot(player, None)
++    }
++}
++
++impl<F: crate::plan::Precision + CubeElement> CudaSearch<'_, F> {
++    fn source(&self) -> Source<'_, F> {
++        Source {
++            precision: std::marker::PhantomData,
++            client: &self.model.client,
++            rows: self.rows,
++            actions: self.model.actions,
++            players: self.model.players,
++            result: &self.result,
++            scores: &self.scores,
++        }
++    }
++}
++
++struct Trees {
++    params: Buffer,
++    tree: Buffer,
++    data: Buffer,
++}
++
++/// Numeric trees, parameters, and results retained on one CUDA device. The source table, network and latent state buffers can be released.
++pub struct CudaForest {
++    single: bool,
++    client: Client,
++    plan: Plan,
++    rows: usize,
++    actions: usize,
++    players: usize,
++    trees: Option<Trees>,
++    result: Buffer,
++    scores: Buffer,
++}
++
++impl CudaForest {
++    pub(in crate::cuda) fn freeze<F: crate::plan::Precision + CubeElement>(
++        search: CudaSearch<'_, F>,
++    ) -> Self {
++        let mut plan = search.plan;
++        // The CPU decoder only needs the shape of the original report.
++        plan.params.truncate(crate::plan::HEADER);
++        plan.params.shrink_to_fit();
++        plan.reals = Vec::new();
++        let trees = (!plan.root_only).then_some(Trees {
++            params: search.params,
++            tree: search.tree,
++            data: search.data,
++        });
++        Self {
++            single: F::SINGLE,
++            client: search.model.client.clone(),
++            plan,
++            rows: search.rows,
++            actions: search.model.actions,
++            players: search.model.players,
++            trees,
++            result: search.result,
++            scores: search.scores,
++        }
++    }
++
++    // Choose a precision once for the entire pass. The stored scores and
++    // data have exactly that element type, as set by freeze.
++    fn source<F: crate::plan::Precision>(&self) -> Source<'_, F> {
++        debug_assert_eq!(self.single, F::SINGLE);
++        Source {
++            precision: std::marker::PhantomData,
++            client: &self.client,
++            rows: self.rows,
++            actions: self.actions,
++            players: self.players,
++            result: &self.result,
++            scores: &self.scores,
++        }
++    }
++
++    fn workspace(&self, trees: &Trees) -> (Buffer, Buffer) {
++        if self.single {
++            (
++                trees.data.clone(),
++                Buffer::allocate::<f64>(&self.client, revalue::scratch_len(&self.plan.params)),
++            )
++        } else {
++            (
++                Buffer::owned::<f32>(&self.client, Vec::new()),
++                trees.data.clone(),
++            )
++        }
++    }
++
++    /// Size of the retained tree buffers in bytes. One-step forests retain only the original report. For single precision each deep read uses temporary double storage for one Q per node and player plus one policy row per tree. A one-step read can use a widened report.
++    pub fn tree_bytes(&self) -> usize {
++        self.trees.as_ref().map_or(0, |t| {
++            t.tree.len * size_of::<u32>()
++                + t.data.len
++                    * if self.single {
++                        size_of::<f32>()
++                    } else {
++                        size_of::<f64>()
++                    }
++        })
++    }
++
++    /// Read back the original search output. As for [`CudaSearch::run_columns`], reports bad model outputs, numerical failures, and read errors.
++    pub fn columns(&self) -> Result<Columns, Error> {
++        crate::cuda::read_results(
++            &self.client,
++            &self.plan,
++            &self.result,
++            &self.scores,
++            self.single,
++        )
++    }
++
++    /// As [`crate::Forest::targets`]. Each actor selects one root policy. Return its probabilities and the expected returns for all players on the host.
++    ///
++    /// # Errors
++    ///
++    /// Invalid searches, insufficient visited support, invalid rules, non-finite returns and device read failures.
++    pub fn targets(
++        &mut self,
++        interior: impl Into<arbolearn::root::TreeRule>,
++        root: Rule,
++    ) -> Result<VectorTargets, Error> {
++        let labels = self.read_targets(interior, root)?;
++        Ok(VectorTargets {
++            actions: labels.actions,
++            players: labels.players,
++            policy: labels.policy.into_vec(),
++            value: labels.value.into_vec(),
++        })
++    }
++
++    /// As for [`crate::Forest::revalue`], returning an independent GPU snapshot. Only status words cross the host boundary. Every call starts at the original predictions and keeps the visit counts fixed.
++    ///
++    /// # Errors
++    ///
++    /// Checks the original search outputs as in [`CudaSearch::run_roots`], plus player, rule, eligible interior moves, and the new returns.
++    pub fn revalue(
++        &mut self,
++        player: usize,
++        interior: impl Into<arbolearn::root::TreeRule>,
++    ) -> Result<CudaRootBatch, Error> {
++        let (mode, parameter, k, trace_decay, prior_limit) =
++            crate::targets::tree_parameters(interior, self.players)?;
++        let pass = self.trees.as_ref().map(|t| {
++            let (frozen, data) = self.workspace(t);
++            Pass {
++                params: &t.params,
++                tree: &t.tree,
++                frozen,
++                data,
++                mode,
++                parameter,
++                k,
++                trace_decay,
++                prior_limit,
++            }
++        });
++        if self.single {
++            self.source::<f32>().snapshot(player, pass)
++        } else {
++            self.source::<f64>().snapshot(player, pass)
++        }
++    }
++}
++
++struct Pass<'a> {
++    params: &'a Buffer,
++    tree: &'a Buffer,
++    frozen: Buffer,
++    data: Buffer,
++    mode: u32,
++    parameter: f64,
++    k: u32,
++    trace_decay: f64,
++    prior_limit: f64,
++}
++
++struct Source<'a, F = f64> {
++    precision: std::marker::PhantomData<F>,
++    client: &'a Client,
++    rows: usize,
++    actions: usize,
++    players: usize,
++    result: &'a Buffer,
++    scores: &'a Buffer,
++}
++
++pub(super) fn support(words: &[u32], rows: usize, actions: usize) -> Result<usize, Error> {
++    if words.len() != rows {
++        return Err(Error::Dimensions);
++    }
++    let mut min_eligible = actions;
++    let mut empty = None;
++    let mut projection = None;
++    // A fused launch still has three logical phases. Finish checking the
++    // search before reporting an empty root, then take the first readout
++    // error in row order, as in Columns::check_decisions and Forest::evaluate.
++    for (row, &n) in words.iter().enumerate() {
++        if n == u32::MAX - 1 {
++            return Err(Error::Transition { row });
++        }
++        if n == u32::MAX {
++            return Err(Error::Numerical { row });
++        }
++        if n == 0 && empty.is_none() {
++            empty = Some(row);
++        }
++        if projection.is_none() && n > actions as u32 {
++            projection = Some(if n == u32::MAX - 2 {
++                Error::Config
++            } else if n == u32::MAX - 3 {
++                Error::Root { row }
++            } else {
++                Error::Numerical { row }
++            });
++        }
++        min_eligible = min_eligible.min(n as usize);
++    }
++    if let Some(row) = empty {
++        return Err(Error::Root { row });
++    }
++    projection.map_or(Ok(min_eligible), Err)
++}
++
++impl<
++    M: crate::TypedDynamics<S>,
++    S: crate::StateScalar + CubeElement,
++    F: crate::plan::Precision + Float + CubeElement,
++> CudaRollout<'_, M, F, S>
++{
++    /// As [`CudaSearch::run_roots`] for a recurrent model, including a warp running a latent network.
++    pub fn run_roots(&mut self, player: usize) -> Result<CudaRootBatch, Error> {
++        self.batch.check_player(player)?;
++        self.launch();
++        self.batch.snapshot(player)
++    }
++}
++
++mod reference { use super::*; use crate::kernel::reference::revalue;
++#[cube(launch)]
++pub(super) fn labels<F: Float>(
+     params: &[u32],
+     tree: &[u32],
+     frozen: &[f32],
+@@ -214,266 +572,5 @@
+         status[row] = eligible;
+     }
+ }
+-
+-impl<F: crate::plan::Precision + Float + CubeElement> CudaSearch<'_, F> {
+-    /// Run a fresh search and retain the visited slots in one player's coordinates. No Q or policy matrix crosses the host boundary. The result owns a snapshot that survives later searches. Single-precision trees widen the visited scores on the device. Double-precision trees can also use [`CudaSearch::run_decisions`] for the original improved policy.
+-    ///
+-    /// # Errors
+-    ///
+-    /// Every row must be a decision with at least one visit. Enable [`crate::Config::search_single_action`] for forced moves. Invalid coordinates, numerical failures, and bad transitions are reported as in [`Self::run_columns`] and [`crate::Columns::targets_with`].
+-    pub fn run_roots(&mut self, player: usize) -> Result<CudaRootBatch, Error> {
+-        self.check_player(player)?;
+-        self.launch();
+-        self.snapshot(player)
+-    }
+-
+-    fn check_player(&self, player: usize) -> Result<(), Error> {
+-        if player >= self.model.players {
+-            return Err(Error::Dimensions);
+-        }
+-        Ok(())
+-    }
+-
+-    fn snapshot(&self, player: usize) -> Result<CudaRootBatch, Error> {
+-        self.source().snapshot(player, None)
+-    }
+-}
+-
+-impl<F: crate::plan::Precision + CubeElement> CudaSearch<'_, F> {
+-    fn source(&self) -> Source<'_, F> {
+-        Source {
+-            precision: std::marker::PhantomData,
+-            client: &self.model.client,
+-            rows: self.rows,
+-            actions: self.model.actions,
+-            players: self.model.players,
+-            result: &self.result,
+-            scores: &self.scores,
+-        }
+-    }
+-}
+-
+-struct Trees {
+-    params: Buffer,
+-    tree: Buffer,
+-    data: Buffer,
+-}
+-
+-/// Numeric trees, parameters, and results retained on one CUDA device. The source table, network and latent state buffers can be released.
+-pub struct CudaForest {
+-    single: bool,
+-    client: Client,
+-    plan: Plan,
+-    rows: usize,
+-    actions: usize,
+-    players: usize,
+-    trees: Option<Trees>,
+-    result: Buffer,
+-    scores: Buffer,
+-}
+-
+-impl CudaForest {
+-    pub(in crate::cuda) fn freeze<F: crate::plan::Precision + CubeElement>(
+-        search: CudaSearch<'_, F>,
+-    ) -> Self {
+-        let mut plan = search.plan;
+-        // The CPU decoder only needs the shape of the original report.
+-        plan.params.truncate(crate::plan::HEADER);
+-        plan.params.shrink_to_fit();
+-        plan.reals = Vec::new();
+-        let trees = (!plan.root_only).then_some(Trees {
+-            params: search.params,
+-            tree: search.tree,
+-            data: search.data,
+-        });
+-        Self {
+-            single: F::SINGLE,
+-            client: search.model.client.clone(),
+-            plan,
+-            rows: search.rows,
+-            actions: search.model.actions,
+-            players: search.model.players,
+-            trees,
+-            result: search.result,
+-            scores: search.scores,
+-        }
+-    }
+-
+-    // Choose a precision once for the entire pass. The stored scores and
+-    // data have exactly that element type, as set by freeze.
+-    fn source<F: crate::plan::Precision>(&self) -> Source<'_, F> {
+-        debug_assert_eq!(self.single, F::SINGLE);
+-        Source {
+-            precision: std::marker::PhantomData,
+-            client: &self.client,
+-            rows: self.rows,
+-            actions: self.actions,
+-            players: self.players,
+-            result: &self.result,
+-            scores: &self.scores,
+-        }
+-    }
+-
+-    fn workspace(&self, trees: &Trees) -> (Buffer, Buffer) {
+-        if self.single {
+-            (
+-                trees.data.clone(),
+-                Buffer::allocate::<f64>(&self.client, revalue::scratch_len(&self.plan.params)),
+-            )
+-        } else {
+-            (
+-                Buffer::owned::<f32>(&self.client, Vec::new()),
+-                trees.data.clone(),
+-            )
+-        }
+-    }
+-
+-    /// Size of the retained tree buffers in bytes. One-step forests retain only the original report. For single precision each deep read uses temporary double storage for one Q per node and player plus one policy row per tree. A one-step read can use a widened report.
+-    pub fn tree_bytes(&self) -> usize {
+-        self.trees.as_ref().map_or(0, |t| {
+-            t.tree.len * size_of::<u32>()
+-                + t.data.len
+-                    * if self.single {
+-                        size_of::<f32>()
+-                    } else {
+-                        size_of::<f64>()
+-                    }
+-        })
+-    }
+-
+-    /// Read back the original search output. As for [`CudaSearch::run_columns`], reports bad model outputs, numerical failures, and read errors.
+-    pub fn columns(&self) -> Result<Columns, Error> {
+-        crate::cuda::read_results(
+-            &self.client,
+-            &self.plan,
+-            &self.result,
+-            &self.scores,
+-            self.single,
+-        )
+-    }
+-
+-    /// As [`crate::Forest::targets`]. Each actor selects one root policy. Return its probabilities and the expected returns for all players on the host.
+-    ///
+-    /// # Errors
+-    ///
+-    /// Invalid searches, insufficient visited support, invalid rules, non-finite returns and device read failures.
+-    pub fn targets(
+-        &mut self,
+-        interior: impl Into<arbolearn::root::TreeRule>,
+-        root: Rule,
+-    ) -> Result<VectorTargets, Error> {
+-        let labels = self.read_targets(interior, root)?;
+-        Ok(VectorTargets {
+-            actions: labels.actions,
+-            players: labels.players,
+-            policy: labels.policy.into_vec(),
+-            value: labels.value.into_vec(),
+-        })
+-    }
+-
+-    /// As for [`crate::Forest::revalue`], returning an independent GPU snapshot. Only status words cross the host boundary. Every call starts at the original predictions and keeps the visit counts fixed.
+-    ///
+-    /// # Errors
+-    ///
+-    /// Checks the original search outputs as in [`CudaSearch::run_roots`], plus player, rule, eligible interior moves, and the new returns.
+-    pub fn revalue(
+-        &mut self,
+-        player: usize,
+-        interior: impl Into<arbolearn::root::TreeRule>,
+-    ) -> Result<CudaRootBatch, Error> {
+-        let (mode, parameter, k, trace_decay, prior_limit) =
+-            crate::targets::tree_parameters(interior, self.players)?;
+-        let pass = self.trees.as_ref().map(|t| {
+-            let (frozen, data) = self.workspace(t);
+-            Pass {
+-                params: &t.params,
+-                tree: &t.tree,
+-                frozen,
+-                data,
+-                mode,
+-                parameter,
+-                k,
+-                trace_decay,
+-                prior_limit,
+-            }
+-        });
+-        if self.single {
+-            self.source::<f32>().snapshot(player, pass)
+-        } else {
+-            self.source::<f64>().snapshot(player, pass)
+-        }
+-    }
+-}
+-
+-struct Pass<'a> {
+-    params: &'a Buffer,
+-    tree: &'a Buffer,
+-    frozen: Buffer,
+-    data: Buffer,
+-    mode: u32,
+-    parameter: f64,
+-    k: u32,
+-    trace_decay: f64,
+-    prior_limit: f64,
+-}
+-
+-struct Source<'a, F = f64> {
+-    precision: std::marker::PhantomData<F>,
+-    client: &'a Client,
+-    rows: usize,
+-    actions: usize,
+-    players: usize,
+-    result: &'a Buffer,
+-    scores: &'a Buffer,
+-}
+-
+-pub(super) fn support(words: &[u32], rows: usize, actions: usize) -> Result<usize, Error> {
+-    if words.len() != rows {
+-        return Err(Error::Dimensions);
+-    }
+-    let mut min_eligible = actions;
+-    let mut empty = None;
+-    let mut projection = None;
+-    // A fused launch still has three logical phases. Finish checking the
+-    // search before reporting an empty root, then take the first readout
+-    // error in row order, as in Columns::check_decisions and Forest::evaluate.
+-    for (row, &n) in words.iter().enumerate() {
+-        if n == u32::MAX - 1 {
+-            return Err(Error::Transition { row });
+-        }
+-        if n == u32::MAX {
+-            return Err(Error::Numerical { row });
+-        }
+-        if n == 0 && empty.is_none() {
+-            empty = Some(row);
+-        }
+-        if projection.is_none() && n > actions as u32 {
+-            projection = Some(if n == u32::MAX - 2 {
+-                Error::Config
+-            } else if n == u32::MAX - 3 {
+-                Error::Root { row }
+-            } else {
+-                Error::Numerical { row }
+-            });
+-        }
+-        min_eligible = min_eligible.min(n as usize);
+-    }
+-    if let Some(row) = empty {
+-        return Err(Error::Root { row });
+-    }
+-    projection.map_or(Ok(min_eligible), Err)
+-}
+-
+-impl<
+-    M: crate::TypedDynamics<S>,
+-    S: crate::StateScalar + CubeElement,
+-    F: crate::plan::Precision + Float + CubeElement,
+-> CudaRollout<'_, M, F, S>
+-{
+-    /// As [`CudaSearch::run_roots`] for a recurrent model, including a warp running a latent network.
+-    pub fn run_roots(&mut self, player: usize) -> Result<CudaRootBatch, Error> {
+-        self.batch.check_player(player)?;
+-        self.launch();
+-        self.batch.snapshot(player)
+-    }
+-}
++}
++
+--- a/crates/device/src/cuda.rs
++++ b/crates/device/src/cuda.rs
+@@ -498,3 +498,8 @@
+         })
+     }
+ }
++
++
++thread_local!{static SCHEDULE:std::cell::Cell<u32>=const{std::cell::Cell::new(0)};}
++pub fn schedule(n:u32){SCHEDULE.set(n);}
++
+--- /dev/null
++++ b/crates/device/src/kernel/reference.rs
+@@ -0,0 +1,3 @@
++use super::*;
++mod expectation;
++pub(crate) mod revalue;
+--- a/crates/device/src/kernel/revalue/layout.rs
++++ b/crates/device/src/kernel/revalue/layout.rs
+@@ -15,7 +15,7 @@
+     pub compact: bool,
+     pub stride: usize,
+     pub lanes: usize,
+-    pub owner: usize,
++    pub start: usize,
+ }
+ 
+ #[cfg_attr(feature = "cuda", cube)]
+@@ -30,7 +30,11 @@
+     Layout {
+         a: d.a,
+         lanes: d.b,
+-        owner,
++        start: if compact {
++            d.p * d.n + owner
++        } else {
++            owner + (1 + 3 * d.p) * d.n
++        },
+         p: d.p,
+         n: d.n,
+         edges: d.edges,
+@@ -60,7 +64,7 @@
+         compact: false,
+         stride: rows,
+         lanes: rows,
+-        owner: 0,
++        start: 0,
+     }
+ }
+ 
+@@ -93,7 +97,7 @@
+ // policy row per lane. In double precision the root has a spare row,
+ // since root priors come from a separate input. Preserve all interior
+ // priors so the next read can choose another rule on exactly that tree.
+-// Each lane handles one root and visits its nodes sequentially.
++// Concurrent policies may use other nonoverlapping rows of workspace.
+ // A node in a private tail need not have its owner's residue modulo b.
+ #[cfg_attr(feature = "cuda", cube)]
+ pub(in crate::kernel) fn weights_start(d: Layout, node: usize) -> usize {
+@@ -103,10 +107,8 @@
+         // the rank scratch for their new weights.
+         let offset = if d.include_unvisited { 3usize } else { 3 + d.a };
+         node + offset * d.edges
+-    } else if d.compact {
+-        d.p * d.n + d.owner
+     } else {
+-        d.owner + (1 + 3 * d.p) * d.n
++        d.start
+     }
+ }
+ 
+--- a/crates/device/src/kernel/revalue/pass.rs
++++ b/crates/device/src/kernel/revalue/pass.rs
+@@ -32,147 +32,16 @@
+     } else {
+         expanded as usize
+     };
+-    let empirical = own.mode & 128u32 != 0;
+-    // Both roles share the horizon, even when just one uses Elite.
+-    // See targets::mode::tree_parameters for the two encodings.
+-    let horizon = if own.mode & 7u32 == 3u32 {
+-        own.parameter as u32
+-    } else {
+-        own.k
+-    };
++    let horizon = vertex::horizon(own);
+     let limited = horizon != 0 && horizon < nodes as u32;
+     if limited {
+         depths(d, slots, lane, nodes, tree, data);
+     }
+     for step in 0..nodes {
+         let node = node_at(d, tree, lane, expanded as usize - step);
+-        let depth = if limited {
+-            data[payoff(slots, node, 0)]
+-        } else {
+-            0.0_f64
+-        };
+-        if depth <= horizon as f64 {
+-            let boundary = limited && depth == horizon as f64;
+-            // The same actor can make consecutive decisions. Resolve roles
+-            // from the stored player, keeping chance independent of turn order.
+-            let other = tree[node + 3 * d.n] == 0 && tree[node + 2 * d.n] != tree[lane + 2 * d.n];
+-            let mode = if other { others.mode } else { own.mode };
+-            let parameter = if other {
+-                others.parameter
+-            } else {
+-                own.parameter
+-            };
+-            let k = if other { others.k } else { own.k };
+-            let trace_decay = if other {
+-                others.trace_decay
+-            } else {
+-                own.trace_decay
+-            };
+-            let prior_limit = if other {
+-                others.prior_limit
+-            } else {
+-                own.prior_limit
+-            };
+-            let mut mass = 0.0_f64;
+-            let mut amount = 0.0_f64;
+-            let mut doubled = false;
+-            // A single visit cannot have expanded children.
+-            if !boundary && node < d.edges && tree[node + 4 * d.n] > 1 && tree[node + 5 * d.n] != 0
+-            {
+-                let chance = tree[node + 3 * d.n] != 0;
+-                let tilted = !chance && mode & 7u32 >= 5u32;
+-                if chance || tilted {
+-                    // Each lane owns its root scratch row. Copy chance
+-                    // probabilities including missing outcomes for completion.
+-                    let start = weights_start(slots, node);
+-                    for a in 0..d.a {
+-                        let source = node + (1 + 3 * d.p) * d.n + a * d.edges;
+-                        data[start + a * slots.stride] = original(d, &*data, frozen, source);
+-                    }
+-                }
+-                if tilted {
+-                    let updated =
+-                        prior::assign(slots, node, tree, data, mode, parameter, prior_limit);
+-                    mass = updated.mass;
+-                    amount = updated.amount;
+-                    doubled = updated.doubled;
+-                    if mass == -2. {
+-                        failure = 3;
+-                        break;
+-                    }
+-                } else {
+-                    mass = weights(slots, tree, data, node, mode & 7u32, parameter, k);
+-                }
+-                if mass < 0. {
+-                    failure = 1;
+-                    break;
+-                }
+-            }
+-            let choice = prior::Choice {
+-                mass,
+-                amount,
+-                doubled,
+-                transfer: mode & 7u32 == 7u32,
+-                counted: mode & 7u32 == 0 && tree[node + 3 * d.n] == 0,
+-            };
+-            let (keep, complete, reversed, fraction) = completion::mixture(
+-                d,
+-                slots,
+-                tree,
+-                frozen,
+-                &*data,
+-                node,
+-                choice,
+-                mode,
+-                trace_decay,
+-            );
+-            for p in 0..d.p {
+-                let v = if complete {
+-                    completion::corrected(d, slots, tree, frozen, &*data, node, p)
+-                } else if mass > 0. && !keep {
+-                    let backed = prior::backup(slots, tree, &*data, node, p, choice);
+-                    // Chance only resolves the preceding action. Spend one trace factor per decision.
+-                    if empirical {
+-                        let estimate = original(d, &*data, frozen, node + (1 + p) * d.n);
+-                        let visits = tree[node + 4 * d.n] - 1;
+-                        expectation::with_prediction(estimate, backed, visits)
+-                    } else if fraction < 1. {
+-                        let estimate = original(d, &*data, frozen, node + (1 + p) * d.n);
+-                        if reversed {
+-                            interpolate(backed, estimate, fraction, f64::MAX)
+-                        } else {
+-                            interpolate(estimate, backed, fraction, f64::MAX)
+-                        }
+-                    } else {
+-                        backed
+-                    }
+-                } else {
+-                    original(d, &*data, frozen, node + (1 + p) * d.n)
+-                };
+-                let r = original(d, &*data, frozen, node + (1 + d.p + p) * d.n);
+-                // A direct root prediction must tie its one-visit counterpart.
+-                // For an expanded node the frozen mean may already have changed.
+-                // Reconstruct its first sample at the original search precision.
+-                // Keep unrounded deltas below the root for chance completion.
+-                let direct = slots.compact && tree[node + d.n] as usize == lane;
+-                let value = if direct && mass == 0. && !boundary {
+-                    frozen[node + (1 + 2 * d.p + p) * d.n] as f64
+-                } else if direct && v == original(d, &*data, frozen, node + (1 + p) * d.n) {
+-                    // A zero chance correction and an unchanged decision backup
+-                    // can also reproduce the prediction, independently per player.
+-                    let reward = frozen[node + (1 + d.p + p) * d.n];
+-                    let estimate = frozen[node + (1 + p) * d.n];
+-                    single::fused32(frozen[node], estimate, reward) as f64
+-                } else {
+-                    backup::fused(original(d, &*data, frozen, node), v, r)
+-                };
+-                let valid = value.abs() <= f64::MAX;
+-                if !valid {
+-                    failure = 2;
+-                }
+-                data[payoff(slots, node, p)] = value;
+-            }
+-        }
++        failure = vertex::visit(
++            d, slots, lane, node, tree, frozen, data, own, others, horizon, limited,
++        );
+         if failure != 0 {
+             break;
+         }
+@@ -232,7 +101,7 @@
+ }
+ 
+ #[cfg_attr(feature = "cuda", cube)]
+-fn read(
++pub(super) fn read(
+     d: Layout,
+     lane: usize,
+     tree: &[u32],
+@@ -407,6 +276,19 @@
+ ) -> u32 {
+     let d = dims(params);
+     let failure = interior(d, lane, expanded, tree, frozen, data, own, others);
++    gather(d, lane, tree, &*data, player, scores);
++    failure
++}
++
++#[cfg_attr(feature = "cuda", cube)]
++pub(super) fn gather(
++    d: Dims,
++    lane: usize,
++    tree: &[u32],
++    data: &[f64],
++    player: usize,
++    scores: &mut [f64],
++) {
+     let slots = branches(d, lane);
+     for a in 0..d.a {
+         let child = link(d, tree, lane, a);
+@@ -426,70 +308,4 @@
+             }
+         }
+     }
+-    failure
+-}
+-
+-#[cfg(feature = "cuda")]
+-#[cube(launch)]
+-pub(crate) fn update(
+-    params: &[u32],
+-    tree: &[u32],
+-    frozen: &[f32],
+-    data: &mut [f64],
+-    result: &[u32],
+-    status: &mut [u32],
+-    pass: u32,
+-    player: usize,
+-    mode: u32,
+-    parameter: f64,
+-    k: u32,
+-    trace_decay: f64,
+-    prior_limit: f64,
+-    other_mode: u32,
+-    other_parameter: f64,
+-    other_k: u32,
+-    other_trace_decay: f64,
+-    other_prior_limit: f64,
+-    scores: &mut [f64],
+-) {
+-    let b = params[0] as usize;
+-    let lane = crate::kernel::rows::row(b);
+-    if lane < b {
+-        let eligible = status[lane];
+-        // A ranked read keeps the gather result and each lane's first
+-        // failing pass separately. Single projections reuse the gather word.
+-        let mut failed = false;
+-        if pass != 0 {
+-            failed = status[b + lane] != 0;
+-        }
+-        if !failed && eligible > 0 && eligible <= params[1] {
+-            let expanded = result[lane + 2 * b];
+-            let code = row(
+-                params,
+-                lane,
+-                expanded,
+-                tree,
+-                frozen,
+-                data,
+-                player,
+-                settings(mode, parameter, k, trace_decay, prior_limit),
+-                settings(
+-                    other_mode,
+-                    other_parameter,
+-                    other_k,
+-                    other_trace_decay,
+-                    other_prior_limit,
+-                ),
+-                scores,
+-            );
+-            if pass != 0 {
+-                if code != 0 {
+-                    // The low two bits hold the same code as the CPU pass.
+-                    status[b + lane] = pass | code;
+-                }
+-            } else if code != 0 {
+-                status[lane] = projection_status(eligible, code);
+-            }
+-        }
+-    }
+-}
++}
+--- a/crates/device/src/kernel/revalue/prior.rs
++++ b/crates/device/src/kernel/revalue/prior.rs
+@@ -132,7 +132,7 @@
+ 
+ // Weighting::for_tree checks the parameters on the host. The report checks and the reverse pass validate visited Q before reaching here.
+ #[cfg_attr(feature = "cuda", cube)]
+-fn read(
++pub(super) fn read(
+     d: Layout,
+     lane: usize,
+     tree: &[u32],
+--- /dev/null
++++ b/crates/device/src/kernel/revalue/vertex.rs
+@@ -0,0 +1,160 @@
++//! Scalar policy and return arithmetic shared by both traversal orders.
++
++use super::*;
++
++#[cfg_attr(feature = "cuda", cube)]
++pub(super) fn horizon(own: Settings) -> u32 {
++    // Both roles share the horizon, even when just one uses Elite.
++    // See targets::mode::tree_parameters for the two encodings.
++    if own.mode & 7u32 == 3u32 {
++        own.parameter as u32
++    } else {
++        own.k
++    }
++}
++
++#[cfg_attr(feature = "cuda", cube)]
++pub(super) fn writes(d: Dims, tree: &[u32], node: usize) -> bool {
++    node < d.edges && tree[node + 4 * d.n] > 1 && tree[node + 5 * d.n] != 0
++}
++
++#[cfg_attr(feature = "cuda", cube)]
++pub(super) fn visit(
++    d: Dims,
++    slots: Layout,
++    lane: usize,
++    node: usize,
++    tree: &[u32],
++    frozen: &[f32],
++    data: &mut [f64],
++    own: Settings,
++    others: Settings,
++    horizon: u32,
++    limited: bool,
++) -> u32 {
++    let empirical = own.mode & 128u32 != 0;
++    let mut failure = 0u32;
++    let depth = if limited {
++        data[payoff(slots, node, 0)]
++    } else {
++        0.0_f64
++    };
++    if depth <= horizon as f64 {
++        let boundary = limited && depth == horizon as f64;
++        // The same actor can make consecutive decisions. Resolve roles
++        // from the stored player, keeping chance independent of turn order.
++        let other = tree[node + 3 * d.n] == 0 && tree[node + 2 * d.n] != tree[lane + 2 * d.n];
++        let mode = if other { others.mode } else { own.mode };
++        let parameter = if other {
++            others.parameter
++        } else {
++            own.parameter
++        };
++        let k = if other { others.k } else { own.k };
++        let trace_decay = if other {
++            others.trace_decay
++        } else {
++            own.trace_decay
++        };
++        let prior_limit = if other {
++            others.prior_limit
++        } else {
++            own.prior_limit
++        };
++        let mut mass = 0.0_f64;
++        let mut amount = 0.0_f64;
++        let mut doubled = false;
++        // A single visit cannot have expanded children.
++        if !boundary && writes(d, tree, node) {
++            let chance = tree[node + 3 * d.n] != 0;
++            let tilted = !chance && mode & 7u32 >= 5u32;
++            if chance || tilted {
++                // Use only this node's temporary row. Copy chance
++                // probabilities including missing outcomes for completion.
++                let start = weights_start(slots, node);
++                for a in 0..d.a {
++                    let source = node + (1 + 3 * d.p) * d.n + a * d.edges;
++                    data[start + a * slots.stride] = original(d, &*data, frozen, source);
++                }
++            }
++            if tilted {
++                let updated = prior::assign(slots, node, tree, data, mode, parameter, prior_limit);
++                mass = updated.mass;
++                amount = updated.amount;
++                doubled = updated.doubled;
++            } else {
++                mass = weights(slots, tree, data, node, mode & 7u32, parameter, k);
++            }
++        }
++        if mass < 0. {
++            failure = if mass == -2. { 3u32 } else { 1u32 };
++        } else {
++            let choice = prior::Choice {
++                mass,
++                amount,
++                doubled,
++                transfer: mode & 7u32 == 7u32,
++                counted: mode & 7u32 == 0 && tree[node + 3 * d.n] == 0,
++            };
++            let (keep, complete, reversed, fraction) = completion::mixture(
++                d,
++                slots,
++                tree,
++                frozen,
++                &*data,
++                node,
++                choice,
++                mode,
++                trace_decay,
++            );
++            for p in 0..d.p {
++                let v = if complete {
++                    completion::corrected(d, slots, tree, frozen, &*data, node, p)
++                } else if mass > 0. && !keep {
++                    let backed = prior::backup(slots, tree, &*data, node, p, choice);
++                    // Chance only resolves the preceding action. Spend one trace factor per decision.
++                    if empirical {
++                        let estimate = original(d, &*data, frozen, node + (1 + p) * d.n);
++                        let visits = tree[node + 4 * d.n] - 1;
++                        expectation::with_prediction(estimate, backed, visits)
++                    } else if fraction < 1. {
++                        let estimate = original(d, &*data, frozen, node + (1 + p) * d.n);
++                        if reversed {
++                            interpolate(backed, estimate, fraction, f64::MAX)
++                        } else {
++                            interpolate(estimate, backed, fraction, f64::MAX)
++                        }
++                    } else {
++                        backed
++                    }
++                } else {
++                    original(d, &*data, frozen, node + (1 + p) * d.n)
++                };
++                let r = original(d, &*data, frozen, node + (1 + d.p + p) * d.n);
++                // A direct root prediction must tie its one-visit counterpart.
++                // For an expanded node the frozen mean may already have changed.
++                // Reconstruct its first sample at the original search precision.
++                // Keep unrounded deltas below the root for chance completion.
++                let direct = slots.compact && tree[node + d.n] as usize == lane;
++                let value = if direct && mass == 0. && !boundary {
++                    frozen[node + (1 + 2 * d.p + p) * d.n] as f64
++                } else if direct && v == original(d, &*data, frozen, node + (1 + p) * d.n) {
++                    // A zero chance correction and an unchanged decision backup
++                    // can also reproduce the prediction, independently per player.
++                    let reward = frozen[node + (1 + d.p + p) * d.n];
++                    let estimate = frozen[node + (1 + p) * d.n];
++                    single::fused32(frozen[node], estimate, reward) as f64
++                } else {
++                    backup::fused(original(d, &*data, frozen, node), v, r)
++                };
++                let valid = value.abs() <= f64::MAX;
++                if !valid {
++                    failure = 2;
++                }
++                data[payoff(slots, node, p)] = value;
++            }
++        }
++    }
++
++    failure
++}
+--- /dev/null
++++ b/crates/device/src/kernel/revalue/wave.rs
+@@ -0,0 +1,281 @@
++//! Cooperative reverse traversal of a frozen tree on CUDA.
++//! Every block has one complete warp. Packed blocks still use one thread per root.
++
++use super::*;
++
++#[cube]
++pub(crate) fn assignment(rows: usize) -> (usize, bool, bool) {
++    let grouped = CUBE_COUNT == rows;
++    let row = if grouped {
++        CUBE_POS
++    } else {
++        crate::kernel::rows::row(rows)
++    };
++    (row, grouped, !grouped || UNIT_POS_PLANE == 0)
++}
++
++// A prefix of allocated slots consists of up to three regular spans. Enumerate whole
++// A-wide chunks within each span, then the P coordinates within a chunk. Return zero
++// stride if the requested policy would not fit. Skip slot zero (the root).
++#[cube]
++fn loan(d: Dims, row: usize, tree: &[u32], cap: usize, index: usize) -> (usize, usize) {
++    let first = (cap.min(d.common) - 1) / d.a;
++    let mut second = 0usize;
++    if cap > d.common {
++        second = (cap.min(d.split) - d.common) / d.a;
++    }
++    let mut third = 0usize;
++    if cap > d.split {
++        third = (cap - d.split) / d.a;
++    }
++    let chunk = index / d.p;
++    let mut start = 0usize;
++    let mut stride = 0usize;
++    if chunk < first + second + third {
++        let mut ordinal = 1usize;
++        stride = 1;
++        if chunk < first {
++            ordinal += chunk * d.a;
++            stride = d.b;
++        } else if chunk < first + second {
++            ordinal = d.common + (chunk - first) * d.a;
++        } else {
++            ordinal = d.split + (chunk - first - second) * d.a;
++        }
++        let slot = physical(d, tree, row, ordinal);
++        start = payoff(branches(d, row), slot, index % d.p);
++    }
++    (start, stride)
++}
++
++#[cube]
++pub(super) fn propagate(
++    d: Dims,
++    lane: usize,
++    nodes: usize,
++    tree: &[u32],
++    frozen: &[f32],
++    data: &mut [f64],
++    own: Settings,
++    others: Settings,
++    grouped: bool,
++    leader: bool,
++) -> u32 {
++    let worker = UNIT_POS_PLANE;
++    let unit = worker as usize;
++    let horizon = vertex::horizon(own);
++    let limited = horizon != 0 && horizon < nodes as u32;
++    // Limited passes store depths in the Q plane. Their leader keeps the
++    // serial traversal. A depth-one CUDA forest retains no tree.
++    if limited && leader {
++        depths(d, branches(d, lane), lane, nodes, tree, data);
++    }
++    let mut cooperative = grouped && !limited && d.a > 1 && nodes >= 32;
++    let mut remaining = if cooperative || leader { nodes } else { 0usize };
++    let mut failure = 0u32;
++    while remaining > 0 {
++        let mut slots = branches(d, lane);
++        let mut node = 0usize;
++        let mut take = 1usize;
++        let mut run = leader;
++        if cooperative {
++            let mut parent = 0u32;
++            if unit < remaining {
++                node = node_at(d, tree, lane, remaining - unit);
++                parent = tree[node + d.n];
++            }
++            // Identifiers strictly increase. Beyond the largest parent in
++            // this window every child has already been evaluated.
++            let frontier = plane_max(parent) as usize;
++            run = node > frontier;
++            let mut writer = 0u32;
++            if run && vertex::writes(d, tree, node) {
++                writer = 1;
++            }
++            let count = plane_inclusive_sum(writer) as usize;
++            // The first writer uses the normal root row. For every prospective
++            // suffix require enough scratch strictly below its first ordinal.
++            // As the suffix grows the list of available rows can only shrink
++            // at its end. This check also applies to intervening leaves.
++            if run && count > 1 {
++                let (start, stride) = loan(d, lane, tree, remaining - unit, count - 2);
++                run = stride != 0;
++                slots.start = start;
++                slots.stride = stride;
++            }
++            take = plane_min(if run { 32u32 } else { worker }) as usize;
++            // Do not pay for more reductions on a chain.
++            if take == 1 {
++                cooperative = false;
++            }
++        } else {
++            node = node_at(d, tree, lane, remaining);
++        }
++        if run {
++            failure = vertex::visit(
++                d, slots, lane, node, tree, frozen, data, own, others, horizon, limited,
++            );
++        }
++        if cooperative {
++            // Fail at the same first ordinal as the serial pass, independent
++            // of failure type. Publish every Q before moving the window.
++            let stop = plane_min(if failure != 0 {
++                4u32 * worker + failure
++            } else {
++                128u32
++            });
++            sync_plane();
++            failure = stop & 3u32;
++        }
++        if failure != 0 || (!cooperative && !leader) {
++            break;
++        }
++        remaining -= take;
++    }
++    failure
++}
++
++#[cube]
++pub(crate) fn targets(
++    params: &[u32],
++    lane: usize,
++    expanded: u32,
++    tree: &[u32],
++    frozen: &[f32],
++    data: &mut [f64],
++    mode: u32,
++    parameter: f64,
++    k: u32,
++    trace_decay: f64,
++    prior_limit: f64,
++    priors: &[f64],
++    root_mode: u32,
++    root_parameter: f64,
++    root_k: u32,
++    cap: f64,
++    request: u32,
++    policy: &mut [f64],
++    value: &mut [f64],
++    grouped: bool,
++    leader: bool,
++    #[comptime] prior: bool,
++) -> u32 {
++    let d = dims(params);
++    let rule = settings(mode, parameter, k, trace_decay, prior_limit);
++    let code = propagate(
++        d,
++        lane,
++        expanded as usize,
++        tree,
++        frozen,
++        data,
++        rule,
++        rule,
++        grouped,
++        leader,
++    );
++    if leader && code == 0 {
++        let slots = branches(d, lane);
++        if comptime![prior] {
++            prior::read(
++                slots,
++                lane,
++                tree,
++                data,
++                priors,
++                root_mode,
++                root_parameter,
++                cap,
++                request,
++                policy,
++                value,
++            )
++        } else {
++            pass::read(
++                slots,
++                lane,
++                tree,
++                data,
++                root_mode,
++                root_parameter,
++                root_k,
++                request,
++                policy,
++                value,
++            )
++        }
++    } else {
++        code
++    }
++}
++#[cube(launch)]
++pub(crate) fn update(
++    params: &[u32],
++    tree: &[u32],
++    frozen: &[f32],
++    data: &mut [f64],
++    result: &[u32],
++    status: &mut [u32],
++    pass: u32,
++    player: usize,
++    mode: u32,
++    parameter: f64,
++    k: u32,
++    trace_decay: f64,
++    prior_limit: f64,
++    other_mode: u32,
++    other_parameter: f64,
++    other_k: u32,
++    other_trace_decay: f64,
++    other_prior_limit: f64,
++    scores: &mut [f64],
++) {
++    let b = params[0] as usize;
++    let (lane, grouped, leader) = assignment(b);
++    if lane < b {
++        let eligible = status[lane];
++        // A ranked read keeps the gather result and each lane's first
++        // failing pass separately. Single projections reuse the gather word.
++        let mut failed = false;
++        if pass != 0 {
++            failed = status[b + lane] != 0;
++        }
++        if grouped {
++            sync_plane();
++        }
++        if !failed && eligible > 0 && eligible <= params[1] {
++            let d = dims(params);
++            let code = propagate(
++                d,
++                lane,
++                result[lane + 2 * b] as usize,
++                tree,
++                frozen,
++                data,
++                settings(mode, parameter, k, trace_decay, prior_limit),
++                settings(
++                    other_mode,
++                    other_parameter,
++                    other_k,
++                    other_trace_decay,
++                    other_prior_limit,
++                ),
++                grouped,
++                leader,
++            );
++            if leader {
++                if code == 0 {
++                    pass::gather(d, lane, tree, &*data, player, scores);
++                }
++                if pass != 0 {
++                    if code != 0 {
++                        // The low two bits hold the same code as the CPU pass.
++                        status[b + lane] = pass | code;
++                    }
++                } else if code != 0 {
++                    status[lane] = projection_status(eligible, code);
++                }
++            }
++        }
++    }
++}
+--- a/crates/device/src/kernel/revalue.rs
++++ b/crates/device/src/kernel/revalue.rs
+@@ -269,10 +269,11 @@
+ 
+ mod pass;
+ mod prior;
++mod vertex;
++#[cfg(feature = "cuda")]
++pub(crate) mod wave;
+ #[cfg(any(test, feature = "cuda"))]
+ pub(crate) use pass::reported;
+-#[cfg(feature = "cuda")]
+-pub(crate) use pass::update;
+ pub(crate) use pass::{row, targets};
+ #[cfg(feature = "cuda")]
+ pub(crate) use prior::prior_reported;
+--- a/crates/device/src/kernel.rs
++++ b/crates/device/src/kernel.rs
+@@ -200,3 +200,5 @@
+         backup::fused(weight, delta, a)
+     }
+ }
++
++#[allow(dead_code,unused_imports)] pub(crate) mod reference;

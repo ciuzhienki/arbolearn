@@ -1,0 +1,312 @@
+--- a/src/rl/planning/proposals/_search.rs
++++ b/src/rl/planning/proposals/_search.rs
+@@ -136,12 +152,7 @@
+             Vec::with_capacity(roots.len())
+         };
+         for group in roots.chunks(self.limit()) {
+-            let states = group.iter().map(|&(_, s)| s).collect::<Vec<_>>();
+-            let mut outputs = Vec::with_capacity(group.len());
+-            self.model
+-                .predict_root(&states, &mut outputs)
+-                .map_err(Error::Proposal)?;
+-            check_batch(group.len(), &outputs)?;
++            let mut outputs = self.root_predictions(group)?;
+             if let Some(width) = sweep {
+                 let mut plans = Vec::new();
+                 if self.config.simulations > width
+--- a/src/rl/planning/proposals/_sweep.rs
++++ b/src/rl/planning/proposals/_sweep.rs
+@@ -5,53 +5,40 @@
+     check_step, predict, predicted_edge, sampled,
+ };
+ 
+-struct RoundStats<'a> {
+-    plans: &'a mut [sampled::Halving],
+-    sums: sampled::RoundSums,
+-    completed: u32,
+-    final_start: u32,
+-    width: usize,
++mod bounded;
++mod outcomes;
++use outcomes::Outcomes;
++
++// Both readouts consume the same proposals and backups. Only a full sweep builds an Outcome. A skipped slot still has a stream position.
++trait Readout<S, D, M: Proposal<S>> {
++    fn open(
++        &mut self,
++        state: &S,
++        action: &M::Action,
++        candidate: M::Candidate,
++        slot: u32,
++    ) -> Result<(), Error<D, M::Error>>;
++    fn observe(
++        &mut self,
++        row: usize,
++        slot: usize,
++        value: f64,
++        expanded: bool,
++    ) -> Result<(), Error<D, M::Error>>;
++    fn next_round(&mut self, completed: u32, slots: u32) -> u32;
++    fn scheduled(
++        &self,
++        row: usize,
++        i: usize,
++    ) -> Result<(usize, Option<M::Candidate>), sampled::Error>;
+ }
+ 
+-struct Frontier<'a, S, A, P> {
+-    stats: RoundStats<'a>,
+-    results: Vec<Outcome<A>>,
++struct Frontier<'a, S, P, R> {
++    readout: &'a mut R,
+     live: Vec<(usize, usize, Step<S>)>,
+     predictions: Vec<Prediction<P>>,
+     trace: Lambda,
+     limit: usize,
+-}
+-
+-fn arm<A>(
+-    rows: &mut [Outcome<A>],
+-    row: usize,
+-    slot: usize,
+-) -> Result<&mut sampled::Move<A>, sampled::Error> {
+-    rows.get_mut(row)
+-        .and_then(|out| out.policy.get_mut(slot))
+-        .ok_or(sampled::Error::InconsistentInformation)
+-}
+-
+-impl RoundStats<'_> {
+-    #[inline(always)]
+-    fn observe<A>(&mut self, row: usize, slot: usize, arm: &mut sampled::Move<A>, value: f64) {
+-        let cache = if let Some(plan) = self.plans.get_mut(row) {
+-            plan.observe(slot, arm.visits, arm.mean, value);
+-            plan.cache_means(self.completed)
+-        } else {
+-            // In cyclic order the final width visits touch every slot once,
+-            // even across a partial last pass. Publish each mean on that visit.
+-            self.completed + slot as u32 >= self.final_start
+-        };
+-        // The policy for this row and all previous rows is already allocated.
+-        self.sums.observe(
+-            row * self.width + slot,
+-            &mut arm.visits,
+-            &mut arm.mean,
+-            value,
+-            cache,
+-        );
+-    }
+ }
+ 
+ impl<T, M> SampledPlanner<T, M> {
+@@ -109,7 +96,31 @@
+         M: Proposal<S>,
+         T: FnMut(&S, &M::Action, &mut Rng) -> Result<Step<S>, D>,
+     {
+-        // For a one-pass tree that normally caches outcomes, bound temporary successor rows by the larger axis. Explicit limits and fresh sweeps retain their existing batching policy.
++        let mut full = Outcomes {
++            plans,
++            results: Vec::with_capacity(roots.len()),
++            sums: sampled::RoundSums::default(),
++            completed: 0,
++            budget: self.config.simulations,
++            width,
++        };
++        self.run_sweep(roots, guidance, trace, width, &mut full)?;
++        Ok(full.finish())
++    }
++
++    fn run_sweep<S, D>(
++        &mut self,
++        roots: &[(u64, &S)],
++        guidance: Vec<Prediction<M::Parameters>>,
++        trace: Lambda,
++        width: u32,
++        readout: &mut impl Readout<S, D, M>,
++    ) -> Result<(), Error<D, M::Error>>
++    where
++        M: Proposal<S>,
++        T: FnMut(&S, &M::Action, &mut Rng) -> Result<Step<S>, D>,
++    {
++        // For one pass that normally caches outcomes, bound temporary successor rows by the larger axis. Respect all explicit limits.
+         let limit = if self.batch_limit.is_none() && self.config.caches_outcomes() {
+             roots.len().max(width as usize)
+         } else {
+@@ -117,14 +128,7 @@
+         };
+         let budget = self.config.simulations;
+         let mut batch = Frontier {
+-            stats: RoundStats {
+-                plans,
+-                sums: sampled::RoundSums::default(),
+-                completed: 0,
+-                final_start: budget - width,
+-                width: width as usize,
+-            },
+-            results: Vec::with_capacity(roots.len()),
++            readout,
+             limit,
+             live: Vec::new(),
+             predictions: Vec::new(),
+@@ -132,19 +136,7 @@
+         };
+         let scenarios = self.config.schedule.scenarios;
+         let mut streams = Vec::new();
+-        let base = budget / width;
+-        let extra = budget % width;
+-        for ((seed, state), prediction) in roots.iter().copied().zip(guidance) {
+-            let mut policy = Vec::new();
+-            policy
+-                .try_reserve_exact(width as usize)
+-                .map_err(|_| sampled::Error::InvalidConfig)?;
+-            let row = batch.results.len();
+-            batch.results.push(Outcome {
+-                policy,
+-                information_sets: 1,
+-                edges: width as usize,
+-            });
++        for (row, ((seed, state), prediction)) in roots.iter().copied().zip(guidance).enumerate() {
+             // Match Tree::new. No UCT draws are needed in the initial rounds.
+             let mut rng = Rng::new(seed);
+             let mut dynamics = sampled::Worlds::new(&mut rng, scenarios);
+@@ -153,20 +145,10 @@
+                     .model
+                     .draw(state, &prediction.policy, slot as usize, &mut rng.fork())
+                     .map_err(Error::Proposal)?;
+-                let count = base + u32::from(slot < extra);
+-                batch
+-                    .results
+-                    .last_mut()
+-                    .ok_or(sampled::Error::InvalidRoot)?
+-                    .policy
+-                    .push(sampled::Move {
+-                        action: candidate,
+-                        visits: 0,
+-                        mean: 0.,
+-                        probability: f64::from(count) / f64::from(budget),
+-                    });
++                let action = self.model.action(candidate);
++                batch.readout.open(state, &action, candidate, slot)?;
+                 let seed = dynamics.root(scenarios, slot as usize, 0);
+-                self.visit(&mut batch, row, slot as usize, state, seed)?;
++                self.visit(&mut batch, row, slot as usize, state, &action, seed)?;
+             }
+             if budget > width {
+                 streams.push(dynamics);
+@@ -176,64 +158,49 @@
+         let mut completed = width;
+         let mut round = 1;
+         while completed < budget {
+-            batch.stats.completed = completed;
+-            let mut slots = width.min(budget - completed);
++            let slots = batch
++                .readout
++                .next_round(completed, width.min(budget - completed));
++            if slots == 0 {
++                break;
++            }
+             for (row, ((_, state), dynamics)) in roots.iter().copied().zip(&mut streams).enumerate()
+             {
+-                // All roots have the same budget and phase widths. Only the selected indices and their order can differ.
+-                if let Some(plan) = batch.stats.plans.get_mut(row) {
+-                    let root = batch.results.get(row).ok_or(sampled::Error::InvalidRoot)?;
+-                    let active =
+-                        plan.round(completed, |i| root.policy.get(i).map_or(0., |m| m.mean));
+-                    slots = slots.min(active as u32);
++                for i in 0..slots as usize {
++                    let (slot, candidate) = batch.readout.scheduled(row, i)?;
++                    // Sequential streams must advance even for eliminated slots.
++                    let seed = dynamics.root(scenarios, slot, round);
++                    if let Some(candidate) = candidate {
++                        let action = self.model.action(candidate);
++                        self.visit(&mut batch, row, slot, state, &action, seed)?;
++                    }
+                 }
+-                for i in 0..slots as usize {
+-                    let slot = match batch.stats.plans.get(row) {
+-                        Some(plan) => plan.index(i)?,
+-                        None => i,
+-                    };
+-                    let seed = dynamics.root(scenarios, slot, round);
+-                    self.visit(&mut batch, row, slot, state, seed)?;
+-                }
+-            }
+-            // Resolve each slot before revisiting it. A terminal must not overtake an earlier prediction, even at a batch boundary.
++            }
++            // Resolve each slot before revisiting it, even across a batch boundary.
+             self.finish_sweep(&mut batch)?;
+             completed += slots;
+             round += 1;
+         }
+-        if budget == width || batch.stats.plans.is_empty() {
+-            return Ok(batch.results);
+-        }
+-        let sums = &batch.stats.sums;
+-        for (row, result) in batch.results.iter_mut().enumerate() {
+-            for (slot, m) in result.policy.iter_mut().enumerate() {
+-                if !sums.is_empty() && m.visits > 1 {
+-                    m.mean = sums.read(row * batch.stats.width + slot, m.visits, m.mean);
+-                }
+-                m.probability = f64::from(m.visits) / f64::from(budget);
+-            }
+-        }
+-        Ok(batch.results)
++        Ok(())
+     }
+ 
+     fn visit<S, D>(
+         &mut self,
+-        batch: &mut Frontier<'_, S, M::Candidate, M::Parameters>,
++        batch: &mut Frontier<'_, S, M::Parameters, impl Readout<S, D, M>>,
+         row: usize,
+         slot: usize,
+         state: &S,
++        action: &M::Action,
+         seed: u64,
+     ) -> Result<(), Error<D, M::Error>>
+     where
+         M: Proposal<S>,
+         T: FnMut(&S, &M::Action, &mut Rng) -> Result<Step<S>, D>,
+     {
+-        let arm = arm(&mut batch.results, row, slot)?;
+-        let action = self.model.action(arm.action);
+-        let step = (self.step)(state, &action, &mut Rng::new(seed)).map_err(Error::Dynamics)?;
++        let step = (self.step)(state, action, &mut Rng::new(seed)).map_err(Error::Dynamics)?;
+         check_step(&step)?;
+         if step.backup(self.gamma).discount == 0. {
+-            batch.stats.observe(row, slot, arm, step.reward);
++            batch.readout.observe(row, slot, step.reward, false)?;
+         } else {
+             batch.live.push((row, slot, step));
+             if batch.live.len() == batch.limit {
+@@ -245,7 +212,7 @@
+ 
+     fn finish_sweep<S, D>(
+         &mut self,
+-        batch: &mut Frontier<'_, S, M::Candidate, M::Parameters>,
++        batch: &mut Frontier<'_, S, M::Parameters, impl Readout<S, D, M>>,
+     ) -> Result<(), Error<D, M::Error>>
+     where
+         M: Proposal<S>,
+@@ -262,19 +229,13 @@
+         for ((row, slot, step), prediction) in batch.live.drain(..).zip(batch.predictions.drain(..))
+         {
+             let edge = predicted_edge(&step, self.gamma, batch.trace, prediction.value);
+-            if step.end == super::End::Continuing && self.config.keeps_decision(1, edge.discount) {
+-                let result = batch
+-                    .results
+-                    .get_mut(row)
+-                    .ok_or(sampled::Error::InconsistentInformation)?;
+-                result.information_sets += 1;
+-            }
++            let expanded =
++                step.end == super::End::Continuing && self.config.keeps_decision(1, edge.discount);
+             let q = edge.apply(prediction.value);
+             if !q.is_finite() {
+                 return Err(sampled::Error::InvalidUtility.into());
+             }
+-            let arm = arm(&mut batch.results, row, slot)?;
+-            batch.stats.observe(row, slot, arm, q);
++            batch.readout.observe(row, slot, q, expanded)?;
+         }
+         Ok(())
+     }

@@ -1,0 +1,82 @@
+diff --git a/src/graph/base.rs b/src/graph/base.rs
+--- a/src/graph/base.rs
++++ b/src/graph/base.rs
+@@ -5,6 +5,11 @@
+
+ /// Backward step for reverse mode autodiff.
+ pub trait Step: Send + core::fmt::Debug {
++    #[cfg(feature = "std")]
++    fn probe_transfer(&self) -> bool {
++        core::any::type_name::<Self>().contains("::float_to_device::")
++    }
++
+     /// Executes the step and consumes it.
+     fn step(self: Box<Self>, grads: &mut Gradients, checkpointer: &mut Checkpointer);
+     /// Depth of the operation relative to the first node added to a graph.
+diff --git a/src/runtime/server.rs b/src/runtime/server.rs
+--- a/src/runtime/server.rs
++++ b/src/runtime/server.rs
+@@ -43,6 +43,16 @@
+ }
+
+ impl AutodiffServer {
++    #[cfg(feature = "std")]
++    pub(super) fn probe_steps(&self) -> (usize, usize) {
++        let transfers = self
++            .steps
++            .values()
++            .filter(|step| step.probe_transfer())
++            .count();
++        (self.steps.len(), transfers)
++    }
++
+     pub fn extend(&mut self, other: AutodiffServer) {
+         self.steps.extend(other.steps);
+         self.actions_builder.extend(other.actions_builder);
+diff --git a/src/runtime/graph.rs b/src/runtime/graph.rs
+--- a/src/runtime/graph.rs
++++ b/src/runtime/graph.rs
+@@ -169,6 +169,43 @@
+                 }
+             }
+         }
++        #[cfg(feature = "std")]
++        Self::probe();
++    }
++
++    // Count each graph once, including aliases whose origin was consumed.
++    // Diagnostic only. No tensor values, backend pointers or node ids.
++    #[cfg(feature = "std")]
++    fn probe() {
++        use core::sync::atomic::{AtomicUsize, Ordering};
++        static CALLS: AtomicUsize = AtomicUsize::new(0);
++        let call = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
++        if !call.is_power_of_two() && call % 32 != 0 {
++            return;
++        }
++        let guard = STATE.lock();
++        let Some(state) = guard.as_ref() else { return };
++        let mut seen = alloc::collections::BTreeSet::new();
++        let mut busy = 0;
++        let mut steps = 0;
++        let mut transfers = 0;
++        let mut largest = 0;
++        for graph in state.graphs.values() {
++            if seen.insert(Arc::as_ptr(graph)) {
++                if let Some(guard) = graph.state.try_lock() {
++                    let (size, moved) = guard.server.probe_steps();
++                    steps += size;
++                    transfers += moved;
++                    largest = largest.max(size);
++                } else {
++                    busy += 1;
++                }
++            }
++        }
++        let entries = state.graphs.len();
++        let graphs = seen.len();
++        drop(guard);
++        eprintln!("fork_probe {call} {entries} {graphs} {steps} {transfers} {largest} {busy}");
+     }
+ }
+

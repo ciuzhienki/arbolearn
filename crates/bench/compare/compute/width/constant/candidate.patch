@@ -1,0 +1,451 @@
+--- a/src/search/_backup/_mean.rs
++++ b/src/search/_backup/_mean.rs
+@@ -31,9 +31,36 @@
+ impl<G: Environment> Search<G> {
+     #[inline]
+     pub(super) fn save_decision_mean(&mut self, node: u32, sum: G::Utility) {
+-        let recovered = (!finite(sum)).then(|| self.decision_mean(node, sum));
++        let Some(n) = self.store.node(node) else {
++            return;
++        };
++        let mut value = if finite(sum) {
++            sum.scaled(1. / n.count.max(1) as f64)
++        } else {
++            self.decision_mean(node, sum)
++        };
++        // At three or more terms, rounding the sum or reciprocal can break an exact tie.
++        // Check only coordinates that differ. Ignore cached edges without visits.
++        let eval = n.eval;
++        if n.count > 2 {
++            let s = &self.store.stats;
++            value = G::Utility::from_coordinates(|p| {
++                let estimate = eval.of(p);
++                if estimate != 0.
++                    && value.of(p) != estimate
++                    && self.store.touched(node).all(|i| {
++                        s.visits.get(i) == Some(&0)
++                            || s.q.get(i).is_some_and(|x| x.of(p) == estimate)
++                    })
++                {
++                    estimate
++                } else {
++                    value.of(p)
++                }
++            });
++        }
+         if let Some(n) = self.store.node_mut(node) {
+-            n.mean = recovered.unwrap_or_else(|| sum.scaled(1. / n.count.max(1) as f64));
++            n.mean = value;
+         }
+         self.guard_mean(node);
+     }
+--- a/src/search/_store/_path.rs
++++ b/src/search/_store/_path.rs
+@@ -8,19 +8,26 @@
+ enum Aggregate<U> {
+     Repeated(U),
+     Sum(U),
+-    Overflow(Box<Overflow<U>>),
+-}
+-
+-// Allocate this record on the first overflow. Keep each finite sum because rounding it to a mean can lose information needed by later visits.
++    Detailed(Box<Detailed<U>>),
++}
++
++// A vector may agree for only some players. Keep each constant until it changes. Use the same extra storage for sums that overflow.
+ #[derive(Clone, Debug)]
+-struct Overflow<U> {
++enum Coordinate {
++    Sum,
++    Constant(f64),
++    Exact(Box<Samples>),
++}
++
++#[derive(Clone, Debug)]
++struct Detailed<U> {
+     sum: U,
+     mean: U,
+-    // Each coordinate starts with its last finite sum, including any prior rounding. Add the batch that caused the overflow and all later batches exactly.
+-    exact: Box<[Option<Box<Samples>>]>,
+-}
+-
+-/// Keep identical path returns as one value and a count. Once they differ, keep each player's sum while it fits.
++    // On overflow, start from the exact repeated term or the last finite sum. Add the current and subsequent batches exactly.
++    coordinates: Box<[Coordinate]>,
++}
++
++/// Keep identical path returns as one value and a count. Track players separately only when a nonzero coordinate stays constant or a sum overflows.
+ #[derive(Clone, Debug)]
+ pub struct PathResults<U> {
+     pub count: u64,
+@@ -32,7 +39,7 @@
+         match &self.aggregate {
+             Aggregate::Repeated(value) => value.scaled(self.count as f64),
+             Aggregate::Sum(sum) => *sum,
+-            Aggregate::Overflow(state) => state.sum,
++            Aggregate::Detailed(state) => state.sum,
+         }
+     }
+ 
+@@ -44,59 +51,101 @@
+         }
+     }
+ 
++    fn constant(&self, player: Player) -> Option<f64> {
++        match &self.aggregate {
++            Aggregate::Repeated(x) => Some(x.of(player)),
++            Aggregate::Detailed(state) => match state.coordinates.get(usize::from(player))? {
++                Coordinate::Constant(x) => Some(*x),
++                _ => None,
++            },
++            Aggregate::Sum(_) => None,
++        }
++    }
++
++    fn repeats(&self, value: U) -> bool {
++        matches!(self.aggregate, Aggregate::Repeated(first)
++            if (0..U::PLAYERS).all(|p| first.of(p) == value.of(p)))
++    }
++
++    // Once whole vectors differ, only a nonzero coordinate needs protection from rounding.
++    fn needs_columns(&self, value: U) -> bool {
++        match self.aggregate {
++            Aggregate::Repeated(first) => {
++                (0..U::PLAYERS).any(|p| first.of(p) != 0. && first.of(p) == value.of(p))
++            }
++            Aggregate::Sum(_) => false,
++            Aggregate::Detailed(_) => true,
++        }
++    }
++
+     fn add(&mut self, count: u64, value: U) {
+-        if matches!(self.aggregate, Aggregate::Repeated(first) if first == value) {
++        if self.repeats(value) {
+             self.count += count;
+             return;
+         }
+         let sum = self.sum().plus_scaled(value, count as f64);
+-        if finite(sum) {
++        if finite(sum) && !self.needs_columns(value) {
+             self.aggregate = Aggregate::Sum(sum);
+         } else {
+-            self.recover(sum, count, value);
++            self.update_columns(sum, count, value);
+         }
+         self.count += count;
+     }
+ 
+     #[cold]
+-    fn recover(&mut self, sum: U, count: u64, value: U) {
++    fn update_columns(&mut self, sum: U, count: u64, value: U) {
+         let (previous, copies) = self.prefix();
+-        if !matches!(self.aggregate, Aggregate::Overflow(_)) {
+-            self.aggregate = Aggregate::Overflow(Box::new(Overflow {
++        if !matches!(self.aggregate, Aggregate::Detailed(_)) {
++            self.aggregate = Aggregate::Detailed(Box::new(Detailed {
+                 sum,
+                 mean: U::zero(),
+-                exact: vec![None; usize::from(U::PLAYERS)].into_boxed_slice(),
++                coordinates: (0..U::PLAYERS)
++                    .map(|p| {
++                        self.constant(p)
++                            .filter(|x| x.is_finite())
++                            .map_or(Coordinate::Sum, Coordinate::Constant)
++                    })
++                    .collect(),
+             }));
+         }
+-        let Aggregate::Overflow(state) = &mut self.aggregate else {
++        let Aggregate::Detailed(state) = &mut self.aggregate else {
+             return;
+         };
+-        for (p, slot) in (0..U::PLAYERS).zip(&mut state.exact) {
+-            if sum.of(p).is_finite() {
++        let mut retained = false;
++        for (p, slot) in (0..U::PLAYERS).zip(&mut state.coordinates) {
++            let x = value.of(p);
++            let (prior, n) = match *slot {
++                Coordinate::Constant(first) if first == x && x != 0. => {
++                    retained = true;
++                    continue;
++                }
++                Coordinate::Constant(first) => (first, self.count),
++                _ => (previous.of(p), copies),
++            };
++            if sum.of(p).is_finite() || !x.is_finite() {
++                *slot = Coordinate::Sum;
+                 continue;
+             }
+-            let x = value.of(p);
+-            if !x.is_finite() {
+-                *slot = None;
+-                continue;
+-            }
+-            if previous.of(p).is_finite() {
++            if prior.is_finite() {
+                 let mut terms = Box::new(Samples::new());
+-                terms.add_counted(previous.of(p), copies);
+-                *slot = Some(terms);
+-            }
+-            if let Some(terms) = slot {
++                terms.add_counted(prior, n);
++                *slot = Coordinate::Exact(terms);
++            }
++            if let Coordinate::Exact(terms) = slot {
+                 terms.add_counted(x, count);
+             }
++        }
++        if !retained && finite(sum) {
++            self.aggregate = Aggregate::Sum(sum);
++            return;
+         }
+         state.sum = sum;
+         let n = self.count + count;
+         let ordinary = sum.scaled(1. / n as f64);
+-        state.mean = U::from_coordinates(|p| {
+-            match state.exact.get(usize::from(p)).and_then(Option::as_deref) {
+-                Some(terms) => terms.clone().finish(u128::from(n)),
+-                None => ordinary.of(p),
+-            }
++        state.mean = U::from_coordinates(|p| match state.coordinates.get(usize::from(p)) {
++            Some(Coordinate::Constant(x)) => *x,
++            Some(Coordinate::Exact(terms)) => terms.as_ref().clone().finish(u128::from(n)),
++            _ => ordinary.of(p),
+         });
+     }
+ 
+@@ -104,13 +153,13 @@
+         match &self.aggregate {
+             Aggregate::Repeated(value) => *value,
+             Aggregate::Sum(sum) => sum.scaled(1. / self.count.max(1) as f64),
+-            Aggregate::Overflow(state) => state.mean,
++            Aggregate::Detailed(state) => state.mean,
+         }
+     }
+ 
+     pub fn coordinate(&self, player: Player) -> f64 {
+-        if let Aggregate::Repeated(value) = self.aggregate {
+-            return value.of(player);
++        if let Some(value) = self.constant(player) {
++            return value;
+         }
+         let total = self.sum().of(player);
+         if total.is_finite() {
+@@ -122,11 +171,11 @@
+ 
+     /// Include the visits that reached the child, without changing the path results.
+     pub fn with_child(&self, count: u64, value: U) -> U {
+-        if matches!(self.aggregate, Aggregate::Repeated(first) if first == value) {
++        if self.repeats(value) {
+             return value;
+         }
+         let total = value.scaled(count as f64).plus_scaled(self.sum(), 1.);
+-        if finite(total) {
++        if finite(total) && !self.needs_columns(value) {
+             return total.scaled(1. / (self.count + count) as f64);
+         }
+         self.blend(total, count, value)
+@@ -138,19 +187,23 @@
+         let ordinary = total.scaled(1. / n as f64);
+         let (previous, copies) = self.prefix();
+         U::from_coordinates(|p| {
++            let (prior, copies) = match self.constant(p) {
++                Some(first) if first == value.of(p) => return first,
++                Some(first) => (first, self.count),
++                None => (previous.of(p), copies),
++            };
+             let x = ordinary.of(p);
+             if x.is_finite() || !value.of(p).is_finite() {
+                 return x;
+             }
+-            let prior = previous.of(p);
+             let mut terms = if prior.is_finite() {
+                 let mut terms = Samples::new();
+                 terms.add_counted(prior, copies);
+                 terms
+-            } else if let Aggregate::Overflow(state) = &self.aggregate
+-                && let Some(terms) = state.exact.get(usize::from(p)).and_then(Option::as_deref)
++            } else if let Aggregate::Detailed(state) = &self.aggregate
++                && let Some(Coordinate::Exact(terms)) = state.coordinates.get(usize::from(p))
+             {
+-                terms.clone()
++                terms.as_ref().clone()
+             } else {
+                 return x;
+             };
+@@ -250,4 +303,83 @@
+         copy.add_path_results(0, 0, 3, ZeroSum(-f64::MAX));
+         assert_eq!(copy.path_results(0, 0).unwrap().mean(), ZeroSum(0.));
+     }
+-}
++
++    #[test]
++    fn a_shared_child_does_not_break_a_tie_for_one_player() {
++        use crate::game::GeneralSum;
++        let x = GeneralSum([0.3, 1.]);
++        let y = GeneralSum([0.3, -1.]);
++        let mut store = Store::new();
++        let root = store.push(Kind::Decision, 0, x, &[1]);
++        store.add_path_results(root, 0, 2, x);
++        let path = store.path_results(root, 0).unwrap();
++        assert_eq!(path.with_child(1, y), GeneralSum([0.3, 1. / 3.]));
++        assert!(matches!(path.aggregate, Aggregate::Repeated(_)));
++        store.add_path_results(root, 0, 1, y);
++        let mut copy = store.compact(root).0;
++        let path = copy.path_results(0, 0).unwrap();
++        assert_eq!(path.mean(), GeneralSum([0.3, 1. / 3.]));
++        assert_eq!(path.with_child(2, y), GeneralSum([0.3, -0.2]));
++        assert_eq!(path.with_child(1, GeneralSum([-0.9, 1.])).0[1], 0.5);
++        assert_eq!(path.coordinate(0), 0.3);
++        copy.add_path_results(0, 0, 1, GeneralSum([-0.3, -1.]));
++        let path = copy.path_results(0, 0).unwrap();
++        assert!((path.mean().0[0] - 0.15).abs() < 1e-15);
++        assert_eq!(path.mean().0[1], 0.);
++        assert!(matches!(path.aggregate, Aggregate::Sum(_)));
++    }
++
++    #[test]
++    fn a_constant_coordinate_can_vary_after_its_sum_overflows() {
++        use crate::game::GeneralSum;
++        let m = f64::MAX;
++        let x = GeneralSum([0.3, m, m]);
++        let mut store = Store::new();
++        let root = store.push(Kind::Decision, 0, x, &[1]);
++        store.add_path_results(root, 0, 2, x);
++        store.add_path_results(root, 0, 1, GeneralSum([0.3, m, -m]));
++        let path = store.path_results(root, 0).unwrap();
++        assert_eq!(path.mean(), GeneralSum([0.3, m, m / 3.]));
++        let y = GeneralSum([0.3, -m, -m]);
++        assert_eq!(path.with_child(1, y), GeneralSum([0.3, m / 2., 0.]));
++        store.add_path_results(root, 0, 3, y);
++        let path = store.path_results(root, 0).unwrap();
++        assert_eq!(path.mean(), GeneralSum([0.3, 0., -m / 3.]));
++        assert_eq!(path.coordinate(0), 0.3);
++    }
++
++    #[test]
++    fn a_nonfinite_input_cannot_become_a_constant_column() {
++        use crate::game::GeneralSum;
++        for invalid in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
++            let mut path = PathResults {
++                count: 1,
++                aggregate: Aggregate::Repeated(GeneralSum([invalid, 0.3])),
++            };
++            path.add(2, GeneralSum([0., 0.3]));
++            assert!(!path.mean().of(0).is_finite());
++            assert_eq!(path.constant(0), None);
++            assert_eq!(path.constant(1), Some(0.3));
++        }
++    }
++
++    #[test]
++    fn a_compact_sum_is_enough_when_only_zero_is_constant() {
++        use crate::game::GeneralSum;
++        let mut path = PathResults {
++            count: 2,
++            aggregate: Aggregate::Repeated(GeneralSum([0., 0.1, 1.])),
++        };
++        path.add(1, GeneralSum([0., 0.1, -1.]));
++        assert_eq!(path.coordinate(1), 0.1);
++        path.add(1, GeneralSum([0., -0.1, 0.]));
++        assert!(matches!(path.aggregate, Aggregate::Sum(_)));
++        let y = GeneralSum([0., 1.]);
++        let mut path = PathResults {
++            count: 2,
++            aggregate: Aggregate::Repeated(y),
++        };
++        path.add(1, GeneralSum([0., -1.]));
++        assert!(matches!(path.aggregate, Aggregate::Sum(_)));
++    }
++}
+--- a/src/search/model/_tests/_means.rs
++++ b/src/search/model/_tests/_means.rs
+@@ -130,3 +130,88 @@
+         }
+     }
+ }
++
++#[test]
++fn a_constant_backup_cannot_break_a_tie_at_the_first_cut() {
++    let decision = |handle: u8, value: f64, width: u8| Prediction::Decision {
++        handle,
++        value,
++        player: 0,
++        actions: (0..width).collect(),
++        priors: vec![1.; usize::from(width)],
++    };
++    for c in [0.25, 0.3] {
++        let mut tree = ModelSearch::new(&decision(0, c + 0.125, 4), Config::default()).unwrap();
++        tree.begin(deterministic(24)).unwrap();
++        let mut requests = Vec::new();
++        while !matches!(tree.step(1, &mut requests).status, Status::Finished(_)) {
++            for request in requests.drain(..) {
++                // After three visits the first action has three copies of c. Its last child can only be reached if the action survives the cut.
++                let child = match (request.state.parent, request.state.action) {
++                    (0, 0) => decision(1, c, 3),
++                    (0, 3) => Prediction::Terminal(c - 0.125),
++                    (1, 2) => Prediction::Terminal(c + 0.125),
++                    _ => Prediction::Terminal(c),
++                };
++                tree.resolve(
++                    request.token,
++                    &Transition {
++                        reward: 0.,
++                        discount: 1.,
++                        child,
++                    },
++                )
++                .unwrap();
++            }
++        }
++        assert_eq!(tree.outcome().played_action(), Some(0));
++    }
++}
++
++#[test]
++fn only_visited_returns_matter_to_a_constant_coordinate() {
++    let x = GeneralSum([f64::MAX, 0.3, -f64::MAX]);
++    let root = Prediction::Decision {
++        handle: (),
++        value: x,
++        player: 0,
++        actions: vec![0, 1, 2],
++        priors: vec![1.; 3],
++    };
++    let mut tree = ModelSearch::new(&root, Config::default()).unwrap();
++    for visits in [3, 2] {
++        tree.begin(Spec {
++            statistics: Statistics::Reset,
++            ..deterministic(visits)
++        })
++        .unwrap();
++        let mut requests = Vec::new();
++        while !matches!(tree.step(1, &mut requests).status, Status::Finished(_)) {
++            for request in requests.drain(..) {
++                let reward = match request.state.action {
++                    0 => x,
++                    1 => GeneralSum([-f64::MAX, 0.3, -f64::MAX]),
++                    _ => GeneralSum([0.; 3]),
++                };
++                tree.resolve(
++                    request.token,
++                    &Transition {
++                        reward,
++                        discount: 0.5,
++                        child: Prediction::Terminal(GeneralSum([0.; 3])),
++                    },
++                )
++                .unwrap();
++            }
++        }
++    }
++    let out = tree.outcome();
++    assert_eq!(
++        out.visit_counts().map(|(_, n, _)| n).collect::<Vec<_>>(),
++        [1, 1, 0]
++    );
++    let GeneralSum([mixed, ordinary, large]) = out.value();
++    assert!((mixed / f64::MAX - 1. / 3.).abs() < 1e-13);
++    assert_eq!(ordinary, 0.3);
++    assert_eq!(large, -f64::MAX);
++}

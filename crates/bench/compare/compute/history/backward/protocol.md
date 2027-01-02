@@ -1,0 +1,65 @@
+# Backward Regression on New Contexts
+
+## Decision and Scope
+
+Run one development screen. Can a single backward sweep of ridge fits improve the return on unseen combinations of observed attributes relative to a tuned empirical planner, under a small transition budget? Stop if the gain is too small or concentrated, or if large losses appear. A pass would justify a separate comparison with tuned temporal difference learners on new data. Neither outcome changes a default. This screen has no confirmatory panel.
+
+The motivation comes from [least-squares value iteration](https://proceedings.mlr.press/v125/jin20a.html) and the [fitted Q implementation in MushroomRL](https://mushroomrl.readthedocs.io/en/latest/_modules/mushroom_rl/algorithms/value/batch_td/fqi.html). We assume access to samples grouped by stage and action in reverse time. We make no assumption of Bellman completeness or coverage of the unseen states. The linear theory does not establish a guarantee here.
+
+## Two Four-Period Processes
+
+A context comprises two ordinal attributes x in 0 through 2 and y in 0 through 3. A state also includes its stage in 0 through 3 and its status s in 0 through 3. Both actions are always legal. Action 0 runs or accepts. Action 1 services or waits. Every observation at stage 3 has a terminal successor. A context stays constant. Stop after the fourth action or earlier at termination. Use undiscounted return. Both tasks have total rewards within [0, 1]. Attribute roles and transition laws differ across tasks.
+
+Each independent law draws three integer offsets u, v, and w uniformly from 0 through 63. In the formulas below, p(b, u) means (8b + u) / 512. Let z = 0 at the original dynamics and z = 1 after the change. Test each probability with a uniform integer in 0 through 511, strictly below its numerator. Use separate uniform draws for the first and conditional events.
+
+- **Maintenance.** Larger x means greater load and larger y means better material. Greater s means greater wear. Running fails with probability p(2 + 2s² + x(s + 1) + 3(3 − y) + 4z, u), ends the process, and pays zero on failure. Otherwise, it pays 1/4. Conditional on success, wear increases by one with probability p(14 + 6x + 4(3 − y) + 4z, v). Servicing pays 1/8. It reduces wear by two with probability p(36 + 4y − 3x − 4z, w). In the other cases, wear stays constant. Keep wear within 0 through 3.
+- **Sale.** Larger x means stronger demand and larger y means more risk of expiration. Accepting the current offer ends the process and pays (2s + 1) / 8. Waiting pays zero. The offer expires and the process ends with probability p(2 + 2y + 3z, u). Otherwise, the offer rises by one with probability p(20 + 8x − 4s − 5z, v) and falls by one in the other cases. Bound the result to 0 through 3. This task ignores w.
+
+The minimum probability across these formulas is 16/512. The maximum is 447/512. Validate these bounds at the extremes of each offset.
+
+No learner gets a true probability, a family indicator, an offset, or z. An observation gives the stage, context, status, action, reward, and successor status or termination. All methods know the unchanged context, horizon, and total return bounds. Use each observed payoff as given, even if deterministic.
+
+## Inputs and Separation
+
+Index contexts by 4x + y. Reserve the four with x = (y + 1) modulo 3. All attribute levels occur in the remaining eight. No reserved context appears in a training label, a training successor, or a tuning score. A complete observation set covers each included context, stage, status, and action once. Use one set and a nested budget of four sets. Repeat draws independently conditional on the law.
+
+Freeze the protocol, collection and scoring code, all compilation inputs, and three independent SHA-256 seed commitments before collecting any data. Derive streams separately by phase, task, and law index. For each law use a SHAKE256 stream with the raw root followed by the phase, task, and zero-based law index in the format in [world.py](world.py). Use the low six bits of each of the first three bytes for the offsets. Take two little-endian 16-bit words per sample and keep the low nine bits of each. Iterate by decreasing stage, increasing action, context, status, and replicate, with the replicate changing fastest. Release all three roots after the screen. Use a different root for tests. These local commitments lack an external timestamp.
+
+1. In development use 24 original laws per task. Take the ordered list of eight available contexts. For zero-based law i, also withhold list entries i modulo 4 and (i modulo 4) + 4. Use those two contexts alone to tune controls. This costs 192 or 768 observed transitions per law. Freeze control choices and scores under a digest.
+2. Use eight independent original laws per task with the same two temporary exclusions to verify the entire pipeline. Check all inputs, values, scores, and choices independently before screening. Never retune here.
+3. Use 64 fresh paired laws per task. Train on all eight available contexts at budgets 256 and 1,024. Use z = 1 for both training and evaluation in the primary comparison. This tests refitting after a shift. Also fit under z = 0 with the same offsets and uniforms and deploy that policy unchanged at z = 1. Charge these additional training samples separately. Report original performance as a reference. Both methods share the paired data within each comparison.
+
+Each law draws offsets independently with replacement. Report repeated laws within phases and overlaps across phases, ignoring w for Sale. The original Sale family has 4,096 distinct settings. Multiple draws of the same setting share transition probabilities and use independent observation noise. The screen combines new draws, four missing cells of the product grid, a larger training support, and changed dynamics. It cannot attribute the combined effect to any single change. Both task families participate in development. The process supplies samples of all actions at seen states. It does not address exploration.
+
+## One Sweep and Strong Fixed Controls
+
+Take the maximum over next actions only when the observation has a successor. At each stage, process actions separately. Fit all contexts together for each regression. Freeze the completed stage before moving backward. Limit all predicted action values to [0, 1]. Ties within 1e−10 favor the first action. Use the numerical maximum for backups.
+
+- **R** uses the existing streaming QR in `Linear::fit`. Regress observed reward plus the fitted continuation on (1, X, Y, S, XY, XS, YS, S²), with X = x − 1, Y = (2y − 3) / 3, and S = (2s − 3) / 3. Add one times the sum of all squared coefficients to the sum of squared residuals. Include the intercept. Use equally weighted observations and double precision. No validation, learning rate, target clock, or model selection enters R.
+- **K1, K2, K4, and P** use empirical rewards and transition frequencies for each stage, status, and action. On observed contexts use the exact cell for K and pool all contexts for P. For a missing context, K pools its nearest 1, 2, or 4 observed contexts by squared distance in X and Y. Compare the integer distances 9(Δx)² + 4(Δy)² and include every tie at the cutoff. The number of neighbors and tie geometry can differ between development and screening. P pools all. Plan in the query context, using the estimated probabilities of its four next statuses and termination.
+- **S** gives equal weight to the K1 and P estimates of rewards and transitions before planning. This shrinks local estimates toward the observed population.
+- **M** uses the same features and penalty as R to predict reward and five outcome indicators for the four possible next statuses and termination. Limit predicted reward to [0, 1]. Replace negative masses with zero and normalize the remainder. Use termination alone if the positive mass vanishes. Plan with these probabilities in the query context. This preserves the known context dynamics.
+
+Choose **T** from K1, K2, K4, P, and S by mean development return per task and budget. Choose **C** from the same set and M. Break ties within 1e−10 in the order listed. Record grid costs once for these overlapping searches. Deploy a single frozen choice. Report all candidates to expose any selection failure. K1, P, M, and R each also work without tuning.
+
+The penalty shrinks even constant payoffs toward zero. In an intercept-only fit on 32 identical targets of 0.5 it gives 16/33. This illustrates value bias, not a policy loss bound. In the actual feature set, S² takes two distinct values and has a nonzero mean, which couples the coefficients. On the actual eight-context screening design a constant target of one gives raw predictions from 0.934730 to 1.006333 at the low budget and 0.981817 to 1.002658 at the high budget. The basis can introduce spurious variation. Normalizing the masses in M can offset some shrinkage. Relative penalty strength changes with training support and budget.
+
+With unrestricted signed masses, an identical ridge fit to the reward and a separate indicator for every full successor state would reproduce R by linearity. Check this algebra independently. Keeping the observed context fixed and normalizing successor masses change the model in M. A difference between R and M cannot isolate either change. The shared fixed features may miss interactions. An arbitrary stream with changing continuation estimates generally needs extra storage to recompute targets.
+
+## Scoring and Stop Rules
+
+Compute exact expected return under the evaluation law using each fixed policy. Average uniformly over stage-zero starts, all four statuses, and the withheld contexts. Also report means on seen contexts and the worst start on unseen ones. Never use evaluation labels to fit a model. Each paired unit is a complete law with its own observation noise. Repeated starts, dynamics, and budgets within a law share a cluster.
+
+For each task and budget, let D be R minus C on the withheld starts under the changed dynamics after refitting. Report its mean, paired standard error from the sample variance, severe count, minimum, worst law, and descriptive mean after removing that single worst law. Keep every law for decisions. Return units use the fixed total reward range of one. Each task must meet every requirement.
+
+- At 256 observations require mean D at least 0.005 and strictly greater than two standard errors. Also require nonnegative mean differences against T, P, and M separately.
+- At 1,024 observations require nonnegative mean D.
+- At each budget allow at most three of 64 values of D at or below −0.025. Reject any D at or below −0.1.
+
+The mean threshold corresponds to half a percent of the reward range. At 64 laws an effect of 0.005 equals two standard errors when the paired standard deviation is 0.02. A noisy task can fail even with a useful gain. Report approximate two-sided Bonferroni intervals for the four primary means using 2.58 standard errors and exact one-sided binomial upper limits with tail area 0.05 / 4 for the four severe fractions. Treat the two families of bounds separately. The admission thresholds are engineering checks. The two-standard-error test is separate from the simultaneous intervals. The budgets share observations. Bonferroni coverage needs no independence across budgets. Even zero severe events cannot establish a low population risk. All other comparisons are descriptive. There is no interim stop or new candidate after seeing the screen.
+
+## Cost and Reproduction
+
+Use a single low-priority Linux CPU worker. Group fits by task, law, training dynamics, and budget in this order, original dynamics first. Within a phase rotate R, K1, K2, K4, P, S, M by one after each group. Record processor, architecture, build flags, compiler, Python, worker time, and process CPU time. Record deterministic counts of distinct transitions, repeated reads, QR fits, scores, and deployment calls. Split model preparation from scoring all state-action pairs and from exact evaluation. Report model and table storage separately from solver workspace and shared inputs. Distinguish deployment work for a fixed choice from grid development and independent review. Timings are descriptive on a shared machine.
+
+Retain individual inputs, decisions, and costs outside Git. Use a separate numerical implementation to reconstruct every fit, legal decision, and paired result. Check closed-form ridge equations against QR, exact ties, terminal boundaries, and the normalized planner. Require all 384 values per fit within 2e−11 in absolute error and all 192 decisions identical. The numerical check uses a rational design matrix and double precision for the backups. Stop for any unexplained numerical or integrity failure. Preserve interrupted or failed records and report them. An interruption before inspection permits a repeat of the interrupted phase with identical inputs and code. Any substantive correction requires a new version and commitments.

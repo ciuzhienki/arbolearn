@@ -1,0 +1,82 @@
+--- a/device/src/kernel/halving.rs
++++ b/device/src/kernel/halving.rs
+@@ -203,65 +203,11 @@
+         live = next;
+     }
+     let width = live as usize;
+-    let position = (visit - start) % live;
+-    if keep == 0 && position == live - 1 {
++    if keep == 0 && (visit - start) % live == live - 1 {
+         last(d, row, tree, &*out, width)
+-    } else if keep == 0 && position == 0 && d.standard {
+-        round_leader(d, row, tree, data, &*out, &*scores, reals, width)
+     } else {
+         rank(d, row, tree, data, out, scores, reals, width, keep)
+     }
+-}
+-
+-// At the start of a complete round every live candidate has the same
+-// positive count. A standard transform needs only this count and the
+-// cached row scale. Without a cut nobody reads the per-action scores.
+-// Read each active Q directly and leave the output scratch untouched.
+-#[cfg_attr(feature = "cuda", cube)]
+-fn round_leader(
+-    d: Dims,
+-    row: usize,
+-    tree: &[u32],
+-    data: &[Real],
+-    out: &[u32],
+-    scores: &[Real],
+-    reals: &[Real],
+-    width: usize,
+-) -> usize {
+-    let first = candidate(d, row, out, width, 0usize);
+-    let count = visits(d, tree, row, first);
+-    let (units, scale) = policy::transform(d, row, scores, zero(), zero(), count);
+-    let slope = scale * units;
+-    let player = tree[row + 2 * d.n] as usize;
+-    let offset = (1 + 2 * d.p + player) * d.n;
+-    let mut winner = d.a;
+-    let mut best = policy::lowest();
+-    let mut weight = policy::lowest();
+-    for i in 0..width {
+-        let a = candidate(d, row, out, width, i);
+-        let prior = prob(d, data, row, a);
+-        if prior > 0. {
+-            let q = data[link(d, tree, row, a) + offset];
+-            let base = prior.ln() + noise(d, row, reals, a);
+-            let score = affine_score(slope, q, base);
+-            if prefers(
+-                d, row, row, tree, data, reals, slope, score, prior, a, best, weight, winner,
+-            ) {
+-                winner = a;
+-                best = score;
+-                weight = prior;
+-            }
+-        }
+-    }
+-    winner
+-}
+-
+-// Rank the affine score on the original Q. Subtracting the leader
+-// can erase the difference at a later cut.
+-#[cfg_attr(feature = "cuda", cube)]
+-#[inline]
+-pub(super) fn affine_score(slope: Real, q: Real, base: Real) -> Real {
+-    backup::fused(slope, q, base).clamp(policy::lowest(), Real::MAX)
+ }
+ 
+ // Eliminated counts never exceed the maximum live count. A range
+--- a/device/src/kernel/policy.rs
++++ b/device/src/kernel/policy.rs
+@@ -176,7 +176,9 @@
+             if rank && eligible(out[slot], final_play) && visits(d, tree, node, a) == tied {
+                 let base = prior.ln() + halving::noise(d, row, reals, a);
+                 score = if d.standard {
+-                    halving::affine_score(slope, scores[slot], base)
++                    // Rank the affine score on the original Q. Subtracting
++                    // the leader can erase the difference at a later cut.
++                    backup::fused(slope, scores[slot], base).clamp(lowest(), Real::MAX)
+                 } else {
+                     // The core ranks range-normalized Qs, rounding the
+                     // nonnegative bonus before addition even on CUDA.

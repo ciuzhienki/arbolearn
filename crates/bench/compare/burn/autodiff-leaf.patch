@@ -1,0 +1,312 @@
+diff --git a/src/runtime/graph.rs b/src/runtime/graph.rs
+--- a/src/runtime/graph.rs
++++ b/src/runtime/graph.rs
+@@ -53,16 +53,67 @@
+
+ /// Represents a single computation graph with a mutex-protected server.
+ ///
+-/// Each `Graph` contains an [AutodiffServer] and the original [NodeId] where the server was
+-/// first created.
++/// Each `Graph` keeps its original [NodeId]. A standalone leaf can wait for a
++/// consumer before it needs its own [AutodiffServer].
+ pub(crate) struct Graph {
+     origin: NodeId,
+     state: Mutex<GraphState>,
+ }
+
+ #[derive(Default)]
+-struct GraphState {
+-    server: AutodiffServer,
++enum GraphState {
++    #[default]
++    Empty,
++    Leaf(NodeRefCount, StepBoxed, CheckpointerBuilder),
++    Active(AutodiffServer),
++}
++
++impl GraphState {
++    fn register(&mut self, rc: NodeRefCount, step: StepBoxed, actions: CheckpointerBuilder) {
++        // Parameter leaves often join another graph on their first use. Keep
++        // the registration under the same lock, but skip creating four tables
++        // just to move their sole entry into another server on the next merge.
++        if matches!(self, Self::Empty) && step.depth() == 0 && step.parents().is_empty() {
++            *self = Self::Leaf(rc, step, actions);
++        } else {
++            // This also preserves replacement semantics when a leaf is registered
++            // again with distributed parameter metadata.
++            self.server().register(rc, step, actions);
++        }
++    }
++
++    fn append_to(self, server: &mut AutodiffServer) {
++        match self {
++            Self::Empty => {}
++            Self::Leaf(rc, step, actions) => server.register(rc, step, actions),
++            Self::Active(other) => server.extend(other),
++        }
++    }
++
++    fn server(&mut self) -> &mut AutodiffServer {
++        if !matches!(self, Self::Active(_)) {
++            let mut server = AutodiffServer::default();
++            core::mem::take(self).append_to(&mut server);
++            *self = Self::Active(server);
++        }
++        let Self::Active(server) = self else {
++            unreachable!()
++        };
++        server
++    }
++
++    fn free_unused_roots(&mut self, mut on_free: impl FnMut(&NodeId)) {
++        match self {
++            // No parents or children, and the server's reference is the last.
++            Self::Leaf(rc, ..) if Arc::strong_count(rc) == 1 => {
++                let id = **rc;
++                *self = Self::Empty;
++                on_free(&id);
++            }
++            Self::Active(server) if !server.maybe_useful() => server.free_unused_roots(on_free),
++            _ => {}
++        }
++    }
+ }
+
+ impl core::fmt::Debug for Graph {
+@@ -105,7 +156,7 @@
+         let graph = GraphMutexClient::graph(node_id, step.parents());
+         let mut state = graph.state.lock();
+
+-        state.server.register(node_id_ref, step, actions);
++        state.register(node_id_ref, step, actions);
+     }
+
+     fn backward<B: Backend>(&self, root: AutodiffTensor<B>, mode: BackwardMode) -> Gradients {
+@@ -115,7 +166,7 @@
+         let grads = {
+             let mut state = graph.state.lock();
+             state
+-                .server
++                .server()
+                 .backward::<GraphCleaner, B>(root.node, root.primitive, node_id, mode)
+         }; // lock released
+
+@@ -151,13 +202,7 @@
+                 let Some(mut guard) = graph.state.try_lock() else {
+                     continue;
+                 };
+-                // Double safety: in case it was marked as no longer useful, but other
+-                // nodes are still relevant, we only check which nodes can safely be removed.
+-                if !guard.server.maybe_useful() {
+-                    guard
+-                        .server
+-                        .free_unused_roots(|node| should_remove.push(*node));
+-                }
++                guard.free_unused_roots(|node| should_remove.push(*node));
+             }
+         }
+
+@@ -287,9 +332,7 @@
+     /// Merges two graphs by combining their states and updating graph mappings.
+     fn merge_two(&mut self, main_state: &mut GraphState, main: &Arc<Graph>, merged: Arc<Graph>) {
+         let mut locked = merged.state.lock();
+-        let mut state_old = GraphState::default();
+-        core::mem::swap(&mut state_old, &mut locked);
+-        main_state.server.extend(state_old.server);
++        core::mem::take(&mut *locked).append_to(main_state.server());
+
+         // Re-map merged origin to the main graph
+         self.graphs.insert(merged.origin, main.clone());
+@@ -345,3 +388,150 @@
+     /// Collision detected, contains a map of node IDs to their associated graphs.
+     Collisions(BTreeMap<NodeId, Arc<Graph>>),
+ }
++
++#[cfg(all(test, feature = "std"))]
++mod deferred_leaf {
++    use super::*;
++    use crate::{
++        checkpoint::{base::Checkpointer, builder::CheckpointingAction},
++        graph::Step,
++    };
++    use burn_backend::distributed::{DistributedParamId, DistributedParams};
++    use core::any::TypeId;
++
++    #[derive(Debug)]
++    struct Stub {
++        depth: usize,
++        parents: Vec<Parent>,
++        distributed: bool,
++    }
++
++    impl Step for Stub {
++        fn step(self: Box<Self>, _: &mut Gradients, _: &mut Checkpointer) {}
++        fn depth(&self) -> usize {
++            self.depth
++        }
++        fn parents(&self) -> &[Parent] {
++            &self.parents
++        }
++        fn distributed_params(&self) -> Option<DistributedParams> {
++            self.distributed.then(|| DistributedParams {
++                param_id: DistributedParamId::from(1),
++            })
++        }
++        fn distributed_backend(&self) -> Option<TypeId> {
++            self.distributed.then(TypeId::of::<()>)
++        }
++    }
++
++    fn register(
++        locator: &mut GraphLocator,
++        rc: &NodeRefCount,
++        depth: usize,
++        parents: Vec<Parent>,
++        distributed: bool,
++    ) -> Arc<Graph> {
++        let graph = locator.select(**rc, &parents);
++        let actions = CheckpointerBuilder::new(
++            vec![CheckpointingAction::Computed {
++                node_id: **rc,
++                state_content: Box::new((depth, distributed)),
++            }],
++            vec![],
++        );
++        let step = Stub {
++            depth,
++            parents,
++            distributed,
++        };
++        graph
++            .state
++            .lock()
++            .register(rc.clone(), Box::new(step), actions);
++        graph
++    }
++
++    #[test]
++    fn cleanup_does_not_allocate_a_server_or_drop_a_live_leaf() {
++        let mut locator = GraphLocator::default();
++        let id = NodeId::new();
++        let tensor = Arc::new(id);
++        let graph = register(&mut locator, &tensor, 0, vec![], false);
++        let mut removed = vec![];
++        let mut state = graph.state.lock();
++        state.free_unused_roots(|id| removed.push(*id));
++        assert!(removed.is_empty());
++        assert!(matches!(*state, GraphState::Leaf(..)));
++        drop(tensor);
++        state.free_unused_roots(|id| removed.push(*id));
++        state.free_unused_roots(|id| removed.push(*id));
++        assert_eq!(removed, [id]);
++        assert!(matches!(*state, GraphState::Empty));
++    }
++
++    #[test]
++    fn a_leaf_can_be_the_backward_root_or_be_registered_again() {
++        for replace in [false, true] {
++            let mut locator = GraphLocator::default();
++            let leaf = Arc::new(NodeId::new());
++            let graph = register(&mut locator, &leaf, 0, vec![], false);
++            assert!(matches!(*graph.state.lock(), GraphState::Leaf(..)));
++            if replace {
++                let same = register(&mut locator, &leaf, 0, vec![], true);
++                assert!(Arc::ptr_eq(&same, &graph));
++            }
++            graph
++                .state
++                .lock()
++                .server()
++                .check_leaf_tape(*leaf, &[(*leaf, 0, replace, 0)]);
++        }
++    }
++
++    #[test]
++    fn merges_keep_shared_leaves_distributed_inputs_and_checkpoint_actions() {
++        let mut locator = GraphLocator::default();
++        let [a, b, c, x, y] = core::array::from_fn(|_| Arc::new(NodeId::new()));
++        let leaf = |id| Parent::new(id, true);
++        let first = register(&mut locator, &a, 0, vec![], false);
++        let second = register(&mut locator, &b, 0, vec![], true);
++        let third = register(&mut locator, &c, 0, vec![], false);
++        // The graph for b is chosen first. Then that active graph joins a,
++        // whose identifier is smaller. Visit b through two paths.
++        let branch = register(&mut locator, &x, 1, vec![leaf(*c), leaf(*b)], false);
++        assert!(Arc::ptr_eq(&branch, &second));
++        assert!(matches!(*third.state.lock(), GraphState::Empty));
++        let graph = register(
++            &mut locator,
++            &y,
++            2,
++            vec![Parent::new(*x, false), leaf(*a), leaf(*b)],
++            false,
++        );
++        assert!(Arc::ptr_eq(&graph, &first));
++        assert!(matches!(*second.state.lock(), GraphState::Empty));
++        graph.state.lock().server().check_leaf_tape(
++            *y,
++            &[
++                (*a, 0, false, 1),
++                (*b, 0, true, 2),
++                (*c, 0, false, 1),
++                (*x, 1, false, 1),
++                (*y, 2, false, 0),
++            ],
++        );
++    }
++
++    #[test]
++    fn a_parentless_operation_of_nonzero_depth_uses_the_regular_server() {
++        let mut locator = GraphLocator::default();
++        let op = Arc::new(NodeId::new());
++        let graph = register(&mut locator, &op, 1, vec![], false);
++        assert!(matches!(*graph.state.lock(), GraphState::Active(_)));
++        graph
++            .state
++            .lock()
++            .server()
++            .check_leaf_tape(*op, &[(*op, 1, false, 0)]);
++    }
++}
+diff --git a/src/runtime/server.rs b/src/runtime/server.rs
+--- a/src/runtime/server.rs
++++ b/src/runtime/server.rs
+@@ -222,3 +222,38 @@
+         self.memory_management.maybe_useful()
+     }
+ }
++
++#[cfg(all(test, feature = "std"))]
++impl AutodiffServer {
++    pub(super) fn check_leaf_tape(
++        &mut self,
++        root: NodeId,
++        expected: &[(NodeId, usize, bool, usize)],
++    ) {
++        let nodes = GraphTraversal.collect_steps(root, &self.steps).unwrap();
++        assert_eq!(nodes.len(), expected.len());
++        let mut result = self.build_tape(&nodes, core::any::TypeId::of::<()>());
++        assert_eq!(
++            result.tape.iter().map(Vec::len).sum::<usize>(),
++            expected.len()
++        );
++        for &(id, depth, distributed, contributions) in expected {
++            assert!(nodes.contains(&id));
++            let marker = result
++                .checkpointer
++                .retrieve_node_output::<(usize, bool)>(id);
++            assert_eq!(marker, (depth, distributed));
++            let sync = result.distributed.as_ref();
++            assert_eq!(
++                sync.is_some_and(|s| s.distributed_params.contains_key(&id)),
++                distributed
++            );
++            if distributed {
++                let count = sync.unwrap().n_required_map.get(&id).copied().unwrap_or(0);
++                assert_eq!(count, contributions);
++            }
++        }
++        assert!(result.checkpointer.is_empty());
++        assert!(GraphTraversal.collect_steps(root, &self.steps).is_err());
++    }
++}

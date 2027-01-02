@@ -1,0 +1,40 @@
+--- a/src/device/handle/channel.rs
++++ b/src/device/handle/channel.rs
+@@ -912,6 +912,9 @@
+                 let index = self.state.available_index.fetch_add(1, Ordering::Acquire) as usize;
+                 if index >= CHANNEL_MAX_TASK {
+                     // The queue is full; back off until the server flushes/swaps buffers.
++                    if idle_count == 0 && self.state.single_cpu {
++                        idle_count = SPIN_BUDGET_CLIENT;
++                    }
+                     if idle_count < SPIN_BUDGET_CLIENT {
+                         spin_loop();
+                     } else if idle_count < SPIN_BUDGET_CLIENT + YIELD_BUDGET_CLIENT {
+@@ -936,6 +939,9 @@
+     }
+
+     struct State {
++        /// On one logical CPU spinning can delay the peer until preemption.
++        /// Take one placement hint at creation, outside both hot paths.
++        single_cpu: bool,
+         /// Pointer to the current active queue buffer.
+         ///
+         /// Written by the server thread (Release) after swapping buffers,
+@@ -1052,6 +1058,7 @@
+             let mut buffers = [TaskBuffer::new(), TaskBuffer::new()];
+
+             let state = Arc::new(State {
++                single_cpu: std::thread::available_parallelism().is_ok_and(|n| n.get() == 1),
+                 queue_ptr: AtomicPtr::new(buffers[0].tasks.as_mut_ptr()),
+                 available_index: AtomicU32::new(0),
+                 enqueued_count: AtomicU32::new(0),
+@@ -1088,6 +1095,9 @@
+                     continue;
+                 }
+
++                if idle_count == 0 && self.state.single_cpu {
++                    idle_count = SPIN_BUDGET_SERVER;
++                }
+                 if idle_count < SPIN_BUDGET_SERVER {
+                     spin_loop();
+                 } else {

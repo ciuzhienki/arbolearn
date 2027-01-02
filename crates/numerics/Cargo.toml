@@ -1,0 +1,11 @@
+[package]
+name = "arbolearn-numerics"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+license = "MIT"
+publish = false
+description = "Internal scalar reductions shared by planning and search"
+
+[lints]
+workspace = true

@@ -1,0 +1,92 @@
+diff --git a/crates/device/src/cuda/targets/search.rs b/crates/device/src/cuda/targets/search.rs
+--- a/crates/device/src/cuda/targets/search.rs
++++ b/crates/device/src/cuda/targets/search.rs
+@@ -102,7 +102,7 @@
+             if comptime![collect] && code == 0 {
+                 eligible = mark_play(row, rows, actions, result, policy);
+             }
+-            eligible = checked_label(eligible, code);
++            eligible = revalue::projection_status(eligible, code);
+         }
+         status[row] = eligible;
+     }
+@@ -118,20 +118,6 @@
+         }
+     }
+     result[row]
+-}
+-
+-#[cube]
+-fn checked_label(eligible: u32, code: u32) -> u32 {
+-    if code == 3 {
+-        // The query lacks a Q or the visited support has zero prior mass.
+-        u32::MAX - 3
+-    } else if code == 1 {
+-        u32::MAX - 2
+-    } else if code != 0 {
+-        u32::MAX - 4
+-    } else {
+-        eligible
+-    }
+ }
+ 
+ // Fuse validation, the interior pass and the full actor-dependent readout. Only the final labels and status are downloaded.
+@@ -223,7 +209,7 @@
+             if comptime![collect] && code == 0 {
+                 eligible = mark_play(row, rows, params[1] as usize, result, policy);
+             }
+-            eligible = checked_label(eligible, code);
++            eligible = revalue::projection_status(eligible, code);
+         }
+         status[row] = eligible;
+     }
+diff --git a/crates/device/src/kernel/revalue.rs b/crates/device/src/kernel/revalue.rs
+--- a/crates/device/src/kernel/revalue.rs
++++ b/crates/device/src/kernel/revalue.rs
+@@ -249,6 +249,24 @@
+     }
+ }
+ 
++// Search failures take priority over missing root support. Reserve MAX and
++// MAX - 1 for search and keep later numerical failures in the projection
++// phase for both a single snapshot and a complete set of labels.
++#[cfg(feature = "cuda")]
++#[cube]
++pub(crate) fn projection_status(eligible: u32, code: u32) -> u32 {
++    if code == 3 {
++        // The query lacks a Q or the visited support has zero prior mass.
++        u32::MAX - 3
++    } else if code == 1 {
++        u32::MAX - 2
++    } else if code != 0 {
++        u32::MAX - 4
++    } else {
++        eligible
++    }
++}
++
+ mod pass;
+ mod prior;
+ #[cfg(any(test, feature = "cuda"))]
+diff --git a/crates/device/src/kernel/revalue/pass.rs b/crates/device/src/kernel/revalue/pass.rs
+--- a/crates/device/src/kernel/revalue/pass.rs
++++ b/crates/device/src/kernel/revalue/pass.rs
+@@ -487,13 +487,9 @@
+                     // The low two bits hold the same code as the CPU pass.
+                     status[b + lane] = pass | code;
+                 }
+-            } else if code == 3 {
+-                status[lane] = u32::MAX - 3;
+-            } else if code == 1 {
+-                status[lane] = u32::MAX - 2;
+             } else if code != 0 {
+-                status[lane] = u32::MAX;
+-            }
+-        }
+-    }
+-}
++                status[lane] = projection_status(eligible, code);
++            }
++        }
++    }
++}

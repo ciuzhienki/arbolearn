@@ -1,0 +1,11 @@
+diff --git a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -116,6 +116,7 @@
+ default-features = false
+ 
+ [dev-dependencies]
++burn-nn = "=0.22.1"
+ 
+ [lints.clippy]
+ redundant_field_names = "allow"

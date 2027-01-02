@@ -1,0 +1,83 @@
+--- a/bench/compare/training/control_jax.py
++++ b/bench/compare/training/control_jax.py
+@@ -21,5 +21,8 @@
+ 
+ def loss(weights, x, actions, labels):
+-    scores = network(weights, x)
++    return huber(network(weights, x), actions, labels)
++
++
++def huber(scores, actions, labels):
+     chosen = jnp.take_along_axis(scores, actions[:, None], axis=1)[:, 0]
+     error = labels - chosen
+@@ -27,5 +30,7 @@
+ 
+ 
+-def bootstrap(method, online, target, child, order, reward, discount, restore=None):
++def bootstrap(
++    method, online, target, child, order, reward, discount, restore=None, *, policy=None
++):
+     # Ties follow legal order. Closed edges must ignore placeholder actions.
+     if child.shape[0] == 0:
+@@ -37,5 +42,7 @@
+     scores = payoffs
+     if method == "double":
+-        scores = jnp.take_along_axis(network(online, child), slots, axis=1)
++        if policy is None:
++            policy = network(online, child)
++        scores = jnp.take_along_axis(policy, slots, axis=1)
+     # Check every legal payoff. Restore row order before discarding placeholders.
+     invalid = legal & ~(jnp.isfinite(payoffs) & jnp.isfinite(scores))
+@@ -47,4 +54,33 @@
+         estimate = estimate[restore]
+     return jnp.where(discount != 0, reward + discount * estimate, reward)
++
++
++def joint_loss(
++    weights, target, x, actions, child, order, reward, discount, restore=None
++):
++    """Share one online pass between current and child rows for Double DQN."""
++    live = discount != 0
++    if restore is not None:
++        live = jnp.zeros(child.shape[0], dtype=bool).at[restore].max(live)
++    finite = jnp.all(jnp.isfinite(child), axis=1)
++    # A zero cotangent times an infinite input or hidden value is NaN.
++    # Zero closed and invalid rows before the pass, then mark invalid rows after it.
++    safe = jnp.where((live & finite)[:, None], child, 0)
++    scores = network(weights, jnp.concatenate((x, safe)))
++    current, policy = jnp.split(scores, (x.shape[0],))
++    policy = jax.lax.stop_gradient(policy)
++    policy = jnp.where(finite[:, None], policy, jnp.nan)
++    labels = bootstrap(
++        "double",
++        None,
++        target,
++        child,
++        order,
++        reward,
++        discount,
++        restore,
++        policy=policy,
++    )
++    return huber(current, actions, labels)
+ 
+ 
+@@ -117,9 +153,14 @@
+         batch, schedule = batch if powi else (batch, None)
+         x, actions, *fields = batch
+-        if method == "returns":
+-            (labels,) = fields
++        if method == "double" and fields[0].shape[0]:
++            value, grads = jax.value_and_grad(joint_loss)(
++                params, target, x, actions, *fields
++            )
+         else:
+-            labels = bootstrap(method, params, target, *fields)
+-        value, grads = jax.value_and_grad(loss)(params, x, actions, labels)
++            if method == "returns":
++                (labels,) = fields
++            else:
++                labels = bootstrap(method, params, target, *fields)
++            value, grads = jax.value_and_grad(loss)(params, x, actions, labels)
+         state, value = update((params, first, second, n), value, grads, schedule)
+         params, first, second, n = state

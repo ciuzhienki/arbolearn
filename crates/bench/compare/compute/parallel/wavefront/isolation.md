@@ -1,0 +1,7 @@
+# Isolate Two Changes to the Reverse Pass
+
+Use the [development screen](screen.md) and HW4. Compare two programs in wave, point, point, wave order. Both build a forest once per request and compare arm 1 with their unmodified reverse pass in arm 0. Both keep the production grid. Only the second program adds direct evaluation of one supported child. A run must preserve every output word and the original forest columns. Require matching signatures and storage across programs. Discard only the named warmup from timing.
+
+Run [the driver](isolate.py) with three generated keys per shape, two timings per arm per process, and two processes per program. For each key divide the two summed times by the matching control sum, then take the median across processes. Report medians across keys of both ratios and of their paired quotient. Lower is faster. Include labels, visit values and three policies together. Report the slowest cell. This is a mechanism check with shared hardware and a small number of keys. It cannot qualify a default.
+
+On HW4 one warp owns each row through 60 roots. At 61 and 240 roots the grid packs multiple rows per warp, so no intra-tree cooperation occurs. A chain limits ready work and the sparse case has only 16 visits. Expect cooperation to help branching trees and direct evaluation to keep some benefit on packed rows. The wave arm includes the cost of reorganizing the scalar loop. Its difference from the control cannot isolate scheduling from generated code.

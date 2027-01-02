@@ -1,0 +1,14 @@
+[package]
+name = "arbolearn-mdp"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+license = "MIT"
+publish = false
+description = "Finite Markov decision processes and synchronous Bellman solvers"
+
+[dependencies]
+arbolearn-numerics = { path = "../numerics" }
+
+[lints]
+workspace = true

@@ -1,0 +1,23 @@
+# Clarifications before Opening the Development Inputs
+
+The first [registration](registration.sha256) and its two key commitments remain unchanged. This addition follows independent review of the public examples and precedes opening either key. The new source fingerprint includes this file, the original registration, the decision procedure, and the executable sources. No new candidates or revisions are permitted.
+
+## Decisions
+
+Each split contains 24 seeds. Each seed contributes the short length and then the long one. Use their paired arithmetic mean before averaging seeds. Equal counts at each length make this equal to the mean over all 48 instances. First and second half mean seeds 0 through 11 and 12 through 23. All gate calculations use exact rational arithmetic.
+
+- The early criterion remains unchanged. Use the highest affordable Axis rung and then grant the extra rung as registered. Replace its observed gain with the true optimum on each instance where the measured Axis block median is strictly below the Warm median at 32 pops. Require mean normalized gain of at least 0.02 over this comparator and positive gain at each length and in both halves. Require a mean of at least 0.01 over each of Pass, Density, and Joint at 32, and over Direct at zero. Report the number of substitutions and the result without them. Neither the latter nor matching Axis at 32 pops is a gate.
+- The completion criterion still requires a ratio of total visits to Axis of at most 0.90. Require positive mean relative visit savings over Pass, Density, and Joint, and a ratio of total block medians no greater than 0.95 against each of these three controls and Axis. **Add** a requirement of strictly positive mean relative visit savings over Axis for each length and each half. This excludes advancement based on one influential instance. Strict positivity is only a check for a completely flat subset because the theorem makes all individual savings against Axis nonnegative.
+- Report the original completion criterion and recompute the amended version omitting one whole seed at a time. Keep original half membership. Give the number of successful omissions out of 24 and worst ratios or relative savings. These are sensitivity diagnostics. Only the amended criterion can qualify completion.
+
+Either qualifying criterion permits transfer. Recheck the development receipt and observations before transfer. The same criterion must pass both panels to support a claim. A qualified development phase followed by qualification on the other criterion alone provides no such evidence. A failed development gate leaves the transfer input sealed.
+
+## Measurement
+
+Each worker input uses exactly three shuffled calibration repetitions and five separately shuffled measurement repetitions in that order. Both use the same process and resident input. A block runs eight calls, creating each search from scratch. Check the final output of every block, including repeated results across all rounds. The first seven computations within a block contribute to elapsed time but are not independently logged. Single diagnostics for Floor and the dynamic program are outside these blocks.
+
+These times describe hot execution. Cache state and frequency may change between calibration and measurement. Report the ratios of measurement to calibration medians, budget curves that decrease, and which rung won. The highest affordable rung may be completion on a noisy timing curve. This makes the gate conservative. A ratio below one for an Axis block triggers the registered substitution only when comparing its measurement to the Warm measurement. Do not interpret this procedure as a single-call deadline.
+
+The worker checks horizons from one through 18, at most two paid offers, rewards from one through 100, costs from one through 40, and capacities up to 720 on input. It reuses the verified parent reader, pricing, and traversal. The trace covers reservation and repair outcomes, ordering work, and peak frontier entries. Derive other counts from the checked menus and rule, including threshold passes and suffix terms. In this implementation the working arrays have space for two 18-byte proposal columns, an 18-byte candidate, and 18 stage indices for the active proposal. These logical bounds exclude compiler optimizations and the heap allocations for the tree, order, suffixes, and pricing.
+
+Use one pinned CPU at low priority, with a stripped worker, no accelerator, and no training data. Pin host times to the original archive. A new execution reproduces all fixed-budget choices and visits using the original phase list. It cannot replace the original clock decisions.

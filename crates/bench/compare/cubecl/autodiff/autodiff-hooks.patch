@@ -1,0 +1,147 @@
+--- a/src/runtime/server.rs
++++ b/src/runtime/server.rs
+@@ -88,7 +88,7 @@
+         let grads = match mode {
+             #[cfg(feature = "std")]
+             BackwardMode::Distributed(factory) if tape_result.distributed.is_some() => {
+-                let on_register = factory(tape_result.distributed.clone().unwrap());
++                let on_register = factory(tape_result.distributed.unwrap());
+                 Gradients::new_distributed::<B>(root_node, root_tensor, on_register)
+             }
+             _ => Gradients::new::<B>(root_node, root_tensor),
+@@ -165,17 +165,7 @@
+             }
+ 
+             if let Some(steps) = tape.get_mut(depth) {
+-                let parents = step
+-                    .parents()
+-                    .iter()
+-                    .map(|p| {
+-                        #[cfg(feature = "std")]
+-                        {
+-                            *n_required_map.entry(p.id).or_insert(0) += 1;
+-                        }
+-                        p.id
+-                    })
+-                    .filter(|s| *s != id);
++                let parents = step.parents().iter().map(|p| p.id).filter(|s| *s != id);
+                 tree.insert(id, parents.collect());
+                 steps.push(step);
+             }
+@@ -187,10 +177,19 @@
+ 
+         let checkpointer = builder.build(NodeTree::new(tree));
+         #[cfg(feature = "std")]
+-        let distributed = Some(GradSyncContext {
+-            n_required_map,
+-            distributed_params,
+-        });
++        let distributed = (!distributed_params.is_empty()).then(|| {
++            // Only distributed graphs need edge counts. Count every occurrence in the
++            // original parent lists, including repeated operands and self-edges.
++            for step in tape.iter().flatten() {
++                for parent in step.parents() {
++                    *n_required_map.entry(parent.id).or_insert(0) += 1;
++                }
++            }
++            GradSyncContext {
++                n_required_map,
++                distributed_params,
++            }
++        });
+ 
+         TapeResult {
+             tape,
+@@ -222,3 +221,92 @@
+         self.memory_management.maybe_useful()
+     }
+ }
++
++#[cfg(all(test, feature = "std"))]
++mod tests {
++    use super::*;
++    use crate::graph::{Parent, Step};
++    use burn_backend::distributed::{DistributedParamId, DistributedParams};
++    use core::any::TypeId;
++
++    #[derive(Debug)]
++    struct TestStep {
++        depth: usize,
++        parents: Vec<Parent>,
++        param: Option<DistributedParamId>,
++    }
++
++    impl Step for TestStep {
++        fn step(self: Box<Self>, _: &mut Gradients, _: &mut Checkpointer) {
++            panic!("building the tape must not execute any steps");
++        }
++
++        fn depth(&self) -> usize {
++            self.depth
++        }
++
++        fn parents(&self) -> &[Parent] {
++            &self.parents
++        }
++
++        fn distributed_params(&self) -> Option<DistributedParams> {
++            self.param.map(|param_id| DistributedParams { param_id })
++        }
++
++        fn distributed_backend(&self) -> Option<TypeId> {
++            self.param.map(|_| TypeId::of::<()>())
++        }
++    }
++
++    fn tape(param: Option<DistributedParamId>, backend: TypeId) -> (TapeResult, [NodeId; 3]) {
++        let mut server = AutodiffServer::default();
++        let [x, shared, branch, loss]: [NodeId; 4] = core::array::from_fn(|_| NodeId::new());
++        for (depth, id, parents) in [
++            (0, x, vec![]),
++            (1, shared, vec![x, x]),
++            (2, branch, vec![shared, x]),
++            (3, loss, vec![shared, branch]),
++        ] {
++            let step = TestStep {
++                depth,
++                parents: parents.into_iter().map(|p| Parent::new(p, p == x)).collect(),
++                param: if id == x { param } else { None },
++            };
++            server.register(
++                NodeRefCount::new(id),
++                Box::new(step),
++                CheckpointerBuilder::default(),
++            );
++        }
++
++        let nodes = GraphTraversal.collect_steps(loss, &server.steps).unwrap();
++        (server.build_tape(&nodes, backend), [x, shared, branch])
++    }
++
++    #[test]
++    fn ordinary_tape_has_no_sync_context() {
++        let (result, _) = tape(None, TypeId::of::<()>());
++        assert!(result.distributed.is_none());
++        assert_eq!(result.tape.iter().flatten().count(), 4);
++    }
++
++    #[test]
++    fn distributed_tape_counts_shared_parents_and_repeated_operands() {
++        let param = DistributedParamId::from(1);
++        let (result, [x, shared, branch]) = tape(Some(param), TypeId::of::<()>());
++        let context = result.distributed.unwrap();
++        assert_eq!(context.distributed_params.len(), 1);
++        assert_eq!(context.distributed_params[&x].param_id, param);
++        assert_eq!(context.n_required_map[&x], 3);
++        assert_eq!(context.n_required_map[&shared], 2);
++        assert_eq!(context.n_required_map[&branch], 1);
++    }
++
++    #[test]
++    #[should_panic(
++        expected = "Distributed backward requires all distributed parameters to use the same backend as the loss"
++    )]
++    fn distributed_ancestor_on_a_different_backend_is_rejected() {
++        tape(Some(DistributedParamId::from(1)), TypeId::of::<u8>());
++    }
++}

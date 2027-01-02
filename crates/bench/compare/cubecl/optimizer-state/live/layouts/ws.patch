@@ -1,0 +1,93 @@
+--- a/burn/src/_cube/blas.rs
++++ b/burn/src/_cube/blas.rs
+@@ -163,6 +163,8 @@
+                         input: p.left,
+                         weight: p.right,
+                         bias: v,
++                        workspace: p.scratch,
++                        bytes: p.bytes,
+                         out: p.out,
+                         relu,
+                     };
+@@ -280,10 +282,9 @@
+         return None;
+     }
+     #[cfg(feature = "cuda-graph")]
+-    let scratch = bias
+-        .is_none()
+-        .then(|| crate::_capture::workspace::request(&c, 4 * 1024 * 1024 + 255))
+-        .flatten();
++    // During recording share the same per-stream workspace for ordinary
++    // products and products with bias. Outside it the request returns None.
++    let scratch = crate::_capture::workspace::request(&c, 4 * 1024 * 1024 + 255);
+     #[cfg(not(feature = "cuda-graph"))]
+     let scratch = None;
+     let (third, activation) = bias
+--- a/burn/src/_cube/blas/affine.rs
++++ b/burn/src/_cube/blas/affine.rs
+@@ -11,8 +11,9 @@
+             CUBLASLT_MATMUL_DESC_BIAS_POINTER, CUBLASLT_MATMUL_DESC_EPILOGUE,
+         },
+         cublasLtMatmulPreferenceAttributes_t::{
+-            CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES,
+-            CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES,
++            CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES,
++            CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES,
++            CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES,
+         },
+         cublasStatus_t::{CUBLAS_STATUS_ARCH_MISMATCH, CUBLAS_STATUS_NOT_SUPPORTED},
+         cudaDataType::CUDA_R_32F,
+@@ -59,6 +60,8 @@
+     pub input: *const c_void,
+     pub weight: *const c_void,
+     pub bias: *const c_void,
++    pub workspace: *mut c_void,
++    pub bytes: usize,
+     pub out: *mut c_void,
+     pub relu: bool,
+ }
+@@ -71,6 +74,8 @@
+     ///
+     /// Inputs must be resolved F32 resources with validated layouts and
+     /// live until the stream has consumed them. The destination must be fresh.
++    /// Nonempty scratch is 256-byte aligned, stream-private and retained
++    /// through every replay of this graph.
+     pub(super) unsafe fn launch(
+         self,
+         handle: &Handle,
+@@ -126,6 +131,15 @@
+                     ptr::from_ref(&self.bias).cast(),
+                     size_of_val(&self.bias),
+                 )?;
++                if self.bytes > 0 {
++                    let max = self.bytes as u64;
++                    result::set_matmul_pref_attribute(
++                        pref.0,
++                        CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
++                        ptr::from_ref(&max).cast(),
++                        size_of_val(&max),
++                    )?;
++                }
+                 for (key, address) in [
+                     (CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES, self.weight),
+                     (CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES, self.input),
+@@ -153,7 +167,7 @@
+             Ok((a, b, c, desc, algorithm))
+         };
+         let (a, b, c, desc, plan) = match prepare() {
+-            Ok(parts) if parts.4.workspaceSize == 0 => parts,
++            Ok(parts) if parts.4.workspaceSize <= self.bytes => parts,
+             Ok(_) | Err(CublasError(CUBLAS_STATUS_NOT_SUPPORTED | CUBLAS_STATUS_ARCH_MISMATCH)) => {
+                 return Ok(false);
+             }
+@@ -177,8 +191,8 @@
+                 self.out,
+                 c.0,
+                 &plan.algo,
+-                ptr::null_mut(),
+-                0,
++                self.workspace,
++                self.bytes,
+                 stream.cast(),
+             )?;
+         }

@@ -1,0 +1,10 @@
+# Before Collecting the New Panels
+
+These conventions clarify the [fixed protocol](protocol.md) after independent design review. They leave all 30 comparisons and the one recommendation rule intact.
+
+- First set each seed's paired return difference to zero when its magnitude is at most `1e-10`. Form adjacent pairs from those values without any further rounding. Use the corrected differences for all counts, tail summaries, and inference. Apply the same tolerance separately to the selection means.
+- Set the empirical tail index to the floor of `200000 × 0.05 / 60`, starting from index zero at either end. The lower and upper observations are each 167th from their respective ends. Keep 256 clusters per panel in order for the two panel means. Draw the pooled bootstrap from all 512 clusters.
+- Require all 30 paired gains and all 30 risk bounds for a positive recommendation. Loss of power is deliberate. Individual comparisons may still establish a gain or loss under the correction. An inconclusive result or a missed risk gate alone cannot establish harm. A method tied with a reference everywhere has zero standard error and cannot establish strict superiority.
+- The single-test approximation does not account for all joint criteria. If 30 independent tests each had exactly 80% power, all 30 would succeed only about once per thousand experiments. The actual tests overlap, so that illustration cannot estimate their joint power. Some controls can coincide. The chance to pass everything is at most the smallest marginal probability.
+- Use the [same CPU driver](../mod.rs) and its full set of probes. The worker scores the 14 ordinary means and a direct sum at each budget. Archive the eight fixed means, stability, and its exchanged version. Omit unused confidence variants and the direct sum. Each choice records which scored model supplies its predictions. Shared early checkpoints occur only once in a trajectory.
+- Worker startup, collection, scoring, and compression count toward wall and CPU time. Time the two calibration panels separately. Reconstructing the fixed choices, compilation, offline review, and diagnostic tests fall outside these clocks.

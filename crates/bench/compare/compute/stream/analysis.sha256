@@ -1,0 +1,14 @@
+fe2b2325fc83bfc4a3ee46e4963b5065d41919517d893def678595df626add83  collector.sha256
+3c82bd260a7d13066b322c1e644bc4e0788d54e0bc0f33f72785d9a90f326d33  selection.sha256
+401619a32cd587c7a4076c58863daaeec8984455d8568b0f3e496fb95e5aec42  audit.py
+17898431deff97ab40d09ac3d4d48e0e8044a47651270eae3254de7291c817fa  intervals.py
+4af77cb91db4cdf4b39a3335b9d0de70b114c103b4d8915377e92e7dc0f56f86  tables.py
+dd4b4114e1f6c1a40004a53b5f09193d53a989a25be492ae473832005932a844  review.py
+ec33934c3cc1203462463f4c1ea27770bc24dcb14615a08730c93acc18f7beb6  test_review.py
+0b1c0b7599decca8faf2cc9ca56ed987a0349bdb353f443ac4400b0a149a5bad  ../../training/quality/cliff.py
+b75f1a1c875b35aff28eb5bf21a7a353b875c5e4a15b02acdee5b152e51a6873  ../../training/quality/refresh/collect.py
+d0e3f20f6acbe13890aeb5a5ec3bfe9eeb1d742dcbcbc25c8f6ed42a6524e262  ../../training/quality/refresh/review.py
+9a2c316bc10abc467058ce919b116aea80ee43aa2fececa75f3895934b35040f  ../../training/quality/refresh/periods/collect.py
+71d0e017fb87eae5991b882b76fecde478f2f6b5cac95509499d7cd3b2ff1e7a  ../../training/quality/refresh/periods/review.py
+b1f24523678c5e053c54f89466ec473b1068163ffd23e8f85019bdd61db87bbc  ../../training/quality/refresh/decisions/collect.py
+e18596bc754a3539718e45968d1385787ae088d94fcb8b93819f8413d7188b7c  ../../training/quality/refresh/decisions/review.py

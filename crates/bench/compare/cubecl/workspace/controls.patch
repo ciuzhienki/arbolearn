@@ -1,0 +1,431 @@
+--- a/bench/compare/training/control.py
++++ b/bench/compare/training/control.py
+@@ -1,4 +1,4 @@
+-"""Orchestrate control workers, alternate measurements, and evaluate paired runs."""
++"""Orchestrate control workers, alternate measurements and evaluate paired runs."""
+ 
+ import json
+ import math
+@@ -31,7 +31,6 @@
+ )
+ from control_failure import validate_quality
+ from control_options import gate_tests, measurement_settings, options
+-from control_profiling import pinned_core, report_core, worker_memory
+ from control_results import (
+     Repeats,
+     check_policy_difference,
+@@ -51,13 +50,15 @@
+ 
+ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "device" / "bench"))
+ 
+-from _isolated import accelerator, cuda_libs, gpu_mib, sm_clock
++from _isolated import accelerator, cuda_libs, gpu_mib, process_memory, sm_clock
+ from _regression.paired import apply_holm, compare_blocks, summarize
+ 
+ 
+ def memory(worker, cuda):
+-    memory = worker_memory(worker, call)
+-    return memory | {"gpu_resident_mib": gpu_mib(worker.pid) if cuda else None}
++    return {
++        **process_memory(worker.pid),
++        "gpu_resident_mib": gpu_mib(worker.pid) if cuda else None,
++    }
+ 
+ 
+ def measure_block(
+@@ -69,8 +70,6 @@
+     Runnable time overlaps across threads. Keep it alongside raw timings.
+     """
+     request = {operation: count}
+-    pinned = details is not None and condition is not None and clock is None
+-    core = pinned_core(worker) if pinned else None
+     if details is not None:
+         start = scheduling(worker)
+     if clock is not None and condition is not None:
+@@ -83,8 +82,6 @@
+         condition["sm_mhz_after"] = clock()
+     if details is not None:
+         details.append(time_by_thread(start, scheduling(worker)))
+-    if core is not None:
+-        condition["pinned_cpu"] = report_core(core, pinned_core(worker))
+     return record
+ 
+ 
+@@ -109,7 +106,8 @@
+ 
+ def measure(workers, problem, operation, args, *, reverse, training=None):
+     times = {name: [] for name in workers}
+-    # Keep separate repeat checks even when a completed fit warms the device immediately before a short inference block.
++    # Keep separate repeat checks even when a completed fit warms the
++    # device immediately before a short inference block.
+     repeats = training if training is not None and operation == "train" else {}
+     final = {}
+     gaps = []
+@@ -117,7 +115,8 @@
+     threads = {}
+     profile = {}
+     clock = getattr(args, "clock", None)
+-    # The common worker supplies only the extra warmup calls. Each measured worker still compiles and warms its own calls.
++    # The common worker supplies only the extra untimed work. Each
++    # measured worker still compiles and warms its own calls.
+     provider = None
+     if args.warmup_source != "self":
+         if len(workers) != 2 or "rust" not in workers:
+@@ -177,7 +176,8 @@
+                 )
+             )
+     if args.diagnostics:
+-        # These cover the whole worker interval (including JSON and predictions), not just the per-fit GPU range isolated with Nsight.
++        # These cover the whole worker interval (including JSON and predictions),
++        # not just the per-fit GPU range isolated with Nsight.
+         profile["workers"] = {
+             name: time_by_thread(threads[name], scheduling(w))
+             for name, w in workers.items()
+@@ -206,7 +206,9 @@
+ 
+ 
+ def score(worker, result, peer, problem, operation="train"):
+-    # The same evaluator scores both peers. Scoring one phase must not change the heap, cache or high-water mark of only one participant before the next phase.
++    # The same evaluator scores both peers. Scoring one phase must not
++    # change the heap, cache or high-water mark of only one participant
++    # before the next phase.
+     result["policy_difference"] = call(
+         worker,
+         {"compare": [result[peer]["values"], result["rust"]["values"]]},
+@@ -225,7 +227,8 @@
+ 
+ 
+ def rust_command(program, spec, environment):
+-    # Keep the command name and JSON layout independent of the build path.
++    # Keep the visible command name and JSON layout independent of the
++    # path length of the build under test.
+     return process(
+         ["q_control", json.dumps(spec, sort_keys=True), "--serve"],
+         executable=program.resolve(),
+@@ -234,7 +237,8 @@
+ 
+ 
+ def observe(workers, problem, args, reverse):
+-    # Measure the requested first use before another workload can warm up its kernels. Both evaluation and training start at the initial model.
++    # Measure the requested first use before another workload can warm up
++    # its kernels. Both evaluation and training start at the initial model.
+     operations = (
+         ("train", "infer") if args.first_operation == "train" else ("infer", "train")
+     )
+@@ -332,8 +336,6 @@
+             if args.gate and args.json:
+                 args.gate_replay = result
+     check_build(result, "gpu" if args.cuda else "cpu", args.gate and name != "jax")
+-    if result.get("host_memory") is True:
+-        worker.host_memory = True
+     return result
+ 
+ 
+@@ -358,7 +360,7 @@
+ 
+ 
+ def isolated_pairs(spec, args, peer, order):
+-    """No worker, allocator, CUDA context, or helper thread outlives its turn."""
++    """No worker, allocator, CUDA context or helper thread outlives its turn."""
+     pairs = []
+     replay = None
+     prepare = getattr(args, "prepare_worker", None)
+@@ -388,7 +390,8 @@
+                 dest.update(row)
+         pairs.append(pair_result(args, peer, records["rust"], records[peer], sample))
+ 
+-    # Use the identical Rust evaluator for both peers, only after every timed process has exited. This also works with older --serve binaries.
++    # Use the identical Rust evaluator for both peers, only after every
++    # timed process has exited. This also works with older --serve binaries.
+     with command("rust", spec, args) as judge:
+         current = header(judge, "rust", spec, args)
+         validate_reference(replay, current, args.engine, args.inference)
+@@ -411,7 +414,9 @@
+ 
+ 
+ def evaluate(output, args, comparisons):
+-    # A single worker pair reports within-process variation. Its blocks cannot establish a cross-build regression. Count seeds, never process starts, as independent observations of policy return.
++    # A single worker pair reports within-process variation. Its blocks
++    # cannot establish a cross-build regression. Count seeds, never
++    # process starts, as independent observations of policy return.
+     policy = policy_summary(output["results"].values(), output["peer"])
+     output["policy"] = policy
+     selected = {}
+--- a/bench/compare/training/control_jax.py
++++ b/bench/compare/training/control_jax.py
+@@ -11,7 +11,7 @@
+ import numpy as np
+ from control_config import configure_jax, group_controls, resident_input, supports_pause
+ from control_groups import check_residency, deferred_losses, split_groups
+-from control_profiling import allocator_snapshot, host_profile, profiler, self_memory
++from control_profiling import host_profile, profiler
+ 
+ 
+ def network(weights, inputs):
+@@ -150,7 +150,8 @@
+     if width is not None and width != spec["steps"]:
+ 
+         def owned_start(weights):
+-            # start repeats the input weights and zeros. Materialize each leaf once per timed fit so even the first scan can consume it.
++            # start repeats the input weights and zeros. Materialize each
++            # leaf once per timed fit so even the first scan can consume it.
+             return jax.tree.map(jnp.copy, start(weights))
+ 
+         def advance(state, rows):
+@@ -173,7 +174,8 @@
+                         raise ValueError("non-finite training loss")
+                 losses.append(values)
+             if defer:
+-                # Fetch the separate outputs together. Stack only on the host in fit_function and keep the optimizer on device.
++                # Fetch the separate outputs together. Stack only on the
++                # host in fit_function and keep the optimizer on device.
+                 losses = jax.device_get(losses)
+                 jax.block_until_ready(state)
+                 if not all(np.isfinite(host).all() for host in losses):
+@@ -184,7 +186,8 @@
+         compiled = jax.jit(step)
+ 
+         def train(weights, batches):
+-            # A compiled *update* at each host call. Match Burn's per-step completion and host loss read, even at the tail.
++            # A compiled *update* at each host call. Match Burn's
++            # per-step completion and host loss read, even at the tail.
+             state = initialize(weights)
+             losses = []
+             for batch in batches:
+@@ -199,7 +202,9 @@
+ 
+         @jax.jit
+         def train(weights, batches):
+-            # Like a recorded graph, this specializes on each live row count and the target refresh schedule. Inputs stay dynamic. No transfer or host barrier separates the compiled updates.
++            # Like a recorded graph, this specializes on each live row count
++            # and the target refresh schedule. Inputs stay dynamic. No
++            # transfer or host barrier separates the compiled updates.
+             state = start(weights)
+             losses = []
+             for i, batch in enumerate(batches, start=1):
+@@ -210,7 +215,8 @@
+ 
+         @jax.jit
+         def train(weights, batches):
+-            # A single group has no pause. Compile initialization with the scan and return all state, as in a complete fit.
++            # A single group has no pause. Compile initialization with the
++            # scan and return all state, just as for an ungrouped fit.
+             rows = batches[0] if width else batches
+             return jax.lax.scan(step, start(weights), rows, unroll=unroll)
+ 
+@@ -229,7 +235,8 @@
+ 
+ 
+ def packed_trainer(train, weights):
+-    # Match the CUDA schedule's one upload and three downloads. Split input parameters and concatenate each output model inside the JIT.
++    # Match the CUDA schedule's one upload and three downloads. Split
++    # input parameters and concatenate each output model inside the JIT.
+     (inputs, hidden), actions = weights[0].shape, weights[-1].size
+ 
+     @jax.jit
+@@ -331,7 +338,8 @@
+         discount = column("discount", np.float32)
+         compact = record.get("jax_compact", False)
+         if by_step:
+-            # Different shapes are permitted at this boundary. The warmup runs the entire replay, including every encountered shape.
++            # Different shapes are permitted at this boundary. The warmup
++            # runs the entire replay, including every encountered shape.
+             def step(i):
+                 s = slice(i, i + 1)
+                 fields = successors(
+@@ -390,7 +398,6 @@
+         {
+             "setup_ns": time.perf_counter_ns() - start,
+             "jax": jax.__version__,
+-            "host_memory": sys.platform.startswith("linux"),
+             "jax_controls": record.get("jax_controls", False),
+             "defer_losses": record["problem"]["spec"].get("defer_losses", False),
+             "backend": jax.default_backend(),
+@@ -425,11 +432,17 @@
+             emit({"online": flatten(online), "target": flatten(target)})
+             del state, online, target, _
+             continue
+-        if request == "host_memory":
+-            emit(self_memory())
+-            continue
+         if request == "memory":
+-            emit({"allocator": allocator_snapshot(jax.devices()[0].memory_stats())})
++            stats = jax.devices()[0].memory_stats()
++            keys = (
++                "bytes_in_use",
++                "peak_bytes_in_use",
++                "pool_bytes",
++                "peak_pool_bytes",
++                "num_allocs",
++            )
++            snapshot = {k: stats[k] for k in keys if k in stats} if stats else None
++            emit({"allocator": snapshot})
+             continue
+         ((operation, count),) = request.items()
+         stop = sample = None
+--- a/bench/compare/training/control_profiling.py
++++ b/bench/compare/training/control_profiling.py
+@@ -1,95 +1,9 @@
+ """Sample Linux scheduling and delimit optional CUDA or host profiler ranges."""
+ 
+ import ctypes
+-import math
+ import os
+-import sys
+ from dataclasses import dataclass, field
+ from pathlib import Path
+-
+-
+-@dataclass(frozen=True)
+-class CoreSample:
+-    cpu: int
+-    khz: int | None
+-    siblings: dict[int, tuple[int, ...]] | None
+-
+-
+-def sibling_ticks(cpu, folder):
+-    """Keep guest time out of the sum because Linux counts it in user time."""
+-    try:
+-        value = (folder / "topology/thread_siblings_list").read_text()
+-        peers = set()
+-        for spec in value.strip().split(","):
+-            left, _, right = spec.partition("-")
+-            peers.update(range(int(left), int(right or left) + 1))
+-        peers.remove(cpu)
+-        if not peers:
+-            return {}
+-        ticks = {}
+-        with Path("/proc/stat").open() as data:
+-            for line in data:
+-                key, *values = line.split()
+-                if (
+-                    key.startswith("cpu")
+-                    and key[3:].isdigit()
+-                    and int(key[3:]) in peers
+-                ):
+-                    counts = tuple(map(int, values[:8]))
+-                    if len(counts) != 8 or min(counts) < 0:
+-                        return None
+-                    ticks[int(key[3:])] = counts
+-        return ticks if ticks.keys() == peers else None
+-    except (KeyError, OSError, ValueError):
+-        return None
+-
+-
+-def pinned_core(worker):
+-    """Describe a single Linux CPU. A process mask with several CPUs is ambiguous."""
+-    pid = getattr(worker, "pid", None)
+-    if sys.platform != "linux" or type(pid) is not int or pid <= 0:
+-        return None
+-    try:
+-        (cpu,) = os.sched_getaffinity(pid)
+-    except (AttributeError, OSError, ValueError):
+-        return None
+-    folder = Path(f"/sys/devices/system/cpu/cpu{cpu}")
+-    try:
+-        value = int((folder / "cpufreq/scaling_cur_freq").read_text())
+-        khz = value if value > 0 else None
+-    except (OSError, ValueError):
+-        khz = None
+-    return CoreSample(cpu, khz, sibling_ticks(cpu, folder))
+-
+-
+-def report_core(start, end):
+-    """A tick delta brackets the request. Never assign zero load to missing intervals."""
+-    if end is None or start.cpu != end.cpu:
+-        return None
+-    sample = {
+-        "cpu": start.cpu,
+-        "before_khz": start.khz,
+-        "after_khz": end.khz,
+-        "siblings": None,
+-    }
+-    a, b = start.siblings, end.siblings
+-    if a is None or b is None or a.keys() != b.keys():
+-        return sample
+-    peers = []
+-    for cpu in sorted(a):
+-        ticks = [y - x for x, y in zip(a[cpu], b[cpu], strict=True)]
+-        total = sum(ticks)
+-        active = total - ticks[3] - ticks[4]
+-        measured = total > 0 and min(ticks) >= 0
+-        peers.append(
+-            {
+-                "cpu": cpu,
+-                "active": active if measured else None,
+-                "total": total if measured else None,
+-            }
+-        )
+-    sample["siblings"] = peers
+-    return sample
+ 
+ 
+ @dataclass(frozen=True)
+@@ -105,9 +19,9 @@
+ 
+ 
+ def placement(task, *, include_state=False):
+-    """Read the Linux task generation, last CPU, and optional state in one scan."""
++    """Read the Linux task generation, last CPU and optional state in one scan."""
+     try:
+-        # Field 2 (comm) can contain whitespace, newlines, and closing parentheses.
++        # Field 2 (comm) can contain whitespace, newlines and closing parens.
+         # The tokens after the final ')' start at field 3 (state).
+         _, end, rest = (task / "stat").read_bytes().rpartition(b")")
+         fields = rest.split()
+@@ -172,7 +86,8 @@
+                     "cpu_ms": cpu / 1e6,
+                     "runnable_ms": queued / 1e6,
+                     "slices": slices,
+-                    # Endpoints alone cannot establish how much time was spent on a CPU or rule out migration between them.
++                    # Endpoints alone cannot establish how much time was
++                    # spent on a CPU or rule out migration between them.
+                     "last_cpu_before": old.processor,
+                     "last_cpu_after": new.processor,
+                 }
+@@ -232,45 +147,3 @@
+     start(path)
+     sample(0)
+     return stop, sample
+-
+-
+-def allocator_snapshot(stats):
+-    keys = (
+-        "bytes_in_use",
+-        "peak_bytes_in_use",
+-        "pool_bytes",
+-        "peak_pool_bytes",
+-        "num_allocs",
+-    )
+-    return {k: stats[k] for k in keys if k in stats} if stats else None
+-
+-
+-def self_memory():
+-    """Only expose the same four numeric counters as the external sampler."""
+-    sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "device" / "bench"))
+-    try:
+-        from _isolated import process_memory
+-    finally:
+-        sys.path.pop(0)
+-    return process_memory("self")
+-
+-
+-def worker_memory(worker, query):
+-    """Use the worker's own counters if the parent cannot read its process files."""
+-    from _isolated import process_memory
+-
+-    external = process_memory(worker.pid)
+-    if (
+-        getattr(worker, "host_memory", False) is not True
+-        or None not in external.values()
+-    ):
+-        return external
+-    own = query(worker, "host_memory")
+-    if not isinstance(own, dict) or own.keys() != external.keys():
+-        raise ValueError("unexpected host memory fields")
+-    for value in own.values():
+-        if value is not None and (
+-            type(value) not in (int, float) or not math.isfinite(value) or value < 0
+-        ):
+-            raise ValueError("invalid host memory counter")
+-    return {k: v if v is not None else own[k] for k, v in external.items()}

@@ -1,0 +1,162 @@
+diff --git a/crates/device/src/planner/decisions.rs b/crates/device/src/planner/decisions.rs
+index f12f154..fa744ff 100644
+--- a/crates/device/src/planner/decisions.rs
++++ b/crates/device/src/planner/decisions.rs
+@@ -4,9 +4,7 @@ use arbolearn::root::Rule;
+ mod report;
+ pub(super) use report::Report;
+ 
+-// The planner borrows the layout, leaving both the tree precision and the
+-// choice of CPU or CUDA inside its search function. A whole mask is checked
+-// per dispatch so wide action sets do not pay an indirect call per slot.
++// The planner borrows the layout. Its search function selects precision and CPU or CUDA. Check the whole mask in one call to avoid an indirect call per slot.
+ pub(super) trait Topology: Sync {
+     fn actions(&self) -> usize;
+     fn players(&self) -> usize;
+@@ -14,6 +12,7 @@ pub(super) trait Topology: Sync {
+     fn append_prior(&self, root: &Root, dst: &mut Vec<f64>);
+     fn actor(&self, state: usize) -> Option<usize>;
+     fn accepts(&self, state: usize, slots: &[usize]) -> bool;
++    fn has_more_actions(&self, state: usize, count: usize) -> bool;
+ }
+ 
+ impl<F: Precision> Topology for PackedTable<F> {
+@@ -39,6 +38,10 @@ impl<F: Precision> Topology for PackedTable<F> {
+         }
+         Some(*self.index.get(start)? as usize)
+     }
++    fn has_more_actions(&self, state: usize, count: usize) -> bool {
++        // Zero prior is legal. Only a negative weight marks a missing slot.
++        self.priors(state).filter(|&w| w >= 0.).nth(count).is_some()
++    }
+     fn accepts(&self, state: usize, slots: &[usize]) -> bool {
+         self.actor(state).is_some()
+             && slots.iter().all(|&a| {
+@@ -128,8 +131,11 @@ impl Decisions {
+             .map_err(|_| Error::Root { row })?;
+         Self::validate_slots(table, row, state, observation)?;
+         let mut root = Root::new(state);
+-        if observation.actions.len() < table.actions() {
+-            let mut blocked = vec![true; table.actions()];
++        // The observation is a set of legal slots. When it covers all of them, the packed row already supplies the exact mask in slot order.
++        let width = table.actions();
++        let count = observation.actions.len();
++        if count < width && table.has_more_actions(state, count) {
++            let mut blocked = vec![true; width];
+             for &a in &observation.actions {
+                 *blocked.get_mut(a).ok_or(Error::Root { row })? = false;
+             }
+@@ -222,8 +228,7 @@ impl Decisions {
+         })
+     }
+ 
+-    // Count the final support lazily. A visited slot can have zero probability
+-    // precisely because the exploration share underflowed.
++    // Count the final support lazily. A visited slot can have zero probability when its exploration share rounds to zero.
+     pub(super) fn validate_sampling(
+         &self,
+         widths: impl Iterator<Item = usize>,
+@@ -286,6 +291,103 @@ impl Decisions {
+     }
+ }
+ 
++#[cfg(test)]
++#[test]
++fn sparse_menus_keep_the_same_candidates_draws_and_predictions() {
++    use crate::{Edge, State, plan::Plan, table::cpu::Cpu};
++
++    fn check<F: Cpu>(table: &PackedTable<F>) {
++        let mut slots: Vec<_> = (0..table.actions())
++            .filter(|&a| !matches!(a, 1 | 6))
++            .collect();
++        slots.reverse();
++        let full = Discrete::new(0, slots);
++        for gumbel_scale in [0., f64::EPSILON, 0.875] {
++            let config = Config {
++                budget: 37,
++                max_depth: Some(3),
++                gumbel_scale,
++                ..Config::default()
++            };
++            let options = Decisions {
++                config,
++                target: Target::Improved,
++                play: Play::Recommended,
++            };
++            let mut roots = Vec::new();
++            for row in 0..4 {
++                let rng = Rng::new(99 + row as u64);
++                let root = options.root(table, row, 0, &full, &rng).unwrap();
++                assert!(root.exclude.is_empty());
++                assert_eq!(
++                    root.seed,
++                    (gumbel_scale > 0.).then(|| rng.clone().next_u64() ^ config.seed)
++                );
++                roots.push(root);
++            }
++
++            // The previous planner excluded every slot absent from the observation.
++            let mut old = roots.clone();
++            for r in &mut old {
++                r.exclude = vec![1, 6];
++            }
++            let direct = Plan::new(table, &roots, config).unwrap();
++            let masked = Plan::new(table, &old, config).unwrap();
++            assert_eq!(direct.params, masked.params);
++            let (shared, prior) = masked.reals.split_at(direct.reals.len());
++            let bits = |v: &f64| v.to_bits();
++            assert!(shared.iter().map(bits).eq(direct.reals.iter().map(bits)));
++            assert!(
++                prior.iter().map(bits).eq(table
++                    .priors(0)
++                    .flat_map(|v| std::iter::repeat_n(v.to_bits(), roots.len())))
++            );
++            assert_eq!(
++                table.search(&roots, config).unwrap(),
++                table.search(&old, config).unwrap()
++            );
++
++            // Omitting even one legal zero must retain the caller's mask.
++            let mut strict = full.clone();
++            strict.actions.retain(|&a| a != 4);
++            let restricted = options.root(table, 2, 0, &strict, &Rng::new(101)).unwrap();
++            assert_eq!(restricted.exclude, [1, 4, 6]);
++            old[2] = restricted.clone();
++            roots[2] = restricted;
++            assert_eq!(
++                table.search(&roots, config).unwrap(),
++                table.search(&old, config).unwrap()
++            );
++        }
++    }
++
++    // A tie spans the shortlist boundary. One prior stands out only in double precision. A smaller positive weight survives both.
++    let state = State {
++        player: 0,
++        chance: false,
++        value: vec![0.5],
++        actions: (0..40)
++            .map(|a| {
++                (!matches!(a, 1 | 6)).then(|| Edge {
++                    child: 0,
++                    discount: 0.95,
++                    reward: vec![f64::from(a) / 40.],
++                    prior: match a {
++                        2 => -0.,
++                        4 => 0.,
++                        31 => 1. + f64::EPSILON,
++                        39 => 2f64.powi(-130),
++                        _ => 1.,
++                    },
++                })
++            })
++            .collect(),
++    };
++    let table = Table::new(&[state]).unwrap();
++    check(&table);
++    check(&table.to_f32().unwrap().with_compensated_backups());
++}
++
+ #[cfg(test)]
+ #[test]
+ fn quantiles_commit_the_actual_number_of_words_only_on_batch_success() {

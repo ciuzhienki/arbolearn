@@ -1,0 +1,226 @@
+diff --git a/src/root/_posterior.rs b/src/root/_posterior.rs
+--- a/src/root/_posterior.rs
++++ b/src/root/_posterior.rs
+@@ -3,6 +3,8 @@
+ use super::{_visits::rank, Rng, VisitSampler};
+ use std::ops::RangeInclusive;
+ 
++mod guide;
++use guide::Guide;
+ #[cfg(test)]
+ mod tests;
+ 
+@@ -88,10 +90,29 @@
+         let mut counts = Vec::new();
+ 
+         // Draw each list's final ticket first. Its label is independent of all earlier tickets. Every list can skip repeats of these labels.
+-        for _ in 0..draws {
+-            let terminal = prior.select(pick(prior.total()))?;
+-            stops.push(Stop { terminal, end: 0 });
+-        }
++        // A fixed table pays for itself on long batches. Keep the tree for
++        // sparse calls and for all later edits to the pool. Enumerating
++        // every Fenwick count visits fewer than two nodes per slot on average.
++        let mut seen = if prior.len() >= 16 && draws / 2 >= prior.len() {
++            let mut ends = Vec::with_capacity(prior.len());
++            let mut sum = 0;
++            for i in 0..prior.len() {
++                sum += u128::from(prior.count(i)?);
++                ends.push(sum);
++            }
++            let guide = Guide::new(&ends);
++            for _ in 0..draws {
++                let terminal = guide.select(&ends, pick(prior.total()))?;
++                stops.push(Stop { terminal, end: 0 });
++            }
++            vec![false; prior.len()]
++        } else {
++            for _ in 0..draws {
++                let terminal = prior.select(pick(prior.total()))?;
++                stops.push(Stop { terminal, end: 0 });
++            }
++            Vec::new()
++        };
+         let stop = prior.total() * u128::from(lo);
+         let width = u128::from(hi - lo);
+         let initial;
+@@ -102,6 +123,11 @@
+                 counts: &mut counts,
+             };
+             for list in &stops {
++                if let Some(flag) = seen.get_mut(list.terminal)
++                    && std::mem::replace(flag, true)
++                {
++                    continue;
++                }
+                 pool.remove(list.terminal)?;
+             }
+             initial = pool.slots.len();
+@@ -140,6 +166,10 @@
+     /// Use new random words, for example by continuing the same `rng`.
+     /// Returns original slot indices in draw order. Repeated winners are possible. A missing, extra, or out-of-range reply returns `None`
+     /// without drawing further random words.
++    ///
++    /// After validation, resolution takes `O(d + k)` expected work and
++    /// `O(d + k)` space for `d` distinct requests and `k` draws, including
++    /// integer rank retries under independent uniform random words.
+     pub fn finish(self, multipliers: &[u64], rng: &mut Rng) -> Option<Vec<usize>> {
+         self.resolve(multipliers, |n| rank(n, rng))
+     }
+@@ -155,18 +185,15 @@
+             return None;
+         }
+ 
+-        let mut prefix = Prefix {
+-            accepted: Vec::with_capacity(self.slots.len()),
+-            total: self.upper,
+-        };
++        let mut prefix = Prefix::new(&self, multipliers);
+         let mut replies = self.slots.iter().zip(self.counts).zip(multipliers);
+         for ((_, p), &m) in replies.by_ref().take(self.initial) {
+-            prefix.add(p, m, self.lo, self.hi);
++            prefix.add(p, m, self.hi);
+         }
+         let mut out = Vec::with_capacity(self.stops.len());
+         for list in self.stops {
+             let mut winner = None;
+-            while prefix.accepted.len() < list.end {
++            while prefix.seen < list.end {
+                 let ((&i, p), &m) = replies.next()?;
+                 if winner.is_none() {
+                     winner = prefix.hidden(&self.slots, &mut pick).or_else(|| {
+@@ -174,7 +201,7 @@
+                     });
+                 }
+                 // Even after a win, later draws skip these discoveries.
+-                prefix.add(p, m, self.lo, self.hi);
++                prefix.add(p, m, self.hi);
+             }
+             out.push(
+                 winner
+@@ -216,19 +243,47 @@
+ // Integrate the rejected ones. The total left is exactly the visible mass plus the mass of all hidden successes, always at least P * L.
+ struct Prefix {
+     accepted: Vec<u128>,
++    guide: Option<Guide>,
++    seen: usize,
+     total: u128,
+ }
+ 
+ impl Prefix {
+-    fn add(&mut self, count: u64, m: u64, lo: u64, hi: u64) {
++    fn new(request: &Posterior, multipliers: &[u64]) -> Self {
++        // Every valid request has at least one terminal. At most one hidden
++        // winner needs inversion per list. Build a guide only if the binary
++        // search budget exceeds a linear pass by a constant factor.
++        let mut sum = 0;
++        let accepted = request
++            .counts
++            .iter()
++            .zip(multipliers)
++            .map(|(&p, &m)| {
++                sum += u128::from(p) * u128::from(m - request.lo);
++                sum
++            })
++            .collect::<Vec<_>>();
++        let d = accepted.len();
++        let guide = (sum > 0
++            && d >= 16
++            && request.stops.len().saturating_mul(1 + d.ilog2() as usize) > 8 * d)
++            .then(|| Guide::new(&accepted));
++        Self {
++            accepted,
++            guide,
++            seen: 0,
++            total: request.upper,
++        }
++    }
++
++    fn add(&mut self, count: u64, m: u64, hi: u64) {
+         let p = u128::from(count);
+         self.total -= p * u128::from(hi - m);
+-        let earlier = self.accepted.last().copied().unwrap_or(0);
+-        self.accepted.push(earlier + p * u128::from(m - lo));
++        self.seen += 1;
+     }
+ 
+     fn hidden(&self, slots: &[usize], pick: &mut impl FnMut(u128) -> u128) -> Option<usize> {
+-        let mass = *self.accepted.last()?;
++        let mass = *self.accepted.get(self.seen.checked_sub(1)?)?;
+         if mass == 0 {
+             return None;
+         }
+@@ -236,8 +291,17 @@
+         if digit >= mass {
+             return None;
+         }
+-        slots
+-            .get(self.accepted.partition_point(|&end| end <= digit))
+-            .copied()
+-    }
+-}
++        // The digit lies in this prefix, so the complete table gives the
++        // same slot. Before the hit test the digit is uniform on a range
++        // covering even the final accepted mass. Each bucket is therefore
++        // hit with probability at most h / final_mass, even as seen changes.
++        let i = match &self.guide {
++            Some(table) => table.select(&self.accepted, digit)?,
++            None => self
++                .accepted
++                .get(..self.seen)?
++                .partition_point(|&end| end <= digit),
++        };
++        slots.get(i).copied()
++    }
++}
+diff --git a/src/root/_posterior/guide.rs b/src/root/_posterior/guide.rs
+new file mode 100644
+--- /dev/null
++++ b/src/root/_posterior/guide.rs
+@@ -0,0 +1,46 @@
++//! A static inverse CDF for a batch of integer draws.
++
++pub(super) struct Guide {
++    shift: u32,
++    starts: Vec<usize>,
++}
++
++impl Guide {
++    // Put a bucket boundary at every multiple of h = 2^shift. Use up
++    // to twice as many buckets as slots. When h > 1, h * n < 2 * mass.
++    pub(super) fn new(ends: &[u128]) -> Self {
++        let mass = ends.last().copied().unwrap_or(0);
++        let bits = 128 - mass.saturating_sub(1).leading_zeros();
++        // Even a singleton spanning the full word needs a shift below 128.
++        let log = (ends.len().max(2) - 1).ilog2() + 1;
++        let shift = bits.saturating_sub(log);
++        let size = |end: u128| match end {
++            0 => 0,
++            _ => ((end - 1) >> shift) as usize + 1,
++        };
++        let mut starts = Vec::with_capacity(size(mass) + 1);
++        for (i, &end) in ends.iter().enumerate() {
++            // Each boundary strictly below this end now has an owner.
++            starts.resize(size(end), i);
++        }
++        starts.push(ends.len());
++        Self { shift, starts }
++    }
++
++    // Search at most the slots between two consecutive guide entries.
++    // A plateau can be long, so bound the worst case by binary search.
++    pub(super) fn select(&self, ends: &[u128], rank: u128) -> Option<usize> {
++        if rank >= *ends.last()? {
++            return None;
++        }
++        let bucket = (rank >> self.shift) as usize;
++        let first = *self.starts.get(bucket)?;
++        if rank < *ends.get(first)? {
++            return Some(first);
++        }
++        // The next guide entry can itself be the answer.
++        let last = *self.starts.get(bucket + 1)?;
++        let inner = ends.get(first + 1..last)?;
++        Some(first + 1 + inner.partition_point(|&end| end <= rank))
++    }
++}

@@ -1,0 +1,150 @@
+--- a/src/sampled/_tree/_plan.rs
++++ b/src/sampled/_tree/_plan.rs
+@@ -50 +50 @@
+-            sums: (halving.is_some() || config.schedule.initial_rounds > 1).then(Default::default),
++            sums: halving.is_some().then(Default::default),
+--- a/examples/budget/regressions/adaptive.txt
++++ b/examples/budget/regressions/adaptive.txt
+@@ -36 +36 @@
+-Lake 570164 units-large=0>1
++Lake 570164 units-large=2>1
+@@ -202 +201,0 @@
+-Contracts 570009 uct-local=3>2 task-local=3>2 units-small=3>2
+@@ -204,0 +204 @@
++Contracts 570016 units-small=0>6
+@@ -212 +211,0 @@
+-Contracts 570030 units-small=6>4
+@@ -224 +223 @@
+-Contracts 570061 full=4>1
++Contracts 570061 full=4>1 uct-local=6>0 task-local=6>0 uct-pooled=6>0 task-pooled=6>0 units-small=6>4
+@@ -228 +227 @@
+-Contracts 570072 uct-local=6>1 task-local=6>1 uct-pooled=6>2 task-pooled=6>2 units-small=6>1
++Contracts 570072 uct-local=6>1 task-local=6>1 uct-pooled=6>2 task-pooled=6>2
+@@ -235 +233,0 @@
+-Contracts 570089 uct-pooled=5>4 task-pooled=5>4
+@@ -255 +253 @@
+-Contracts 570135 guard-miss units-small=6>0
++Contracts 570135 guard-miss
+@@ -263 +261 @@
+-Contracts 570170 units-small=6>1
++Contracts 570170 uct-pooled=6>7 task-pooled=6>7 units-small=6>1
+@@ -284 +281,0 @@
+-Contracts 570224 units-small=3>2
+@@ -292,2 +289 @@
+-Contracts 570242 uct-local=4>2 task-local=4>2 uct-pooled=4>2 task-pooled=4>2 units-small=4>2
+-Contracts 570244 uct-local=1>0 task-local=1>0 units-small=1>0
++Contracts 570242 uct-local=4>2 task-local=4>2 uct-pooled=4>2 task-pooled=4>2
+@@ -302 +297,0 @@
+-Contracts 580007 uct-local=2>0 task-local=2>0 units-small=2>0
+@@ -328,0 +324 @@
++Contracts 580087 uct-local=1>7 task-local=1>7
+@@ -355 +350,0 @@
+-Contracts 580152 units-small=6>2
+@@ -360 +355 @@
+-Contracts 580167 uct-local=0>6 task-local=0>6 uct-pooled=0>6 task-pooled=0>6 units-large=0>6
++Contracts 580167 uct-local=0>6 task-local=0>6 uct-pooled=0>6 task-pooled=0>6 units-small=0>6 units-large=0>6
+@@ -375,2 +370,2 @@
+-Contracts 580204 guard-miss uct-local=5>0 task-local=5>0 uct-pooled=5>0 task-pooled=5>0 units-small=5>0
+-Contracts 580206 uct-local=7>1 task-local=7>1 units-small=7>0 units-large=7>1
++Contracts 580204 guard-miss uct-local=5>0 task-local=5>0 uct-pooled=5>0 task-pooled=5>0
++Contracts 580206 uct-local=7>1 task-local=7>1 units-small=7>1 units-large=7>1
+@@ -382 +377 @@
+-Contracts 580220 units-small=7>3
++Contracts 580220 units-small=7>4
+@@ -388 +383 @@
+-Contracts 580233 uct-pooled=3>0 task-pooled=3>0 units-small=3>0
++Contracts 580233 units-small=3>0
+@@ -391,0 +387 @@
++Contracts 580243 uct-local=0>1 task-local=0>1
+--- a/examples/budget/regressions/online.txt
++++ b/examples/budget/regressions/online.txt
+@@ -48 +48 @@
+-Lake 600576 600588:vs-local=3>0
++Lake 600576 600588:stream=3>0,vs-local=3>0
+@@ -126,2 +126,2 @@
+-Contracts 590032 590035:local=3>2,stream=3>2 590055:stream=1>2,vs-local=1>2 590061:vs-local=3>7
+-Contracts 590064 590072:local=4>1 590080:vs-local=1>3 590093:stream=7>6,vs-local=7>6
++Contracts 590032 590035:local=3>2,stream=3>2 590055:local=1>2,stream=1>2 590059:stream=3>7,vs-local=3>7 590061:local=7>5
++Contracts 590064 590072:local=4>1 590093:stream=7>6,vs-local=7>6
+@@ -130 +130 @@
+-Contracts 590192 590214:local=2>1,stream=2>1 590221:stream=5>7,vs-local=1>7 590223:local=1>0
++Contracts 590192 590214:local=2>1,stream=2>1 590221:local=5>7,stream=5>7
+@@ -132,2 +132,2 @@
+-Contracts 590256 590264:local=1>5 590273:local=4>5,stream=4>5 590283:local=7>5 590284:local=2>1 590287:stream=2>1,vs-local=2>1
+-Contracts 590288 590290:stream=4>1,vs-local=4>1 590295:local=7>4,stream=7>4 590298:local=3>2,stream=3>2 590299:local=7>2,stream=7>2 590314:local=7>4,stream=7>4
++Contracts 590256 590273:local=4>5,stream=4>5 590283:local=7>5 590287:stream=2>1,vs-local=2>1
++Contracts 590288 590295:local=7>4,stream=7>4 590298:local=3>2,stream=3>2 590299:local=7>2,stream=7>2 590302:local=1>4,stream=1>4 590314:local=7>4,stream=7>4
+@@ -136 +136 @@
+-Contracts 590416 590418:vs-local=3>7 590442:vs-local=7>1
++Contracts 590416 590442:vs-local=7>1
+@@ -142,8 +142,8 @@
+-Contracts 590640 590646:vs-local=1>2 590647:stream=2>4,vs-local=2>4 590649:vs-local=1>7 590654:local=6>4,stream=6>4 590657:local=3>1,stream=3>1 590671:local=0>3,stream=0>3
+-Contracts 590672 590691:local=5>0 590700:stream=4>2,vs-local=4>2 590702:local=5>3
+-Contracts 590704 590721:vs-local=1>4 590722:local=3>2 590731:local=5>1,stream=5>1
+-Contracts 590736 590758:vs-local=3>7 590763:stream=7>2,vs-local=7>2
+-Contracts 590768 590771:vs-local=6>2 590781:local=0>1,stream=0>1 590790:vs-local=0>5
+-Contracts 590800 590811:vs-local=2>1
+-Contracts 590832 590839:stream=0>4,vs-local=0>4 590845:local=5>1
+-Contracts 590864 590866:local=6>2,stream=6>2 590884:local=5>1,stream=5>1 590889:local=2>0
++Contracts 590640 590647:stream=2>4,vs-local=2>4 590654:local=6>4,stream=6>4 590657:local=3>1,stream=3>1 590671:local=0>3,stream=0>3
++Contracts 590672 590700:stream=4>2,vs-local=4>2 590702:local=5>3
++Contracts 590704 590721:vs-local=1>4
++Contracts 590736 590763:stream=7>2,vs-local=7>2
++Contracts 590768 590781:local=0>1,stream=0>1
++Contracts 590800 590811:vs-local=2>1 590814:stream=3>4,vs-local=3>4 590825:local=3>4,stream=3>4
++Contracts 590832 590845:local=5>1
++Contracts 590864 590866:local=6>2,stream=6>2 590884:local=5>1,stream=5>1
+@@ -152 +152 @@
+-Contracts 590960 590977:vs-local=4>5 590981:local=5>2 590984:local=0>6,stream=0>6
++Contracts 590960 590977:vs-local=4>5 590981:local=5>3 590984:local=0>6,stream=0>6
+@@ -154,9 +154,10 @@
+-Contracts 600000 600002:local=2>1,stream=2>1 600019:local=0>2,stream=0>2 600025:vs-local=7>1
+-Contracts 600032 600035:local=3>0,stream=3>0 600061:stream=7>4,vs-local=7>4
+-Contracts 600064 600076:local=0>6,stream=0>6 600086:local=1>7
+-Contracts 600096 600100:vs-local=4>1 600110:vs-local=3>4
+-Contracts 600128 600141:vs-local=4>0 600144:stream=7>1,vs-local=7>1 600157:local=4>1 600159:local=5>2,stream=5>2
+-Contracts 600160 600181:vs-local=2>7 600184:vs-local=2>5
+-Contracts 600192 600193:stream=4>3,vs-local=4>3 600195:local=1>0,stream=1>0 600199:stream=7>2,vs-local=7>2 600205:local=2>6,stream=2>1 600206:local=7>2,stream=7>2
+-Contracts 600256 600267:stream=6>0,vs-local=6>0
+-Contracts 600288 600314:local=6>2 600315:local=2>4
++Contracts 600000 600002:local=2>1,stream=2>1 600019:local=0>2,stream=0>2 600023:local=5>7,stream=5>7 600025:local=7>6
++Contracts 600032 600035:stream=3>0,vs-local=3>0
++Contracts 600064 600086:local=1>7 600088:local=6>4 600092:local=3>6
++Contracts 600096 600100:vs-local=4>1 600105:local=3>4,stream=3>4 600124:local=2>7
++Contracts 600128 600141:vs-local=4>0 600144:stream=7>1,vs-local=7>1 600150:local=2>4,stream=2>4
++Contracts 600160 600184:vs-local=2>5
++Contracts 600192 600193:local=4>3,stream=4>3 600195:local=1>0,stream=1>0 600199:local=7>2,stream=7>2 600205:local=2>6,stream=2>1 600206:local=7>2,stream=7>2
++Contracts 600256 600267:stream=6>4,vs-local=6>4 600271:local=0>5
++Contracts 600288 600315:local=2>4
++Contracts 600320 600324:local=1>5,stream=1>5
+@@ -164,5 +165,5 @@
+-Contracts 600384 600384:local=7>2,stream=7>2 600385:local=4>0 600390:local=1>6,stream=1>6
+-Contracts 600416 600419:vs-local=7>6 600429:local=6>4
+-Contracts 600448 600453:local=6>4 600471:local=5>0
+-Contracts 600480 600482:local=6>4,stream=6>4 600491:local=6>2 600499:stream=6>4,vs-local=6>4 600504:vs-local=5>2 600511:vs-local=1>0
+-Contracts 600512 600517:local=4>3
++Contracts 600384 600385:local=4>0 600390:local=1>6,stream=1>6 600401:local=1>2
++Contracts 600416 600419:vs-local=7>6
++Contracts 600448 600471:local=5>0
++Contracts 600480 600499:stream=6>4,vs-local=6>4 600504:vs-local=5>2 600511:vs-local=1>0
++Contracts 600512 600525:local=5>7,stream=5>7
+@@ -170 +170,0 @@
+-Contracts 600576 600595:vs-local=2>3
+@@ -172,3 +172,3 @@
+-Contracts 600672 600695:stream=3>6,vs-local=3>6
+-Contracts 600704 600720:local=4>5,stream=4>5 600727:stream=6>0,vs-local=3>0
+-Contracts 600736 600736:local=7>1,stream=7>1 600745:local=0>7 600758:stream=1>7,vs-local=1>7 600762:stream=5>3,vs-local=5>3
++Contracts 600672 600688:stream=2>7,vs-local=2>7 600695:stream=3>6,vs-local=3>6
++Contracts 600704 600720:local=4>5,stream=4>5
++Contracts 600736 600736:local=7>1,stream=7>1 600745:local=0>7 600747:local=1>6,stream=1>6 600758:local=1>7,stream=1>7 600762:stream=5>3,vs-local=5>3
+@@ -176,5 +176,5 @@
+-Contracts 600800 600814:local=6>1,stream=6>1 600818:stream=2>4,vs-local=2>4 600820:local=5>0
+-Contracts 600832 600835:stream=7>4,vs-local=2>4 600836:local=5>3,stream=5>3
+-Contracts 600864 600866:vs-local=5>4
+-Contracts 600896 600900:local=0>1 600915:local=0>1 600919:local=1>4
+-Contracts 600928 600942:stream=6>2,vs-local=6>2 600952:local=7>4,stream=7>4
++Contracts 600800 600814:local=6>1,stream=6>1 600818:local=2>4,stream=2>4
++Contracts 600832 600836:local=5>3,stream=5>3
++Contracts 600864 600866:vs-local=5>4 600873:vs-local=2>7
++Contracts 600896 600900:local=0>1 600915:stream=7>1,vs-local=7>1 600919:local=1>4
++Contracts 600928 600942:stream=6>2,vs-local=6>2 600952:local=7>4,stream=7>4 600958:stream=2>1,vs-local=2>1

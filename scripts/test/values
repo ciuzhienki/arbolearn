@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Verify the two single-model comparisons with the public CPU task implementations.
+#
+# usage: test/values
+set -euo pipefail
+cd -P "$(dirname "$0")/../.."
+if [[ ${ARBOLEARN_REVIEW_TREE-} != "$PWD" ]]; then
+  exec python3 -BS scripts/measurements.py run \
+    --group q-single --group q-size \
+    -- scripts/test/values "$@"
+fi
+study=bench/compare/training/quality/refresh/decisions/selection
+out_dir=$(mktemp -d)
+trap 'rm -rf -- "$out_dir"' EXIT
+
+for folder in "$study/single" "$study/size"; do
+  (cd "$folder" && sha256sum --strict --quiet -c protocol.sha256 commitment.sha256 records.sha256)
+done
+build=${CARGO_TARGET_DIR:-$out_dir}
+cargo build --offline --locked --release --lib -p arbolearn -p arbolearn-envs --target-dir "$build"
+flags=(
+  --edition 2024 -Dwarnings -O -L dependency="$build/release/deps"
+  --extern arbolearn="$build/release/libarbolearn.rlib"
+  --extern arbolearn_envs="$build/release/libarbolearn_envs.rlib"
+)
+rustc "${flags[@]}" --test "$study/check.rs" -o "$out_dir/test-values"
+"$out_dir/test-values"
+rustc "${flags[@]}" "$study/check.rs" -o "$out_dir/values"
+python3 -BS "$study/check.py" "$out_dir/values"

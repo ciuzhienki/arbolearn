@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# Repeat the fixed sweeps, extra score, and omission studies in a verified copy.
+#
+# usage: bench/settled-sweeps
+set -euo pipefail
+cd -P "$(dirname "$0")/../.."
+if (($#)); then
+  echo "usage: $0" >&2
+  exit 2
+fi
+if [[ ${ARBOLEARN_REVIEW_TREE-} != "$PWD" ]]; then
+  mkdir -p archives/lab
+  SETTLED_OUTPUT=$(mktemp -d "$PWD/archives/lab/settled.XXXXXXXX")
+  export SETTLED_OUTPUT
+  echo "Retaining fresh tables and logs in $SETTLED_OUTPUT"
+  exec python3 -BS scripts/measurements.py run --group budget-settled-sweeps -- scripts/bench/settled-sweeps
+fi
+out=${SETTLED_OUTPUT:?need an output directory}
+study=bench/compare/settled/sweeps
+report=docs/performance/budget/settled/sweeps
+export CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0
+export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}
+mkdir "$out/partial" "$out/omit" "$out/old"
+# Use distinct example names so both compilations leave a fresh executable.
+for probe in tests/bounded_sweeps.rs examples/partial.rs examples/omit.rs; do
+  [[ ! -e $probe && ! -L $probe ]] || exit 1
+done
+(
+  set -C
+  cat "$study/bounded_sweeps.rs" >tests/bounded_sweeps.rs
+)
+(
+  set -C
+  cat "$study/partial/partial.rs" >examples/partial.rs
+)
+patch --batch --fuzz=0 -s -o examples/omit.rs "$study/partial/partial.rs" <"$study/partial/omit/vote.patch"
+# The archived probe predates the forced first-slot recommendation.
+# Adapt only its call count, after applying the original vote patch.
+python3 -BS - <<'PYTHON'
+from pathlib import Path
+
+call = "assert_eq!(actor.recommend(&root).unwrap(), [out.best().unwrap()]);"
+old = call + "\n                    assert_eq!(cursor.get(), budget);"
+new = call + "\n                    assert_eq!(cursor.get(), if r == 1 { 1 } else { budget });"
+for probe in (Path("examples/partial.rs"), Path("examples/omit.rs")):
+    text = probe.read_text()
+    if text.count(old) != 1:
+        raise ValueError(f"unexpected recommendation check in {probe}")
+    probe.write_text(text.replace(old, new))
+PYTHON
+cargo test --locked --offline -p arbolearn --test bounded_sweeps -- --test-threads=1
+for part in first second third fourth partial; do
+  cargo test --locked --offline -p arbolearn --test bounded_sweeps "$part" \
+    -- --ignored --exact --nocapture --test-threads=1 >"$out/$part.log"
+  grep -E '^(task,seed|binary|cart,|pendulum,)' "$out/$part.log" >"$out/$part.csv"
+done
+python3 -BS "$study/summary.py" "$out" "$out/cases.csv" >"$out/summary.csv"
+cmp "$report/summary.csv" "$out/summary.csv"
+cmp "$report/cases.csv" "$out/cases.csv"
+study=$study/partial
+report=$report/partial
+python3 -BS "$study/certificates.py" "$out/partial.csv" >"$out/certificates.csv"
+cmp "$report/certificates.csv" "$out/certificates.csv"
+CARGO_PROFILE_RELEASE_OPT_LEVEL=2 CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=64 \
+  cargo build --locked --offline --release -p arbolearn --example partial
+cargo build --locked --offline --release -p arbolearn --example omit
+for task in binary cart pendulum; do
+  for first in 28501000 28502000 28503000 28504000; do
+    file=$task-$first.csv
+    "$CARGO_TARGET_DIR/release/examples/omit" "$task" "$first" 64 >"$out/omit/$file"
+    cut -d, -f1-29 "$out/omit/$file" >"$out/old/$file"
+    if ((first <= 28502000)); then
+      "$CARGO_TARGET_DIR/release/examples/partial" "$task" "$first" 64 >"$out/partial/$file"
+      cmp "$out/partial/$file" "$out/old/$file"
+    fi
+  done
+done
+for group in partial old; do
+  python3 -BS "$study/report.py" "$out/$group" "$out/$group"
+  for name in summary cases; do
+    cmp "$out/$group/$name.csv" "$report/$name.csv"
+  done
+done
+python3 -BS "$study/binary.py" >"$out/partial/binary.csv"
+cmp "$out/partial/binary.csv" "$report/binary.csv"
+python3 -BS "$study/omit/report.py" "$out/omit" "$out/omit"
+python3 -BS "$study/omit/exact.py" >"$out/omit/exact.csv"
+for name in exact panels cases; do
+  cmp "$out/omit/$name.csv" "$report/omit/$name.csv"
+done
+echo "Verified bounded sweeps, certificates, partial scores and omission panels"

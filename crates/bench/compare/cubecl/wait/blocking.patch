@@ -1,0 +1,14 @@
+--- a/crates/cubecl-cuda/src/compute/events.rs
++++ b/crates/cubecl-cuda/src/compute/events.rs
+@@ -42,8 +42,7 @@
+     fn event_create() -> Result<Self::Event, DriverError> {
+-        // `CU_EVENT_DEFAULT` rather than the `CU_EVENT_DISABLE_TIMING` a pure
+-        // synchronization event would take: that flag is exactly the timestamp
+-        // the profiler reads back.
++        // Keep timing enabled for the profiler. Only change how the host
++        // waits for a recorded event.
+         let sys = named(
+             "cuEventCreate",
+-            event::create(CUevent_flags::CU_EVENT_DEFAULT),
++            event::create(CUevent_flags::CU_EVENT_BLOCKING_SYNC),
+         )?;

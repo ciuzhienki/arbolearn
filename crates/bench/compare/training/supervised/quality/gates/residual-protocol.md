@@ -1,0 +1,10 @@
+# Residual Score Protocol
+
+Use the same 52 wide CPU fits as the [observed derivative experiment](backward.md). This follow-up uses known outcomes, including the three remaining failures. It measures mechanisms on those fits and cannot estimate prevalence on new data.
+
+1. Rebuild the two 129-step derivative sequences and check both hashes against the archive. Repeat the original optimizer state and output checks. Keep both JAX schedules and the original tolerances.
+2. Supply a fixed sequence to the JAX ReLU backward method. Compute the forward values normally on each update. As a control, first supply its own original sequence. Require exact reproduction of every JAX loss, parameter, first and second moment, clock, and final prediction. Mark any failure of this control as invalid.
+3. Substitute the complete sequence of Rust backward masks. Count where the supplied derivative differs from the one indicated by the **new** JAX input to the activation on that update. Report these differences separately from differences on the earlier trajectories. Check all losses, parameters, predictions, and quality at the original endpoints. Verify that all states before the first substitution and the loss on that update agree exactly. Keep unchanged trajectories as controls. This intervention uses Rust information throughout training and cannot qualify a model for timing.
+4. For each 129-step score failure after substitution, recompute both final predictions from their f32 parameters with f64 dot products. At the first failing output, decompose the signed Rust minus JAX difference symmetrically. Use the difference of hidden activations times mean output weights, mean activations times the weight difference, the output bias difference, and the residual from evaluating the two models in f32. Check that the terms recover the observed signed gap. Report whether the same entry exceeds the original tolerance under f64 evaluation.
+
+Do not change the production derivative, learning rate, stopping condition, or numerical acceptance based on this diagnostic. Preserve all 52 outcomes including invalid observers and failed checks.

@@ -1,0 +1,46 @@
+--- a/control.rs
++++ b/candidate.rs
+@@ -32,5 +32,6 @@
+
+ // Validate the full row even when the caller will exclude some actions.
+-// Sum in slot order during validation. Discard the provisional sum if it could overflow or if all positive weights are subnormal. In these cases scaling each term before adding preserves the original rounding order.
++// Accumulate only legal weights in slot order. The sum usually proves
++// the scale, including for masked rows. Exceptional rows need the peak.
+ #[cfg_attr(feature = "cuda", cube)]
+ #[inline]
+@@ -44,18 +45,30 @@
+     let mut support = 0u32;
+     let mut end = 0usize;
+-    let mut peak = 0.0_f64;
+     let mut mass = 0.0_f64;
+     for i in 0..actions {
+         let w = priors[start + i];
+-        valid = valid && (w == -1.0 || (w >= 0.0 && w <= f64::MAX));
+         if w >= 0.0 {
+             support += 1;
+             end = i + 1;
+-            peak = peak.max(w);
+             mass += w;
++        } else {
++            valid = valid && w == -1.0;
+         }
+     }
+-    valid = valid && (!chance || support == 0 || peak > 0.0);
+-    let scale = prior_scale(peak, actions);
++    valid = valid && (!chance || support == 0 || mass > 0.0);
++    // A nonnegative sum bounds every addend. Even with upward rounding
++    // over at most 2^31 additions, subnormals alone cannot reach twice
++    // the width times MIN_POSITIVE. An infinite sum can be a finite row
++    // that overflowed, so reject infinity only after checking the peak.
++    let twice = 2.0 * actions as f64;
++    let mut scale = 1.0_f64;
++    if mass > 0.0 && (mass < f64::MIN_POSITIVE * twice || mass > f64::MAX / twice) {
++        let mut peak = 0.0_f64;
++        for i in 0..actions {
++            peak = peak.max(priors[start + i]);
++        }
++        valid = valid && peak <= f64::MAX;
++        scale = prior_scale(peak, actions);
++    }
+     if scale != 1.0 {
+         mass = 0.0;

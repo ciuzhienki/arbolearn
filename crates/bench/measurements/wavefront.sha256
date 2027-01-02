@@ -1,0 +1,5 @@
+f6d1457ed2568f95f8d1ab55ffa1b0a7b1bc19a2c084e1c96ec33f2dbdd43bed  bench/compare/compute/parallel/wavefront/isolation.md
+46ac32ecd9ac851461db63b961e19f6212ec920f631f270e5f8fe71929ab9afc  bench/compare/compute/parallel/wavefront/isolate.py
+f1bb69b50ae94125cc11b0c3f2fcf7ed249f7719b10a47cbfd9607c06f0d4709  bench/compare/compute/parallel/wavefront/stage.py
+798ae5bfc9da677a3b1f10b16963fd29492481e186a8b3d0358b0c8cf2fde488  bench/compare/compute/parallel/wavefront/wave.patch
+c54a805cdc6d50cabdb34f4778ac1273389bf413701a6666790b6976ee7be613  bench/compare/compute/parallel/wavefront/point.patch

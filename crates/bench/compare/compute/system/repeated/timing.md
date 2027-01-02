@@ -1,0 +1,22 @@
+# Synthetic Forward Opportunity
+
+The prior mechanism ran on CPU 6 before this timing plan. One negative fixture needed a width check. Keep all of the original shape gates and synthetic generators from fixed.rs unchanged. This is a feasibility check on CPU 7, nice 15, one Rayon thread. Other project builds may be active, including compilation of the main library. A timing control can detect a slowdown on a particular comparison but cannot remove all host interference.
+
+Use two fixed independent built-in MLP models on a single contiguous already-uploaded successor matrix in Flex, with cpu-fast, release, and no automatic differentiation. Measure returning and dropping both full tensors. Neither the original nor candidate calls a gradient, Bellman root, optimizer, learner update, training data collector or accelerator. This models Double DQN between target copies with an online selector, particularly workloads where exact replay rows recur many times within the same update. No policy or end-to-end training gain is measured.
+
+## Fixed Cases
+
+Give Cliff, Lake and Inventory their registered I,W,A,L,U cases from the mechanical check. Include one control with all distinct rows at each shape. Also check Lake with a single unique row and 64 rows of the two-input 32-hidden three-action braking shape. All cases use synthetic values only, in the initial repeating order. No case is a random independent training fit.
+
+- A and B perform identical ordinary full forward passes, as separate timing positions.
+- I constructs a real index from the input twice and discards it. Then issue full calls. It measures the cost of attempted indexing without reducing work.
+- C is the exact mechanical candidate. Each frozen model constructs the index afresh. Fallback costs include checking and attempting the index. This is the primary implementation.
+- S creates one compact input and row map per two-model pair. Both models use the map and restore scores. This hypothetical stronger control requires the caller to own the two consistent queries.
+- P creates the map and compact input once, before each timed block of 48 pairs. Charge both preparation and restoration. P needs the same immutable matrix across all pairs and keeps additional data until the end of the block.
+- U uses the prepared compact input with neither setup nor restoration. It returns fewer rows and has no decision claim. On all fallback cases, S attempts indexing once per pair, P once per block, U uses the full input.
+
+Use the same synthetic input, model seeds 701 and 869, and immutable MLP weights in all methods. Check all results against A outside the timers, including U on its compact input. Pass each input and both output tensors through std::hint::black_box. The backend here evaluates eagerly. Warm each path once outside the clock. One timed block uses 48 pairs and the order ACSBIPU rotated through seven positions then the reverse of each rotation. This yields 14 paired blocks per shape. Rotate the starting case by the block number. Keep every measurement, including slow repeats. Exclude initial model setup, original input construction, process startup, and checking from each block. Include allocation of each new input and returned tensor inside the relevant call. Record clock units in nanoseconds and whole process elapsed/CPU time separately.
+
+## Stopping Conditions
+
+Use paired median ratios of A and B separately over each other method. Also split A divided by C, S or P by their relative execution order. No statistical significance claims. A speedup of 1.05 on a component alone cannot give a larger speedup overall if the remainder is unchanged. Require an opening for a full-update test in at least two of the three repeated cases per method. Each opening requires A/B in [1/1.05,1.05], both paired median ratios above 1.10, both A order medians above 1.05 and the A median against the method at least 1/1.05 on the corresponding distinct-row control. Require the control's A/B ratio to be in the same range as well. Failure of C ends this implementation. S and P are diagnostics reported under the same gates with their information and storage requirements. A P-only opportunity is specific to fixed repeated inputs. U can bound implementation opportunity heuristically, given host noise. Keep shape exclusions and timing thresholds fixed. Use no extra timings to rescue an inconclusive candidate.

@@ -1,0 +1,237 @@
+--- a/device/src/lib.rs
++++ b/device/src/lib.rs
+@@ -8,6 +8,81 @@
+ #[cfg(feature = "cuda")]
+ pub mod cuda;
+ mod kernel;
++
++// Temporary experiment. Only NativeTable.search_packed on one CPU worker.
++#[doc(hidden)]
++pub mod segments {
++    use std::cell::RefCell;
++    use std::time::Instant;
++
++    #[derive(Clone, Copy)]
++    pub enum Phase {
++        Prepare,
++        Dispatch,
++        Validate,
++        Compact,
++        Output,
++        Pack,
++        Workspace,
++        Rollout,
++        Decode,
++        Release,
++        Merge,
++        Restore,
++        Return,
++        Readback,
++    }
++
++    const N: usize = Phase::Readback as usize + 1;
++    struct Probe {
++        last: Option<Instant>,
++        ns: [u64; N],
++        count: [u64; N],
++    }
++    thread_local! {
++        static PROBE: RefCell<Probe> = const { RefCell::new(Probe {
++            last: None, ns: [0; N], count: [0; N],
++        }) };
++    }
++    pub fn begin() {
++        PROBE.with_borrow_mut(|s| {
++            s.ns.fill(0);
++            s.count.fill(0);
++            s.last = Some(Instant::now());
++        });
++    }
++    // One reading at each boundary. Every nanosecond between begin and
++    // the Readback boundary belongs to exactly one segment.
++    #[inline(never)]
++    pub fn mark(phase: Phase) {
++        PROBE.with_borrow_mut(|s| {
++            if let Some(last) = s.last {
++                let now = Instant::now();
++                s.ns[phase as usize] += now.duration_since(last).as_nanos() as u64;
++                s.count[phase as usize] += 1;
++                s.last = Some(now);
++            }
++        });
++    }
++    pub fn take() -> Vec<u64> {
++        PROBE.with_borrow_mut(|s| {
++            if s.last.take().is_none() {
++                return Vec::new();
++            }
++            s.ns.into_iter().chain(s.count).collect()
++        })
++    }
++    pub fn calibration() -> u64 {
++        begin();
++        for _ in 0..8192 {
++            mark(Phase::Rollout);
++        }
++        PROBE.with_borrow_mut(|s| {
++            s.last = None;
++            s.ns[Phase::Rollout as usize]
++        })
++    }
++}
+ pub mod nn;
+ pub mod recurrent;
+ pub mod rollout;
+--- a/device/src/plan/host.rs
++++ b/device/src/plan/host.rs
+@@ -3,6 +3,7 @@
+ use super::{
+     Batch, Config, Error, Group, Output, PackedTable, Plan, Precision, Root, Rows, Start, at_offset,
+ };
++use crate::segments::{Phase, mark};
+
+ // A GPU coalesces reads across rows. On a CPU a full batch makes a single tree stride over unrelated cache lines. Use a small working set per thread.
+ pub(crate) const CPU_ROWS: usize = 8;
+@@ -29,15 +30,20 @@
+     if workers == 0 || rows == 0 {
+         return Err(Error::Config);
+     }
++    mark(Phase::Dispatch);
+     let mut batch = Batch::new(table, roots, config)?;
++    mark(Phase::Validate);
+     let map = if shared {
+         batch.compact::<T>(table.states, roots)
+     } else {
+         Rows::default()
+     };
+-    solve_batch(&batch, workers, rows, &map, solve)
++    mark(Phase::Compact);
++    let out = solve_batch(&batch, workers, rows, &map, solve)
+         .map_err(|error| map.error(error))
+-        .map(|out| map.restore(out))
++        .map(|out| map.restore(out));
++    mark(Phase::Restore);
++    out
+ }
+
+ fn solve_batch<T: Output>(
+@@ -53,16 +59,30 @@
+     let solve_group = |(index, starts): (usize, &[Start])| {
+         let offset = index * width;
+         let group = Group { rows: map, offset };
+-        solve(&mut batch.pack(starts)?, group, starts.len()).map_err(|e| at_offset(e, offset))
++        let out = solve(
++            &mut {
++                let plan = batch.pack(starts)?;
++                mark(Phase::Pack);
++                plan
++            },
++            group,
++            starts.len(),
++        )
++        .map_err(|e| at_offset(e, offset));
++        mark(Phase::Release);
++        out
+     };
+     let mut groups = batch.starts.chunks(width).enumerate();
+     if groups.len() == 1 {
++        mark(Phase::Output);
+         return solve_group((0, &batch.starts));
+     }
+     if workers.limit == 1 {
+         let mut result = T::allocate(n, batch.shape.actions, batch.shape.players);
++        mark(Phase::Output);
+         for group in groups {
+             result.append_group(solve_group(group)?);
++            mark(Phase::Merge);
+         }
+         return Ok(result);
+     }
+--- a/device/src/kernel/model/driver.rs
++++ b/device/src/kernel/model/driver.rs
+@@ -3,6 +3,7 @@
+ use super::{Real, batch, grouped, rollout, round};
+ use crate::plan::Plan;
+ use crate::recurrent::Dispatch;
++use crate::segments::{Phase, mark};
+ use crate::{
+     BatchedModel, CallbackError, Expansion, Recurrent, StateScalar, TransitionBatch, TypedDynamics,
+ };
+@@ -151,6 +152,7 @@
+                 }
+                 let mut latent = vec![S::from_int(0); capacity];
+                 let mut child = vec![S::from_int(0); scratch];
++                mark(Phase::Workspace);
+                 for row in 0..b {
+                     rollout::<M, S, S::Cache>(
+                         row,
+@@ -174,6 +176,7 @@
+                         &mut prior,
+                     );
+                 }
++                mark(Phase::Rollout);
+                 plan.finish(&result, &scores, tree, data)
+             },
+         )
+--- a/device/src/results.rs
++++ b/device/src/results.rs
+@@ -287,6 +287,7 @@
+         data: impl Into<Planes>,
+     ) -> Result<T, Error> {
+         let mut output: T = self.decode(results, scores)?;
++        crate::segments::mark(crate::segments::Phase::Decode);
+         output.retain(self, results, tree, data.into())?;
+         Ok(output)
+     }
+--- a/device/python/src/lib.rs
++++ b/device/python/src/lib.rs
+@@ -289,15 +289,20 @@
+         request: Request,
+         limit: Option<usize>,
+     ) -> PyResult<Packed<'py>> {
+-        let (roots, config) = prepare(self.width, request)?;
++        use arbolearn_device::segments::{Phase, begin, mark};
++        begin();
++        let (roots, config) = prepare(self.width, request)?;
++        mark(Phase::Prepare);
+         let batch = Batch {
+             roots: &roots,
+             config,
+             limit,
+         };
+-        py.detach(|| self.backend.columns(batch))
+-            .map_err(error)
+-            .and_then(|result| packed(py, result))
++        let columns = py.detach(|| self.backend.columns(batch)).map_err(error)?;
++        mark(Phase::Return);
++        let out = packed(py, columns);
++        mark(Phase::Readback);
++        out
+     }
+ }
+
+@@ -333,13 +338,23 @@
+     {
+         0
+     }
++}
++
++#[pyfunction]
++fn _cpu_segments() -> Vec<u64> {
++    arbolearn_device::segments::take()
++}
++
++#[pyfunction]
++fn _cpu_segments_calibration() -> u64 {
++    arbolearn_device::segments::calibration()
+ }
+
+ #[pymodule]
+ mod _native {
+     #[pymodule_export]
+     use super::{
+-        NativeTable, cuda_count,
++        _cpu_segments, _cpu_segments_calibration, NativeTable, cuda_count,
+         forest::{NativeDecisions, NativeForest},
+         latent::{NativeFrames, NativeLatent},
+         mlp::NativeMlp,

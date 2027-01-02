@@ -1,0 +1,19 @@
+# A fresh decision study on real positions
+
+Can a bounded, action-dependent student trained with sparse gradients move actual decisions? The [previous fit](../../../../../gradients/student/README.md) used the prior as its only action-dependent feature and never changed the mode. Keep its four-draw, β=1 improvement task. Add β=2 to test a wider score range. These are one-step teacher policies built from the same neural network, rules and position generator. Measure their fit and evaluator scores. Neither measures win rate.
+
+### Data contract
+
+Use the [19×19 service](../../../../../boards/protocol.md) with its exact checkpoint, priors, integer mover values Q and history generator. The checkpoint is covered by the [KataGo network terms](https://katagotraining.org/network_license/). Keep weights out of Git and off remote workers. Use KataGo 1.14.1 on HW4 OpenCL with the previously selected 16 threads and batch 16, FP16 and cache off. Check the binary, model and tuning digests. Use an isolated tuning directory with the archived tuning file, or prepare and record a separate one on the same device if needed. Check four controls at width four and 128 and compare across sessions. Any changed calibration or answer on the same root blocks pooling until diagnosed. Use [separate rule verification](../../../../../boards/verify.py), exact key replay, engine counters and clock nesting. Keep generation, sparse acquisition, dense reference and model fitting costs separate.
+
+* Development uses the [opened groups](history.sha256). Train on a0, a1, b0 and b1, screen on validation and select on test0 and test1. These past test games have already informed the project. Use them for tuning only.
+* Collect 16 fresh training groups with 16 games each. Refit each frozen algorithm on all seven historical groups and these 16 groups. If fresh training data cannot be acquired on HW4, a seven-group refit can only be exploratory.
+* After freezing the fits, use eight fresh groups per held-out panel a and b, for 128 games each. A game supplies three positions at the [same turns](../../../../../boards/plans.py). Use all games. Check for exact history duplication across positions. Report any overlap and the sensitivity to excluding later occurrences. Do not replace games after inspecting them.
+
+The parent seed commitments are in the [numerical protocol](../precision-plan.md). Use the 32 raw bytes of dev, a or b respectively, followed by ASCII `games/{stage}/{index}` for stages fit, a and b and indices starting at zero. The SHA-256 output bytes are the history key. Retain generation, root and complete successor replies for each new group. Physically measure the original ticket path and dense path to charge acquisition. The sparse service check uses the old generator, four lists and β=1. Independently drawn training menus may have different paid sets. Compare repeat replies before using dense captures for replay.
+
+### Failures and resources
+
+Allow 60 GPU minutes of active runs plus one diagnosis and retry on the same keys for an infrastructure failure. Use a single GPU only for fresh histories and scoring. Protect other local workloads. Check for availability before starting and between groups. Keep partial outputs separate and use fresh directories for retries. Suspend the corresponding study if device output depends on service order or changes with calibration. Do not substitute another model or count earlier public games as fresh. Do not collect a or b while choosing training settings.
+
+The [features](features.py) are computed from root information and legal boards alone. Freeze the learner, controls and inference protocol in separate stages before fitting. The unit of statistical comparison for a held-out panel is the game, with positions and fitting seeds averaged inside it. Conclusions are conditional on the trained models.

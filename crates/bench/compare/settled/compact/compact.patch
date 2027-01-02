@@ -1,0 +1,167 @@
+--- a/src/root/_samples/total.rs
++++ b/src/root/_samples/total.rs
+@@ -43,6 +43,20 @@
+         terms.add(parts.low);
+         terms.add(sample);
+         *self = Self::Exact(terms);
++    }
++
++    // Replace a known term without forming a potentially overflowing difference. A repeated total is represented by one value and the external count, so removing one copy needs no arithmetic.
++    pub(super) fn replace(&mut self, count: u64, old: f64, value: f64) {
++        debug_assert!(count > 0);
++        if old == value {
++            return;
++        }
++        if let Self::Repeated(x) = self {
++            debug_assert_eq!(*x, old);
++        } else {
++            self.add(count, -old);
++        }
++        self.add(count - 1, value);
+     }
+ 
+     // Counts belong to the caller, which already checked their sum.
+--- a/src/root/_samples/bounded.rs
++++ b/src/root/_samples/bounded.rs
+@@ -1,6 +1,6 @@
+ //! A fixed set of terminal visits with hard bounds on the outstanding returns.
+ 
+-use super::{Error, Samples};
++use super::{Error, SampleTotal};
+ use crate::root::first_max;
+ 
+ type Limits = (f64, f64);
+@@ -39,8 +39,8 @@
+     pending: Pending<'a>,
+     total: u64,
+     remaining: u64,
+-    low: Samples,
+-    high: Samples,
++    low: SampleTotal,
++    high: SampleTotal,
+ }
+ 
+ fn check((low, high): Limits) -> Result<(), Error> {
+@@ -64,16 +64,12 @@
+             return Err(Error::NoVisits);
+         }
+         check(bounds)?;
+-        let mut low = Samples::new();
+-        let mut high = Samples::new();
+-        low.add_counted(bounds.0, count);
+-        high.add_counted(bounds.1, count);
+         Ok(Self {
+             pending: Pending::Uniform(bounds),
+             total: count,
+             remaining: count,
+-            low,
+-            high,
++            low: SampleTotal::Repeated(bounds.0),
++            high: SampleTotal::Repeated(bounds.1),
+         })
+     }
+ 
+@@ -86,12 +82,12 @@
+         if bounds.is_empty() {
+             return Err(Error::NoVisits);
+         }
+-        let mut low = Samples::new();
+-        let mut high = Samples::new();
+-        for &interval in bounds {
++        let mut low = SampleTotal::Repeated(0.);
++        let mut high = SampleTotal::Repeated(0.);
++        for (index, &interval) in bounds.iter().enumerate() {
+             check(interval)?;
+-            low.add(interval.0);
+-            high.add(interval.1);
++            low.add(index as u64, interval.0);
++            high.add(index as u64, interval.1);
+         }
+         Ok(Self {
+             pending: Pending::Ordered(bounds),
+@@ -128,17 +124,8 @@
+         if value < l || value > h {
+             return Err(Error::InvalidRule);
+         }
+-        // Subtract the old endpoint and add the actual value separately.
+-        // The difference itself need not fit in a float. Each accumulator
+-        // sees at most three finite terms per visit.
+-        if value != l {
+-            self.low.add(-l);
+-            self.low.add(value);
+-        }
+-        if value != h {
+-            self.high.add(-h);
+-            self.high.add(value);
+-        }
++        self.low.replace(self.total, l, value);
++        self.high.replace(self.total, h, value);
+         if let Some(rest) = rest {
+             self.pending = Pending::Ordered(rest);
+         }
+@@ -149,11 +136,7 @@
+     /// Smallest and largest rounded means still possible at the fixed budget.
+     #[must_use]
+     pub fn mean_bounds(&self) -> (f64, f64) {
+-        let count = u128::from(self.total);
+-        (
+-            self.low.clone().finish(count),
+-            self.high.clone().finish(count),
+-        )
++        (self.low.mean(self.total), self.high.mean(self.total))
+     }
+ 
+     /// Slots that can still win under [`crate::root::Rule::Argmax`], in order.
+@@ -161,16 +144,13 @@
+     /// Each slot can have its own budget. A challenger must strictly beat every earlier slot and may tie later ones. This set can only shrink as observations arrive. Omit simulations for an eliminated slot only if doing so preserves the other slots' draws and return bounds.
+     /// Skipped returns cannot be used as observed training targets.
+     pub fn contenders(rows: &[Self]) -> impl Iterator<Item = usize> {
+-        let best = first_max(
+-            rows.iter()
+-                .map(|row| row.low.clone().finish(row.total.into())),
+-        );
++        let best = first_max(rows.iter().map(|row| row.low.mean(row.total)));
+         rows.iter().enumerate().filter_map(move |(i, row)| {
+             let (leader, floor) = best?;
+             if i == leader {
+                 return Some(i);
+             }
+-            let ceiling = row.high.clone().finish(row.total.into());
++            let ceiling = row.high.mean(row.total);
+             (ceiling > floor || (ceiling == floor && i < leader)).then_some(i)
+         })
+     }
+@@ -275,6 +255,33 @@
+     }
+ 
+     #[test]
++    fn every_prefix_matches_independent_endpoint_rollouts() -> Result<(), Error> {
++        let m = f64::MAX;
++        let limits = [(-m, m), (-0.25, 2.), (-m, -0.5), (0., 1.), (0., m)];
++        let actual = [m, 0.125, -m, 0.3, 1.];
++        let mut row = BoundedReturns::from_bounds(&limits)?;
++        for n in 0..=actual.len() {
++            let filled = |upper: bool| {
++                let mut full = actual[..n].to_vec();
++                full.extend(limits[n..].iter().map(|&(l, h)| if upper { h } else { l }));
++                Branch::from_returns((), &full).map(|b| b.value)
++            };
++            assert_eq!(row.mean_bounds(), (filled(false)?, filled(true)?));
++            if let Some(&value) = actual.get(n) {
++                row.observe(value)?;
++            }
++        }
++        let mut many = BoundedReturns::uniform(u64::MAX, (0., 1.))?;
++        many.observe(1.)?;
++        many.observe(0.)?;
++        assert_eq!(many.mean_bounds(), (2_f64.powi(-64), 1.));
++        let mut single = BoundedReturns::uniform(1, (0., 1.))?;
++        single.observe(0.5)?;
++        assert_eq!(single.mean_bounds(), (0.5, 0.5));
++        Ok(())
++    }
++
++    #[test]
+     fn final_rounding_can_settle_different_visit_counts_as_a_tie() -> Result<(), Error> {
+         let mut rows = [
+             BoundedReturns::uniform(1, (1., 1.))?,

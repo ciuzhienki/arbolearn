@@ -1,0 +1,157 @@
+--- a/burn/src/_matrix.rs
++++ b/burn/src/_matrix.rs
+@@ -1,6 +1,41 @@
+ //! Common row-major projections, outer products, and transposed gradients.
+
+ use burn::backend::{Flex, tensor::FloatTensor};
++
++// Match the context and primitive checks in Burn's consuming downcast. An integer can carry an AD context even when its concrete handle is a plain Flex tensor.
++#[inline]
++fn peek(x: &burn::backend::DispatchTensor) -> Option<&burn::backend::BackendTensor<Flex>> {
++    use burn::backend::{DispatchAutodiffContext, DispatchTensor, DispatchTensorKind};
++    match x {
++        DispatchTensor {
++            kind: DispatchTensorKind::Flex(raw),
++            autodiff: DispatchAutodiffContext::Disabled,
++        } => Some(raw),
++        _ => None,
++    }
++}
++
++#[inline]
++pub(crate) fn raw_f32<const D: usize>(x: &burn::tensor::Tensor<D>) -> Option<&FloatTensor<Flex>> {
++    use burn::backend::{BackendTensor, DType};
++    match peek(x.as_dispatch())? {
++        BackendTensor::Float(t) if t.dtype() == DType::F32 => Some(t),
++        _ => None,
++    }
++}
++
++#[inline]
++pub(crate) fn floats(x: &burn::tensor::Tensor<2>) -> Option<&[f32]> {
++    raw_f32(x)?.as_slice()
++}
++
++#[inline]
++pub(crate) fn indices(x: &burn::tensor::Tensor<2, burn::tensor::Int>) -> Option<&[i32]> {
++    match peek(x.as_dispatch())? {
++        burn::backend::BackendTensor::Int(t) => t.as_slice(),
++        _ => None,
++    }
++}
+
+ // Flex 0.22 clones the strides even when `to_contiguous` only returns the same storage. Move an owned tensor through if the whole buffer is already packed. A contiguous slice can still have an offset or a longer backing allocation.
+ #[inline]
+@@ -63,6 +98,40 @@
+     }
+
+     #[test]
++    fn borrowed_flex_views_keep_offsets_and_storage() {
++        let x = source();
++        assert!(raw_f32(&x).unwrap().is_unique());
++        assert_eq!(floats(&x).unwrap(), &[1., 2., 3., 4., 5., 6.]);
++        let view = x.clone().slice([1..3, 0..2]);
++        assert_eq!(floats(&view).unwrap(), &[3., 4., 5., 6.]);
++        assert!(floats(&x.clone().transpose()).is_none());
++        assert!(floats(&x.clone().cast(burn::backend::DType::F64)).is_none());
++        let p = raw_f32(&x).unwrap().bytes().as_ptr();
++        assert_eq!(p, x.try_into_primitive::<Flex>().unwrap().bytes().as_ptr());
++        assert_eq!(floats(&view).unwrap(), &[3., 4., 5., 6.]);
++    }
++
++    #[test]
++    fn borrowed_flex_views_respect_automatic_differentiation() {
++        use burn::tensor::Int;
++        let x = source().autodiff();
++        assert!(raw_f32(&x).is_none());
++        let tracked = x.require_grad();
++        assert!(raw_f32(&tracked).is_none());
++        let gradients = tracked.clone().sum().backward();
++        let grad = tracked.grad(&gradients).unwrap().into_data();
++        assert_eq!(grad.as_slice::<f32>().unwrap(), &[1.; 6]);
++
++        let d = crate::Device::flex();
++        let ids = Tensor::<2, Int>::from_data([[2_i32, 1], [3, 4]], &d);
++        assert_eq!(indices(&ids).unwrap(), &[2, 1, 3, 4]);
++        assert!(indices(&ids.clone().transpose()).is_none());
++        let ad = Tensor::<2, Int>::zeros([2, 2], &d.autodiff());
++        assert!(indices(&ad).is_none());
++        assert!(ad.try_into_primitive::<Flex>().is_err());
++    }
++
++    #[test]
+     fn packed_storage_is_reused_until_a_real_alias_requires_copy_on_write() {
+         let raw = source().try_into_primitive::<Flex>().unwrap();
+         let data = raw.bytes().as_ptr();
+--- a/burn/src/_adam/check.rs
++++ b/burn/src/_adam/check.rs
+@@ -40,10 +40,7 @@
+             return;
+         }
+         #[cfg(feature = "cpu-fast")]
+-        if g.dtype() == DType::F32
+-            && g.device() == crate::Device::flex()
+-            && let Ok(raw) = g.clone().try_into_primitive::<burn::backend::Flex>()
+-        {
++        if let Some(raw) = crate::_matrix::raw_f32(g) {
+             let packed;
+             let view = match raw.as_slice::<f32>() {
+                 Some(values) => values,
+--- a/burn/src/_backup.rs
++++ b/burn/src/_backup.rs
+@@ -38,17 +38,11 @@
+     /// a separate gather, mask and broadcast for these scalar columns.
+     #[cfg(feature = "cpu-fast")]
+     pub(crate) fn flex(self, children: Vec<f32>) -> Option<Vec<f32>> {
+-        use burn::backend::Flex;
++        use crate::_matrix::{floats, indices};
+         self.rows(children.len())?;
+-        let rewards = self.reward.clone().try_into_primitive::<Flex>().ok()?;
+-        let weights = self.discount.clone().try_into_primitive::<Flex>().ok()?;
+-        let rows = rewards
+-            .as_slice::<f32>()?
+-            .iter()
+-            .zip(weights.as_slice::<f32>()?);
++        let rows = floats(self.reward)?.iter().zip(floats(self.discount)?);
+         if let Some(ids) = self.restore {
+-            let ids = ids.clone().try_into_primitive::<Flex>().ok()?;
+-            let indices = ids.as_slice::<i32>()?;
++            let indices = indices(ids)?;
+             return Some(
+                 rows.zip(indices)
+                     .map(|((&r, &d), &id)| {
+--- a/burn/src/dqn/_root.rs
++++ b/burn/src/dqn/_root.rs
+@@ -95,7 +95,8 @@
+     ranks: &Tensor<2, burn::tensor::Int>,
+     edges: Option<Edges<'_>>,
+ ) -> Option<Tensor<2>> {
+-    use burn::{backend::Flex, tensor::TensorData};
++    use crate::_matrix::{floats, indices};
++    use burn::tensor::TensorData;
+     let [rows, width] = target.dims();
+     if width == 0
+         || rows == 0
+@@ -104,15 +105,14 @@
+     {
+         return None;
+     }
+-    let target = target.clone().try_into_primitive::<Flex>().ok()?;
++    let target = floats(target)?;
+     let online = match online {
+-        Some(q) => q.clone().try_into_primitive::<Flex>().ok()?,
+-        None => target.clone(),
+-    };
+-    let ranks = ranks.clone().try_into_primitive::<Flex>().ok()?;
+-    let scores = online.as_slice::<f32>()?.chunks_exact(width);
+-    let payoffs = target.as_slice::<f32>()?.chunks_exact(width);
+-    let order = ranks.as_slice::<i32>()?.chunks_exact(width);
++        Some(q) => floats(q)?,
++        None => target,
++    };
++    let scores = online.chunks_exact(width);
++    let payoffs = target.chunks_exact(width);
++    let order = indices(ranks)?.chunks_exact(width);
+     let values = scores
+         .zip(payoffs)
+         .zip(order)

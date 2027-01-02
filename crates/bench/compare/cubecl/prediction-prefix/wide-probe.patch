@@ -1,0 +1,264 @@
+diff --git a/burn/src/_inference.rs b/burn/src/_inference.rs
+index acd7b8a..753a3f9 100644
+--- a/burn/src/_inference.rs
++++ b/burn/src/_inference.rs
+@@ -15,7 +15,10 @@ enum Batching {
+     Dynamic,
+     Padded(usize),
+     #[cfg(feature = "cuda-graph")]
+-    Captured(usize),
++    Captured {
++        rows: usize,
++        independent: bool,
++    },
+ }
+ 
+ #[derive(Clone, Debug)]
+@@ -54,7 +57,10 @@ impl<M: crate::_capture::Snapshot> Inference<M> {
+         )?;
+         let graph = crate::Captured::new(&self.model, ordinal, rows)?;
+         let mut head = self.prepared(graph, crate::Captured::score);
+-        head.batching = Batching::Captured(rows);
++        head.batching = Batching::Captured {
++            rows,
++            independent: false,
++        };
+         head.device = Device::cuda(ordinal);
+         Ok(head)
+     }
+@@ -79,7 +85,7 @@ impl<M> Inference<M> {
+                 .ok_or(Error::Dimensions)?,
+         )?;
+         #[cfg(feature = "cuda-graph")]
+-        if let Batching::Captured(n) = self.batching {
++        if let Batching::Captured { rows: n, .. } = self.batching {
+             return if rows == n {
+                 Ok(())
+             } else {
+@@ -122,7 +128,7 @@ impl<M> Inference<M> {
+             Batching::Dynamic => count,
+             Batching::Padded(n) => n,
+             #[cfg(feature = "cuda-graph")]
+-            Batching::Captured(n) => n,
++            Batching::Captured { rows, .. } => rows,
+         };
+         let size = rows * self.inputs;
+         if count <= rows {
+@@ -140,6 +146,14 @@ impl<M> Inference<M> {
+ 
+     fn block(&self, mut data: Vec<f32>, rows: usize) -> Result<Vec<f32>, Error> {
+         let count = data.len() / self.inputs;
++        // Other networks can mix rows or be undefined on a zero input.
++        #[cfg(feature = "cuda-graph")]
++        let rows = match self.batching {
++            Batching::Captured {
++                independent: true, ..
++            } => count,
++            _ => rows,
++        };
+         let size = rows * self.inputs;
+         let required = rows.checked_mul(self.outputs).ok_or(Error::Dimensions)?;
+         data.try_reserve_exact(size - data.len())
+@@ -208,3 +222,176 @@ mod tests {
+         );
+     }
+ }
++
++#[cfg(all(
++    test,
++    feature = "cuda-graph",
++    not(feature = "cpu"),
++    not(feature = "fusion")
++))]
++mod prefix_probe {
++    use super::*;
++    use crate::{_capture::Snapshot, Mlp, ResidualConfig, ResidualNet};
++    use std::time::{Instant, SystemTime, UNIX_EPOCH};
++
++    fn compare<M: Snapshot>(model: &str, net: M, d: &Device, n: usize) -> Result<(), Error> {
++        let clock = || {
++            SystemTime::now()
++                .duration_since(UNIX_EPOCH)
++                .map(|t| t.as_nanos())
++                .map_err(|_| Error::Output)
++        };
++        let (inputs, outputs) = (net.inputs(), net.outputs());
++        let start = Instant::now();
++        assert!(M::INDEPENDENT_ROWS);
++        let dense = Inference::new(&net, d).capture(0, n)?;
++        // The dense arm retains the production score function and padded input.
++        let mut write = dense.clone();
++        write.batching = Batching::Captured {
++            rows: n,
++            independent: true,
++        };
++        write.infer = crate::Captured::<M>::score_live::<false>;
++        let mut transaction = write.clone();
++        transaction.infer = crate::Captured::<M>::score_live::<true>;
++        let setup_ns = start.elapsed().as_nanos();
++        let mut cases = Vec::new();
++        assert!(dense.scores(Vec::new())?.is_empty());
++        for rows in [1, n - 1, n, n + 1] {
++            if model != "odd" && rows == n - 1 {
++                continue;
++            }
++            let mut samples = Vec::new();
++            for phase in 0..7 {
++                let x: Vec<_> = (0..rows * inputs)
++                    .map(|i| ((5 * i + 3 * phase) % 29) as f32 / 16. - 0.875)
++                    .collect();
++                let y = dense.scores(x.clone())?;
++                assert_eq!(y.len(), rows * outputs);
++                assert_eq!(write.scores(x.clone())?, y);
++                assert_eq!(transaction.scores(x.clone())?, y);
++                samples.push((x, y));
++            }
++            cases.push((rows, samples));
++        }
++        if let Ok(arm) = std::env::var("MCTS_PREFIX_TRACE") {
++            let side = match arm.as_str() {
++                "dense" => &dense,
++                "write" => &write,
++                "transaction" => &transaction,
++                _ => return Err(Error::Dimensions),
++            };
++            let gpu = || Error::Cuda("profiling a captured inference prefix");
++            d.sync().map_err(|_| gpu())?;
++            let context = cudarc::driver::CudaContext::new(0).map_err(|_| gpu())?;
++            context.bind_to_thread().map_err(|_| gpu())?;
++            cudarc::driver::profiler_start().map_err(|_| gpu())?;
++            let result = (|| {
++                for (_, samples) in &cases {
++                    for (x, y) in samples {
++                        if side.scores(x.clone())? != *y {
++                            return Err(Error::Output);
++                        }
++                    }
++                }
++                Ok::<_, Error>(())
++            })();
++            context.bind_to_thread().map_err(|_| gpu())?;
++            cudarc::driver::profiler_stop().map_err(|_| gpu())?;
++            return result;
++        }
++        // Two balanced squares, with both directions of each arm
++        // transition occurring twice within the six triplets.
++        let arms = [
++            ("dense", &dense),
++            ("write", &write),
++            ("transaction", &transaction),
++        ];
++        const ORDER: [[usize; 3]; 6] = [
++            [0, 1, 2],
++            [2, 1, 0],
++            [0, 2, 1],
++            [1, 0, 2],
++            [2, 0, 1],
++            [1, 2, 0],
++        ];
++        let shift = std::env::var("MCTS_PREFIX_ROTATE")
++            .unwrap_or_else(|_| "0".to_string())
++            .parse::<usize>()
++            .map_err(|_| Error::Dimensions)?;
++        if shift >= ORDER.len() {
++            return Err(Error::Dimensions);
++        }
++        for (i, (rows, samples)) in cases.into_iter().enumerate() {
++            for round in 0..ORDER.len() {
++                let mut records = Vec::with_capacity(arms.len());
++                for index in ORDER[(shift + i + round) % ORDER.len()] {
++                    let (arm, source) = arms[index];
++                    let prime = Instant::now();
++                    let mut warm = 0;
++                    for (x, y) in samples.iter().cycle() {
++                        assert_eq!(&source.scores(x.clone())?, y);
++                        warm += 1;
++                        if warm >= 3 && prime.elapsed().as_millis() >= 30 {
++                            break;
++                        }
++                    }
++                    let warm_ns = prime.elapsed().as_nanos();
++                    let mut times = Vec::with_capacity(203);
++                    let begin = clock()?;
++                    for (x, y) in samples.iter().cycle().take(203) {
++                        let features = x.clone();
++                        let start = Instant::now();
++                        let result = source.scores(features)?;
++                        times.push(start.elapsed().as_nanos());
++                        assert_eq!(&result, y);
++                    }
++                    let end = clock()?;
++                    records.push((arm, warm, warm_ns, begin, end, times));
++                }
++                // Serialization stays outside the triplet.
++                for (arm, warm, warm_ns, begin, end, times) in records {
++                    let row = serde_json::json!({
++                        "model":model,"capacity":n,"inputs":inputs,"outputs":outputs,"rows":rows,
++                        "round":round,"arm":arm,"setup_ns":setup_ns,"warm_count":warm,"warm_ns":warm_ns,
++                        "start_unix_ns":begin,"end_unix_ns":end,"times_ns":times,
++                    });
++                    println!("prefix_timing {row}");
++                }
++            }
++        }
++        Ok(())
++    }
++
++    #[test]
++    #[ignore = "Device timing for full and partial captured prediction batches"]
++    fn compare_captured_prefix() -> Result<(), Error> {
++        let d = Device::cuda(0);
++        assert!(crate::_cube::eager_cuda(&d));
++        let selected = std::env::var("MCTS_PREFIX_MODEL").unwrap_or_else(|_| "all".to_string());
++        if std::env::var_os("MCTS_PREFIX_TRACE").is_some() && selected == "all" {
++            return Err(Error::Dimensions);
++        }
++        if selected == "all" || selected == "odd" {
++            compare("odd", Mlp::new(37, 73, 129, &d, 191)?, &d, 17)?;
++        }
++        if selected == "all" || selected == "wide" {
++            compare("wide", Mlp::new(128, 128, 1024, &d, 193)?, &d, 64)?;
++        }
++        if selected == "all" || selected == "board" {
++            let cfg = ResidualConfig {
++                image: [8, 8, 3],
++                width: 16,
++                blocks: 2,
++                actions: 65,
++                values: 2,
++            };
++            compare("board", ResidualNet::new(cfg, &d, 197)?, &d, 16)?;
++        }
++        assert!(matches!(
++            selected.as_str(),
++            "all" | "odd" | "wide" | "board"
++        ));
++        Ok(())
++    }
++}
+diff --git a/burn/src/_network.rs b/burn/src/_network.rs
+index bfb7775..ac7b282 100644
+--- a/burn/src/_network.rs
++++ b/burn/src/_network.rs
+@@ -313,6 +313,8 @@ impl Mlp {
+ 
+ #[cfg(feature = "cuda-graph")]
+ impl crate::_capture::Snapshot for Mlp {
++    const INDEPENDENT_ROWS: bool = true;
++
+     fn snapshot(&self, device: &Device) -> Result<Self, Error> {
+         let mut model = Self::from_weights(&self.export()?, device)?;
+         model.reduce = self.reduce;
+diff --git a/burn/src/_residual.rs b/burn/src/_residual.rs
+index 71e8b69..9ef0f03 100644
+--- a/burn/src/_residual.rs
++++ b/burn/src/_residual.rs
+@@ -213,6 +213,8 @@ impl ResidualNet {
+ 
+ #[cfg(feature = "cuda-graph")]
+ impl crate::_capture::Snapshot for ResidualNet {
++    const INDEPENDENT_ROWS: bool = true;
++
+     fn snapshot(&self, device: &Device) -> Result<Self, Error> {
+         let mut model = Self::from_weights(self.config, &self.export()?, device)?;
+         model.reduce = self.reduce;

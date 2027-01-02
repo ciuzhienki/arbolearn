@@ -1,0 +1,314 @@
+diff --git a/burn/bench/q_control/joint.rs b/burn/bench/q_control/joint.rs
+--- a/burn/bench/q_control/joint.rs
++++ b/burn/bench/q_control/joint.rs
+@@ -69,9 +69,9 @@
+             // Once recording has used the joined buffer, never mask a
+             // partial failure by silently submitting a second forward.
+-            let (scores, selector) = online.forward_block(all, n).ok_or(Error::Output)?;
++            let (scores, selector) = online.forward_prefix(all, n).ok_or(Error::Output)?;
+             let [m, _] = live.next.dims();
+             let width = online.outputs();
+             if scores.dims() != [n, width]
+-                || selector.dims() != [n.checked_add(m).ok_or(Error::Dimensions)?, width]
++                || selector.dims() != [m, width]
+                 || scores.dtype() != burn::backend::DType::F32
+                 || selector.dtype() != burn::backend::DType::F32
+@@ -82,7 +82,5 @@
+             }
+             let values = forward(*frozen, live.next.clone())?;
+-            let targets = live.readout(&self.base, values, || {
+-                super::super::_root::Selection::suffix(selector, n)
+-            })?;
++            let targets = live.readout(&self.base, values, || Ok(Some(selector)))?;
+             return self.actions.score_loss(scores, targets, None);
+         }
+@@ -166,29 +164,2 @@
+     })
+ }
+-
+-#[cfg(all(
+-    test,
+-    feature = "cube-root",
+-    not(feature = "cpu"),
+-    not(feature = "fusion")
+-))]
+-#[test]
+-fn suffix_scores_use_legal_order_and_skip_the_training_prefix() -> Result<(), Error> {
+-    use crate::_cube::root::first_maximum_at;
+-    use burn::tensor::{Int, TensorData};
+-    let d = Device::cuda(0);
+-    if !crate::_cube::eager_cuda(&d) {
+-        return Ok(());
+-    }
+-    let orders = Tensor::<2, Int>::from_data(TensorData::new(vec![1i32, 0, 0, 1], [2, 2]), &d);
+-    let online = Tensor::<2>::from_floats([[f32::NAN, 0.], [1., 1.], [2., 1.]], &d);
+-    let target = Tensor::<2>::from_floats([[3., 7.], [8., 9.]], &d);
+-    let scores = |start| first_maximum_at(&target, Some(&online), &orders, None, start);
+-    let y = scores(1).ok_or(Error::Dimensions)?;
+-    assert_eq!(crate::_network::read(y)?, [7., 8.]);
+-    for offset in [0, 2, usize::MAX] {
+-        assert!(scores(offset).is_none());
+-    }
+-    assert!(first_maximum_at(&target, None, &orders, None, 1).is_none());
+-    Ok(())
+-}
+diff --git a/burn/bench/q_control/rolling.rs b/burn/bench/q_control/rolling.rs
+--- a/burn/bench/q_control/rolling.rs
++++ b/burn/bench/q_control/rolling.rs
+@@ -73,10 +73,8 @@
+                 |i, current, target| {
+                     let target = Target::Independent(target.ok_or(Error::Dimensions)?);
+-                    let view = views.get(i).ok_or(Error::Dimensions)?;
+-                    #[cfg(feature = "cube-lt")]
+-                    if let Some(rows) = &view.joint {
+-                        return view.batch.joint_loss(current, target, rows);
+-                    }
+-                    view.batch.loss(current, Some(target), None)
++                    views
++                        .get(i)
++                        .ok_or(Error::Dimensions)?
++                        .loss(current, Some(target), None)
+                 },
+             )?
+diff --git a/burn/bench/q_control/rolling/columns.rs b/burn/bench/q_control/rolling/columns.rs
+--- a/burn/bench/q_control/rolling/columns.rs
++++ b/burn/bench/q_control/rolling/columns.rs
+@@ -16,22 +16,4 @@
+     stride: usize,
+     raw: fn(&Tensor<1, K>) -> Result<CubeTensor, Error>,
+-}
+-
+-fn layout(dims: [usize; 2], width: usize, alignment: usize) -> Result<(usize, usize), Error> {
+-    if width == 0 || !alignment.is_power_of_two() {
+-        return Err(Error::Dimensions);
+-    }
+-    let len = dims[0].checked_mul(dims[1]).ok_or(Error::Dimensions)?;
+-    let stride = len
+-        .checked_next_multiple_of(alignment)
+-        .ok_or(Error::Dimensions)?;
+-    let total = (width - 1)
+-        .checked_mul(stride)
+-        .and_then(|x| x.checked_add(len))
+-        .ok_or(Error::Dimensions)?;
+-    if len == 0 || total > u32::MAX as usize / 4 {
+-        return Err(Error::Dimensions);
+-    }
+-    Ok((stride, total))
+ }
+
+@@ -44,6 +26,15 @@
+         let first = fields.first().ok_or(Error::EmptyBatch)?;
+         let dims = first.dims();
+-        let (stride, total) = layout(dims, fields.len(), alignment)?;
+-        let len = dims[0] * dims[1];
++        let len = dims[0].checked_mul(dims[1]).ok_or(Error::Dimensions)?;
++        let stride = len
++            .checked_next_multiple_of(alignment)
++            .ok_or(Error::Dimensions)?;
++        let total = (fields.len() - 1)
++            .checked_mul(stride)
++            .and_then(|x| x.checked_add(len))
++            .ok_or(Error::Dimensions)?;
++        if len == 0 || total > u32::MAX as usize / 4 {
++            return Err(Error::Dimensions);
++        }
+         // Do not pad after the last batch. The prefix and suffix removed
+         // by narrow must both be exact multiples of the alignment.
+@@ -99,16 +90,8 @@
+
+ pub(in crate::dqn) struct Stack {
+-    // The first column carries the observation rows alone or a full
+-    // online projection. An independent child column serves the critic.
+-    states: Column,
++    current: Column,
+     taken: Column<Int>,
+     base: Column,
+     live: Option<Continuation>,
+-}
+-
+-pub(in crate::dqn) struct View {
+-    pub(in crate::dqn) batch: Batch,
+-    #[cfg(feature = "cube-lt")]
+-    pub(in crate::dqn) joint: Option<Tensor<2>>,
+ }
+
+@@ -161,5 +144,9 @@
+             .transpose()?;
+         Ok(Self {
+-            states: Column::pack(Self::states(rows, sample, align)?, align, floats)?,
++            current: Column::pack(
++                rows.iter().map(|r| r.actions.current.clone()).collect(),
++                align,
++                floats,
++            )?,
+             taken: Column::pack(
+                 rows.iter().map(|r| r.actions.taken.clone()).collect(),
+@@ -171,40 +158,7 @@
+         })
+     }
+-    fn states(rows: &[Batch], sample: &Batch, align: usize) -> Result<Vec<Tensor<2>>, Error> {
+-        let separate = || rows.iter().map(|row| row.actions.current.clone()).collect();
+-        // Capacity includes the padding between steps. A combined column can
+-        // exceed the device's offset range even if both inputs fit separately.
+-        let [n, width] = sample.actions.current.dims();
+-        if n.checked_mul(2)
+-            .is_none_or(|m| layout([m, width], rows.len(), align).is_err())
+-        {
+-            return Ok(separate());
+-        }
+-        #[cfg(feature = "cube-lt")]
+-        {
+-            let Some(live) = &sample.successors else {
+-                return Ok(separate());
+-            };
+-            let [_, outputs] = live.argmax_order()?.dims();
+-            if layout([n, outputs], 2, 1).is_err() {
+-                return Ok(separate());
+-            }
+-            let device = sample.base.device();
+-            let mut states = Vec::with_capacity(rows.len());
+-            for row in rows {
+-                let Some(all) = row.joint_rows(&device)? else {
+-                    return Ok(separate());
+-                };
+-                states.push(all);
+-            }
+-            Ok(states)
+-        }
+-        #[cfg(not(feature = "cube-lt"))]
+-        Ok(separate())
+-    }
+-
+     pub(in crate::dqn) fn recorded_inputs(&self) -> Result<Vec<CubeTensor>, Error> {
+         let mut slots = vec![
+-            self.states.tensor()?,
++            self.current.tensor()?,
+             self.taken.tensor()?,
+             self.base.tensor()?,
+@@ -217,5 +171,5 @@
+     pub(in crate::dqn) fn private_snapshot(&self) -> Result<Self, Error> {
+         let value = Self {
+-            states: self.states.empty(),
++            current: self.current.empty(),
+             taken: self.taken.empty(),
+             base: self.base.empty(),
+@@ -237,5 +191,5 @@
+     // Resolve views before recording. A copy here would freeze the first
+     // group's data, so verify the final reshaped handles, not just narrow.
+-    pub(in crate::dqn) fn views(&self, width: usize) -> Result<Vec<View>, Error> {
++    pub(in crate::dqn) fn views(&self, width: usize) -> Result<Vec<Batch>, Error> {
+         let slots = self.recorded_inputs()?;
+         let id = |t: &CubeTensor| t.handle.memory.clone().binding().id();
+@@ -243,5 +197,5 @@
+             .map(|index| {
+                 let view = self.span(index)?;
+-                let inputs = view.batch.recorded_inputs()?;
++                let inputs = view.recorded_inputs()?;
+                 if slots.len() != inputs.len()
+                     || slots
+@@ -257,56 +211,26 @@
+     }
+
+-    fn span(&self, index: usize) -> Result<View, Error> {
+-        let states = self.states.get(index)?;
+-        #[cfg(feature = "cube-lt")]
+-        let (current, joint) = {
+-            let n = self.base.dims[0];
+-            if states.dims()[0] == n {
+-                (states, None)
+-            } else {
+-                if n.checked_mul(2) != Some(states.dims()[0]) {
+-                    return Err(Error::Dimensions);
+-                }
+-                let prefix = crate::_network::dense::first(&states, n).autodiff();
+-                (prefix, Some(states))
+-            }
+-        };
+-        #[cfg(not(feature = "cube-lt"))]
+-        let current = states;
+-        Ok(View {
+-            #[cfg(feature = "cube-lt")]
+-            joint,
+-            batch: Batch {
+-                actions: Actions {
+-                    current,
+-                    taken: self.taken.get(index)?,
+-                },
+-                base: self.base.get(index)?,
+-                successors: self
+-                    .live
+-                    .as_ref()
+-                    .map(|l| {
+-                        Ok::<_, Error>(Successors {
+-                            selector: l.selector,
+-                            support: Support::Order(l.order.get(index)?),
+-                            next: l.next.get(index)?,
+-                            root: Readout::Weighted(RootRule::Argmax),
+-                            weights: l.weights.get(index)?,
+-                            restore: None,
+-                        })
++    fn span(&self, index: usize) -> Result<Batch, Error> {
++        Ok(Batch {
++            actions: Actions {
++                current: self.current.get(index)?,
++                taken: self.taken.get(index)?,
++            },
++            base: self.base.get(index)?,
++            successors: self
++                .live
++                .as_ref()
++                .map(|l| {
++                    Ok::<_, Error>(Successors {
++                        selector: l.selector,
++                        support: Support::Order(l.order.get(index)?),
++                        next: l.next.get(index)?,
++                        root: Readout::Weighted(RootRule::Argmax),
++                        weights: l.weights.get(index)?,
++                        restore: None,
+                     })
+-                    .transpose()?,
+-            },
++                })
++                .transpose()?,
+         })
+     }
+ }
+-
+-#[test]
+-fn capacity_includes_alignment_and_rejects_only_the_combined_column() {
+-    assert_eq!(layout([3, 5], 2, 16).ok(), Some((16, 31)));
+-    assert!(layout([1024, 65536], 8, 64).is_ok());
+-    assert!(layout([2048, 65536], 8, 64).is_err());
+-    assert!(layout([usize::MAX, 2], 1, 64).is_err());
+-    assert!(layout([1024, 600_000], 1, 1).is_ok());
+-    assert!(layout([1024, 600_000], 2, 1).is_err());
+-}
+diff --git a/burn/bench/q_control/rolling/inputs.rs b/burn/bench/q_control/rolling/inputs.rs
+--- a/burn/bench/q_control/rolling/inputs.rs
++++ b/burn/bench/q_control/rolling/inputs.rs
+@@ -87,8 +87,5 @@
+         let expected = [if rule == Rule::Double { 1.5 } else { 3. }, -0., -2.];
+         let private = Stack::pack(std::slice::from_ref(&dense))?.private_snapshot()?;
+-        let view = private.views(1)?.pop().ok_or(Error::Output)?;
+-        #[cfg(feature = "cube-lt")]
+-        assert_eq!(view.joint.is_some(), rule == Rule::Double);
+-        let view = view.batch;
++        let [view]: [Batch; 1] = private.views(1)?.try_into().map_err(|_| Error::Output)?;
+         for batch in [&compact, &dense, &view] {
+             let actual = evaluate(batch)?;
+@@ -158,14 +155,5 @@
+             writes.upload(|| Ok(()))?;
+             for (view, expected) in views.iter().zip(expected) {
+-                assert_eq!(&columns(&view.batch), expected);
+-                #[cfg(feature = "cube-lt")]
+-                {
+-                    assert_eq!(view.joint.is_some(), bootstrap);
+-                    if let Some(joined) = &view.joint {
+-                        let n = view.batch.base.dims()[0];
+-                        let next = joined.clone().narrow(0, n, n).into_data();
+-                        assert_eq!(&next, expected.get(3).ok_or(Error::Output)?);
+-                    }
+-                }
++                assert_eq!(&columns(view), expected);
+             }
+             assert_eq!(columns(&batch[0]), before);

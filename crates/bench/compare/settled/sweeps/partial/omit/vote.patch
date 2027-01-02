@@ -1,0 +1,90 @@
+--- a/bench/compare/settled/sweeps/partial/partial.rs
++++ b/bench/compare/settled/sweeps/partial/partial.rs
+@@ -236,6 +236,68 @@
+     }
+ }
+ 
++// Each ballot removes the same round across slots. A short last round only affects a prefix.
++// Merge prefix and suffix samples without first rounding either mean.
++fn vote<A: PartialEq>(row: &Outcome<A>, tape: &[Draw<A>], hold: &Scores) -> String {
++    use arbolearn::root::BranchSamples;
++
++    let rounds = tape.len().div_ceil(W);
++    assert!(tape.len() >= 2 * W);
++    let all: Scores = std::array::from_fn(|i| row.policy[i].mean);
++    let mut omitted = vec![all; rounds];
++    for i in 0..W {
++        let scores = tape
++            .iter()
++            .skip(i)
++            .step_by(W)
++            .map(|x| x.value)
++            .collect::<Vec<_>>();
++        let mut left = vec![BranchSamples::new()];
++        for &x in &scores {
++            let mut sum = left.last().unwrap().clone();
++            sum.observe(x).unwrap();
++            left.push(sum);
++        }
++        assert_eq!(left.pop().unwrap().branch(()).unwrap().value, all[i]);
++        let mut right = BranchSamples::new();
++        for (j, mut prefix) in left.into_iter().enumerate().rev() {
++            prefix.merge(&right).unwrap();
++            let result = prefix.branch(()).unwrap();
++            assert_eq!(result.visits as usize, scores.len() - 1);
++            omitted[j][i] = result.value;
++            // Independent check on this small panel, outside the decision.
++            let mut check = scores.clone();
++            check.remove(j);
++            assert_eq!(result.value, mean(&check));
++            right.observe(scores[j]).unwrap();
++        }
++    }
++    let mut count = [0usize; W];
++    let mut packed = 0_u64;
++    let mut uniform = Vec::with_capacity(rounds);
++    for (j, votes) in omitted.iter().enumerate() {
++        let winner = top(votes, W);
++        count[winner] += 1;
++        packed |= (winner as u64) << (3 * j);
++        uniform.push(hold[winner]);
++    }
++    let mut l = 0;
++    for i in 1..W {
++        if count[i] > count[l] || (count[i] == count[l] && all[i] > all[l]) {
++            l = i;
++        }
++    }
++    let m = top(&all, W);
++    let changes = usize::from(tape[l].action != tape[m].action);
++    let tied = count.iter().filter(|&&n| n == count[l]).count();
++    format!(
++        "{l},{},{},{changes},{},{tied},{packed:x}",
++        hold[l],
++        mean(&uniform),
++        count[l]
++    )
++}
++
+ fn study<A, M>(
+     task: &str,
+     first: u64,
+@@ -305,7 +367,8 @@
+                     assert_eq!(actor.recommend(&root).unwrap(), [out.best().unwrap()]);
+                     assert_eq!(cursor.get(), budget);
+                     let stats = estimate.read(&out, &tape, &panel.holdout, k, r);
+-                    println!("{task},{seed},{mode:?},{stats}");
++                    let votes = vote(&out, &tape[..budget], &panel.holdout);
++                    println!("{task},{seed},{mode:?},{stats},{votes}");
+                 }
+             }
+             model = actor.model;
+@@ -324,7 +387,7 @@
+         floor: 0.04,
+     };
+     println!(
+-        "task,seed,mode,k,r,c,p,m,v,m0,v0,C,P,M,V,G,M0,V0,MM,VM,MS,VS,MF,VF,change_m,change_v,change_vm,ties,steps"
++        "task,seed,mode,k,r,c,p,m,v,m0,v0,C,P,M,V,G,M0,V0,MM,VM,MS,VS,MF,VF,change_m,change_v,change_vm,ties,steps,l,L,U,change_l,plurality,tied,ballots"
+     );
+     match task {
+         "cart" => study(

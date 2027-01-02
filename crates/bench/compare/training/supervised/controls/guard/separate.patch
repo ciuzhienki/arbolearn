@@ -1,0 +1,671 @@
+--- a/burn/src/_checkpoint.rs
++++ b/burn/src/_checkpoint.rs
+@@ -157,9 +157,5 @@
+ // incomplete pair. Verify the schema against the restored floating-point
+ // parameters before constructing any optimizer tensors.
+-fn load_optimizer(
+-    model: &impl Module,
+-    bytes: &Bytes,
+-    dqn_updates: Option<u64>,
+-) -> Result<ModuleOptimizer, RecordError> {
++fn load_optimizer(model: &impl Module, bytes: &Bytes) -> Result<ModuleOptimizer, RecordError> {
+     use burn::module::{ModuleVisitor, Param};
+
+@@ -167,5 +163,4 @@
+         tensors: HashMap<&'a str, &'a Tensor>,
+         scalars: BTreeMap<String, Scalar>,
+-        max_time: u64,
+         valid: bool,
+     }
+@@ -190,6 +185,5 @@
+             self.valid &= D <= 8
+                 && scalar("__rank") == Some(D)
+-                && scalar("momentum.time")
+-                    .is_some_and(|time| time > 0 && time as u64 <= self.max_time);
++                && scalar("momentum.time").is_some_and(|time| time > 0);
+             let value = param.val();
+             let shape = value.shape();
+@@ -204,8 +198,4 @@
+     let scalars = reader.scalars().clone();
+     let moments = reader.into_tensors()?;
+-    // A DQN update requires a model gradient. Per-parameter clocks may lag if a head is unused.
+-    if moments.is_empty() && dqn_updates.is_some_and(|n| n > 0) {
+-        return Err(invalid("trained DQN has no Adam state"));
+-    }
+     let mut tensors = HashMap::with_capacity(moments.len());
+     for t in &moments {
+@@ -217,5 +207,4 @@
+         tensors,
+         scalars,
+-        max_time: dqn_updates.unwrap_or(u64::MAX),
+         valid: true,
+     };
+@@ -385,6 +374,5 @@
+                 .map_err(|_| invalid("duplicate target parameter ID"))?;
+         }
+-        let dqn_updates = (self.spec.kind == Kind::Dqn).then_some(self.updates);
+-        let optimizer = load_optimizer(&online, &self.optimizer, dqn_updates)?;
++        let optimizer = load_optimizer(&online, &self.optimizer)?;
+         // Older runs can have a finite selected-action loss and an overflowing
+         // bias in another column. Check both snapshots before publishing either.
+--- a/burn/src/_checkpoint/tests.rs
++++ b/burn/src/_checkpoint/tests.rs
+@@ -302,5 +302,4 @@
+         (&time, None),
+         (&time, Some(Scalar::UInt(0))),
+-        (&time, Some(Scalar::UInt(checkpoint.updates + 1))),
+         (&time, Some(Scalar::Int(-1))),
+         (&time, Some(Scalar::Float(1.5))),
+@@ -313,8 +312,4 @@
+         reject(bad)?;
+     }
+-
+-    // An update needs at least one model gradient. A new optimizer cannot represent a trained DQN.
+-    let empty = crate::_adam::optimizer().into_bytes()?.shared();
+-    reject(AdamRecord::read(&empty)?)?;
+
+     // A parameter that has never received a gradient has no state. A rank
+--- a/burn/src/_adam/check.rs
++++ b/burn/src/_adam/check.rs
+@@ -11,8 +11,8 @@
+
+ // 2^64 is the first positive f32 whose square exceeds f32::MAX.
+-pub(super) const LIMIT: f32 = f32::from_bits((127 + 64) << 23);
++const LIMIT: f32 = f32::from_bits((127 + 64) << 23);
+
+ #[cfg(feature = "cube-adam")]
+-pub(super) mod cuda;
++mod cuda;
+
+ struct Check {
+@@ -237,25 +237,4 @@
+     }
+
+-    // A rolling fit requires one job per trainable f32 parameter.
+-    // Its optimizer checks those same reduced gradients as it reads them.
+-    #[cfg(feature = "profile-rolling")]
+-    pub(crate) fn scheduled(
+-        &mut self,
+-        model: &impl Module,
+-        loss: Tensor<1>,
+-    ) -> Result<(GradientsParams, cuda::Report), Error> {
+-        let (loss, gradients, check) = extract(model, loss)?;
+-        if loss.dims() != [1]
+-            || check.mixed
+-            || check.device_ok.is_some()
+-            || !self.scalars.is_empty()
+-        {
+-            return Err(Error::Output);
+-        }
+-        let group = check.cuda.ok_or(Error::Dimensions)?;
+-        let report = self.packed.scheduled(group, gradients.len())?;
+-        Ok((gradients, report))
+-    }
+-
+     fn push(&mut self, loss: Tensor<1>, check: Check) -> Result<(), Error> {
+         if loss.dims() != [1] {
+--- a/burn/src/_adam/check/cuda.rs
++++ b/burn/src/_adam/check/cuda.rs
+@@ -8,13 +8,4 @@
+ use burn_cubecl::{ops::numeric::zeros_client, tensor::CubeTensor};
+ use cubecl::{calculate_cube_count_elemwise, prelude::*, std::tensor::layout::linear::LinearView};
+-
+-// Unsigned magnitudes order finite values through infinity and every
+-// NaN payload. Both launch paths classify the same reduced f32 gradient.
+-#[cube]
+-pub(in crate::_adam) fn invalid_square(gradient: f32) -> bool {
+-    let limit = comptime!(crate::_adam::check::LIMIT.to_bits());
+-    let magnitude = u32::reinterpret(gradient) & 0x7fff_ffffu32;
+-    magnitude >= limit
+-}
+
+ #[cube(launch)]
+@@ -38,4 +29,5 @@
+         }
+     }
++    let limit = comptime!(crate::_adam::check::LIMIT.to_bits());
+     let count = comptime!(gradients.len());
+     #[unroll]
+@@ -43,7 +35,8 @@
+         let g = gradients.index(k);
+         if g.is_in_bounds(i) {
+-            // Keep the load inside the bounds check even on eager GPU predicates.
+-            let gradient = g.read(i);
+-            if invalid_square(gradient) {
++            // Unsigned magnitudes are ordered up through infinity and
++            // every NaN payload. Only invalid gradients issue an atomic.
++            let magnitude = u32::reinterpret(g.read(i)) & 0x7fff_ffffu32;
++            if magnitude >= limit {
+                 loss[index].fetch_or(0x7fc0_0000u32);
+             }
+@@ -114,13 +107,4 @@
+ }
+
+-/// A detached loss and one destination slot in the private report.
+-/// Only the matching optimizer step may consume this reservation.
+-#[cfg(feature = "profile-rolling")]
+-pub(crate) struct Report {
+-    pub(in crate::_adam) source: CubeTensor,
+-    pub(in crate::_adam) output: CubeTensor,
+-    pub(in crate::_adam) row: u32,
+-}
+-
+ /// A private vector shared only by the guards of one staged fit. No view
+ /// escapes until the final writer has been submitted on this stream.
+@@ -141,33 +125,10 @@
+
+     pub(super) fn push(&mut self, group: &Group) -> bool {
+-        if self.steps < 2 {
+-            return false;
+-        }
+-        let Some((output, slot)) = self.reserve(group) else {
+-            return false;
+-        };
+-        group.launch(output, Some(slot));
+-        true
+-    }
+-
+-    #[cfg(feature = "profile-rolling")]
+-    pub(super) fn scheduled(&mut self, group: Group, count: usize) -> Result<Report, crate::Error> {
+-        if group.gradients.len() != count {
+-            return Err(crate::Error::Dimensions);
+-        }
+-        let (output, row) = self.reserve(&group).ok_or(crate::Error::Dimensions)?;
+-        Ok(Report {
+-            source: group.loss,
+-            output: output.clone(),
+-            row,
+-        })
+-    }
+-
+-    fn reserve(&mut self, group: &Group) -> Option<(&CubeTensor, u32)> {
+-        if self.steps > u32::MAX as usize / size_of::<f32>()
++        if self.steps < 2
++            || self.steps > u32::MAX as usize / size_of::<f32>()
+             || self.used as usize >= self.steps
+             || group.gradients.is_empty()
+         {
+-            return None;
++            return false;
+         }
+         let loss = &group.loss;
+@@ -188,9 +149,9 @@
+             || output.handle.size() > u64::from(u32::MAX)
+         {
+-            return None;
+-        }
+-        let slot = self.used;
++            return false;
++        }
++        group.launch(output, Some(self.used));
+         self.used += 1;
+-        Some((output, slot))
++        true
+     }
+
+--- a/burn/src/_adam/cube.rs
++++ b/burn/src/_adam/cube.rs
+@@ -73,9 +73,5 @@
+ // Keep the compile-time branch outside the runtime flag. A fixed
+ // recording has no target arguments to index in its generated kernel.
+-#[allow(
+-    clippy::too_many_arguments,
+-    clippy::collapsible_if,
+-    clippy::indexing_slicing
+-)]
++#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+ fn step_kernel_group(
+     x: Sequence<LinearView<'_, f32>>,
+@@ -88,6 +84,4 @@
+     controls: Sequence<LinearView<'_, f32>>,
+     mut target: Sequence<LinearViewMut<'_, f32>>,
+-    source: Sequence<LinearView<'_, f32>>,
+-    output: Sequence<Box<[Atomic<u32>]>>,
+     row: u32,
+     base_rate: f32,
+@@ -111,8 +105,4 @@
+         eps = values.read_checked(start + 2);
+         sync = values.read_checked(start + 3) > 0.0f32;
+-        if i == 0 {
+-            let loss = source.index(0).read_checked(0usize);
+-            output[0][row as usize].fetch_or(u32::reinterpret(loss));
+-        }
+     }
+     let count = comptime!(x.len());
+@@ -121,15 +111,7 @@
+         let param = x.index(k);
+         if param.is_in_bounds(i) {
+-            let grad = g.index(k).read(i);
+-            if comptime!(rolling) {
+-                // Invalid gradients and the loss share the same zeroed slot.
+-                // Atomic OR makes multiple chunks idempotent, including -0.
+-                if crate::_adam::check::cuda::invalid_square(grad) {
+-                    output[0][row as usize].fetch_or(0x7fc0_0000u32);
+-                }
+-            }
+             let (value, first, second) = adam(
+                 param.read(i),
+-                grad,
++                g.index(k).read(i),
+                 old_m.index(k),
+                 old_v.index(k),
+@@ -269,6 +251,4 @@
+ struct Schedule<'a> {
+     controls: &'a CubeTensor,
+-    source: &'a CubeTensor,
+-    output: &'a CubeTensor,
+     row: u32,
+     target: &'a [CubeTensor],
+@@ -283,12 +263,8 @@
+     let fresh = first.fresh && schedule.is_none();
+     let mut controls = SequenceArg::new();
+-    let mut source = SequenceArg::new();
+-    let mut output = SequenceArg::new();
+     let mut target = SequenceArg::new();
+     let mut row = 0;
+     if let Some(step) = schedule {
+         controls.push(step.controls.clone().into_linear_view());
+-        source.push(step.source.clone().into_linear_view());
+-        output.push(step.output.clone().into_buffer_arg());
+         for slot in step.target {
+             target.push(slot.clone().into_linear_view());
+@@ -315,6 +291,6 @@
+     let count = calculate_cube_count_elemwise(&client, elements, dim);
+     step_kernel_group::launch(
+-        &client, count, dim, x, g, old_m, old_v, next, m, v, controls, target, source, output, row,
+-        rate, bias, eps, fresh,
++        &client, count, dim, x, g, old_m, old_v, next, m, v, controls, target, row, rate, bias,
++        eps, fresh,
+     );
+ }
+--- a/burn/src/_adam/cube/rolling.rs
++++ b/burn/src/_adam/cube/rolling.rs
+@@ -1,5 +1,5 @@
+ //! Reuse the grouped update with device-resident per-step controls.
+ use super::*;
+-use crate::{_adam::check::cuda::Report, Error};
++use crate::Error;
+ use burn::optim::ModuleOptimizer;
+ use std::sync::{Arc, Mutex};
+@@ -44,14 +44,5 @@
+
+     // Fail closed on fallback, parameter reorder, missing gradient, or divergent optimizer history.
+-    pub(crate) fn commit(&mut self, report: Report) -> Result<(), Error> {
+-        if report.row != self.row
+-            || [&report.source, &report.output].iter().any(|v| {
+-                v.handle.service != self.schedule.handle.service
+-                    || v.device != self.schedule.device
+-                    || v.handle.stream != self.schedule.handle.stream
+-            })
+-        {
+-            return Err(Error::Dimensions);
+-        }
++    pub(crate) fn commit(&mut self) -> Result<(), Error> {
+         let mut jobs = self.pending.lock().map_err(|_| Error::Output)?;
+         if self.row as usize >= self.schedule.shape().num_elements() / 4 {
+@@ -107,6 +98,4 @@
+                 Some(Schedule {
+                     controls: &self.schedule,
+-                    source: &report.source,
+-                    output: &report.output,
+                     row: self.row,
+                     target,
+--- a/burn/src/_adam/cube/tests.rs
++++ b/burn/src/_adam/cube/tests.rs
+@@ -160,48 +160,2 @@
+     compare(pair(&clone, 0.01, (x, None), g));
+ }
+-
+-#[cfg(feature = "profile-rolling")]
+-#[test]
+-fn a_finite_squared_overflow_in_any_chunk_rejects_the_whole_step() -> Result<(), crate::Error> {
+-    use super::{MAX_GROUP, rolling::Flow};
+-    use crate::{_adam::check::LIMIT, _cube::raw, _parallel::Pending};
+-    let d = Device::cuda(0);
+-    if !eager_cuda(&d) {
+-        return Ok(());
+-    }
+-    // The forward value is always 3.25. Check the first, middle and tail
+-    // optimizer launches independently, including a negative gradient.
+-    let n = 2 * MAX_GROUP + 1;
+-    for (index, factor) in [
+-        (0, LIMIT),
+-        (MAX_GROUP, -LIMIT),
+-        (n - 1, LIMIT),
+-        (n - 1, LIMIT.next_down()),
+-    ] {
+-        let weights = (0..n)
+-            .map(|_| Param::from_tensor(Tensor::<1>::zeros([1], &d).autodiff()))
+-            .collect::<Vec<_>>();
+-        let z = raw(&Tensor::<1>::zeros([1], &d)).ok_or(crate::Error::Output)?;
+-        let initial = weights
+-            .iter()
+-            .map(|p| [raw(&p.val().inner()).unwrap(), z.clone(), z.clone()])
+-            .collect();
+-        let s = Tensor::<2>::from_data([[0.004f32, 1., 1e-5, 0.]], &d);
+-        let schedule = raw(&s).ok_or(crate::Error::Output)?;
+-        let (mut flow, mut optimizer) = Flow::new(&initial, None, &schedule)?;
+-        let mut loss = Tensor::<1>::from_data([3.25f32], &d).autodiff();
+-        for (i, p) in weights.iter().enumerate() {
+-            let slope = if i == index { factor } else { 1.0 };
+-            loss = loss + p.val() * slope;
+-        }
+-        let mut batch = Pending::new(1);
+-        let next = batch.scheduled(weights, &mut optimizer, 0.004, loss, &mut flow)?;
+-        let report = batch.into_vector(&next)?.try_into_vec_as::<f32>().unwrap();
+-        if factor.abs() < LIMIT {
+-            assert_eq!(report, [3.25]);
+-        } else {
+-            assert!(matches!(report.as_slice(), [x] if x.is_nan()));
+-        }
+-    }
+-    Ok(())
+-}
+--- a/burn/src/_capture/groups.rs
++++ b/burn/src/_capture/groups.rs
+@@ -197,5 +197,6 @@
+             for i in 0..width {
+                 let loss = loss(i, &current, target.as_ref())?;
+-                current = pending.scheduled(current, &mut optimizer, rate, loss, &mut flow)?;
++                current = pending.step(current, &mut optimizer, rate, loss)?;
++                flow.commit()?;
+             }
+             let losses = pending.into_vector(&current)?;
+--- a/burn/src/_parallel.rs
++++ b/burn/src/_parallel.rs
+@@ -293,20 +293,4 @@
+     }
+
+-    #[cfg(feature = "profile-rolling")]
+-    pub(crate) fn scheduled<M: Module>(
+-        &mut self,
+-        model: M,
+-        optimizer: &mut ModuleOptimizer,
+-        rate: f64,
+-        loss: Tensor<1>,
+-        flow: &mut crate::_adam::rolling::Flow,
+-    ) -> Result<M, Error> {
+-        let (grads, report) = self.losses.scheduled(&model, loss)?;
+-        self.check_weights |= parameters::needs_check(rate, false);
+-        let next = optimizer.step(rate, model, grads);
+-        flow.commit(report)?;
+-        Ok(next)
+-    }
+-
+     // The staged model receives only additive Adam updates. A nonfinite
+     // coordinate cannot become finite in a later step of this fit.
+--- a/burn/src/supervised/tests/window.rs
++++ b/burn/src/supervised/tests/window.rs
+@@ -259,34 +259,2 @@
+     history(&live, &reference)
+ }
+-
+-#[test]
+-fn finite_loss_with_an_overflowing_adam_square_is_rejected_on_replay() -> TestResult {
+-    let device = Device::cuda(0);
+-    // Hidden activation and prediction both equal one, even with a large
+-    // feature. The slope of the squared loss is one on the failing row.
+-    let model = Mlp::from_weights(
+-        &MlpWeights {
+-            inputs: 1,
+-            hidden: 1,
+-            outputs: 1,
+-            data: vec![0., 1., 1., 0.],
+-        },
+-        &device,
+-    )?
+-    .with_reductions();
+-    let mut fit = Supervised::new(model, &device, MeanSquaredError, RATE)?;
+-    let good = fit.prepare(&[&([0.0f32], [1.0f32])])?;
+-    let bad = fit.prepare(&[&([2.0f32.powi(64)], [0.5f32])])?;
+-    assert_eq!(fit.update_prepared(&good)?, 0.);
+-    let before = fit.model().export()?;
+-    let mut window = fit.cuda_window(&[good, bad], 1)?;
+-    for order in [[0, 1], [1, 0]] {
+-        assert_eq!(window.update(&order, &[RATE; 2]), Err(Error::NonFiniteLoss));
+-        assert_eq!(window.step(), 1);
+-        assert_eq!(window.learner().model().export()?, before);
+-    }
+-    assert_eq!(window.update(&[0, 0], &[RATE; 2])?, [0., 0.]);
+-    assert_eq!(window.step(), 3);
+-    assert_eq!(window.learner().model().export()?, before);
+-    Ok(())
+-}
+--- a/burn/src/_checkpoint.rs
++++ b/burn/src/_checkpoint.rs
+@@ -55,5 +55,5 @@
+ /// A snapshot of a learner at an update boundary. Contains the model, Adam state, and any target network and sync counter. The caller owns the environment, feature encoding, replay buffer, and random streams.
+ ///
+-/// Use checkpoints from a trusted run with the same architecture, feature meanings, and training configuration. Burn reconstructs Adam on its default device. Saved moments must match both the parameter type and that device's default floating-point type. Use Burn's module records directly to transfer weights alone.
++/// Use checkpoints from a trusted training run with the same architecture, feature meanings, and training configuration. Use Burn's module records directly to transfer weights alone.
+ #[derive(Clone)]
+ pub struct Checkpoint {
+@@ -186,10 +186,8 @@
+                 && scalar("__rank") == Some(D)
+                 && scalar("momentum.time").is_some_and(|time| time > 0);
+-            let value = param.val();
+-            let shape = value.shape();
++            let shape = param.val().shape();
+             self.valid &= matches!((first, second), (Some(a), Some(b))
+                 if a.param_id == Some(id) && b.param_id == Some(id)
+-                    && a.shape == shape && b.shape == shape
+-                    && a.dtype == b.dtype && a.dtype == value.dtype());
++                    && a.shape == shape && b.shape == shape && a.dtype == b.dtype);
+         }
+     }
+@@ -214,12 +212,4 @@
+     }
+     let optimizer = crate::_adam::optimizer().from_bytes(bytes.clone())?;
+-    // Burn 0.22 loads moments on Device::default() with its default
+-    // precision. Check after materialization so settings are initialized.
+-    if !moments.is_empty() {
+-        let dtype = DType::from(burn::tensor::Device::default().settings().float_dtype);
+-        if moments.iter().any(|m| m.dtype != dtype) {
+-            return Err(invalid("restoring Adam would change the stored precision"));
+-        }
+-    }
+     if optimizer.to_record().len() != moments.len() {
+         return Err(invalid("incomplete Adam state"));
+@@ -270,5 +260,5 @@
+     /// # Errors
+     ///
+-    /// Reports format and file errors. The parent directory must already exist. If synchronizing the directory fails after replacement, the complete new file may already be visible.
++    /// Reports format and file errors. The parent directory must already exist.
+     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), RecordError> {
+         Ok(self.writer().auto_extension(false).write_to_file(path)?)
+@@ -370,8 +360,4 @@
+             })
+             .transpose()?;
+-        if let Some(frozen) = &target {
+-            crate::_network::check_parameters(frozen)
+-                .map_err(|_| invalid("duplicate target parameter ID"))?;
+-        }
+         let optimizer = load_optimizer(&online, &self.optimizer)?;
+         // Older runs can have a finite selected-action loss and an overflowing
+--- a/burn/src/_checkpoint/tests.rs
++++ b/burn/src/_checkpoint/tests.rs
+@@ -117,38 +117,4 @@
+ }
+
+-#[test]
+-fn duplicate_ids_in_the_target_cannot_replace_a_live_learner()
+--> Result<(), Box<dyn std::error::Error>> {
+-    use burn::module::{ModuleMapper, Param, ParamId};
+-    use burn::tensor::Tensor as Float;
+-
+-    #[derive(Default)]
+-    struct ReuseId(Option<ParamId>);
+-    impl ModuleMapper for ReuseId {
+-        fn map_float<const D: usize>(&mut self, mut param: Param<Float<D>>) -> Param<Float<D>> {
+-            param.id = *self.0.get_or_insert(param.id);
+-            param
+-        }
+-    }
+-
+-    let source = trained(17)?;
+-    let mut bad = source.checkpoint()?;
+-    let aliased = source.target().clone().map(&mut ReuseId::default());
+-    bad.target = Some(weights(&aliased)?);
+-    let mut live = trained(42)?;
+-    let mut control = live.clone();
+-    assert!(matches!(
+-        live.restore(&bad),
+-        Err(RecordError::Validation(_))
+-    ));
+-    assert_eq!(live.target().export()?, control.target().export()?);
+-    assert_eq!(live.model().export()?, control.model().export()?);
+-    assert_eq!(live.updates(), control.updates());
+-    let next = row(0.2, 1, -1.);
+-    assert_eq!(live.update(&[&next])?, control.update(&[&next])?);
+-    assert_eq!(live.model().export()?, control.model().export()?);
+-    Ok(())
+-}
+-
+ #[derive(Clone)]
+ struct AdamRecord {
+@@ -281,19 +247,4 @@
+     }
+     reject(small)?;
+-
+-    // Finite f64 values can turn into infinities in an f32 optimizer.
+-    // The tensors still agree in rank, shape, ID and type with each other.
+-    let mut wide = record.clone();
+-    for t in wide.tensors.iter_mut().filter(|t| t.param_id == Some(id)) {
+-        let bytes = 1e100_f64.to_le_bytes().repeat(t.shape.num_elements());
+-        *t = Tensor::new(
+-            t.name.clone(),
+-            DType::F64,
+-            t.shape.clone(),
+-            t.param_id,
+-            Bytes::from_bytes_vec(bytes),
+-        );
+-    }
+-    reject(wide)?;
+     for (key, value) in [
+         (&rank, None),
+--- a/burn/src/lib.rs
++++ b/burn/src/lib.rs
+@@ -1,5 +1,4 @@
+-//! Optional tensor models for [`mcts::learning`] and [`mcts::rl`]. The core Rust types need no device.
+-//!
+-//! - [`supervised::Supervised`] fits regression, classification, or several objectives on one network.
++//! Optional tensor models for [`mcts::rl`]. The core Rust environment and replay types need no device.
++//!
+ //! - [`Dqn`] learns from replay with a value for each legal action.
+ //! - [`Ppo`] and [`CategoricalPpo`] learn bounded continuous or masked discrete actions from fresh trajectories.
+@@ -165,17 +164,4 @@
+ }
+
+-/// Use the learner's error type in [`mcts::learning::evaluate_batches`].
+-impl From<mcts::root::Error> for Error {
+-    fn from(error: mcts::root::Error) -> Self {
+-        use mcts::root::Error;
+-        match error {
+-            Error::NoVisits => Self::EmptyBatch,
+-            Error::Dimensions => Self::Dimensions,
+-            Error::NonFinite => Self::NonFiniteLoss,
+-            Error::NoDecision | Error::InvalidRule => Self::Control(error.into()),
+-        }
+-    }
+-}
+-
+ impl From<control::Error> for Error {
+     fn from(error: control::Error) -> Self {
+@@ -188,5 +174,5 @@
+         f.write_str(match self {
+             Self::Dimensions => "expected positive representable model dimensions",
+-            Self::EmptyBatch => "expected a nonempty batch",
++            Self::EmptyBatch => "training needs a nonempty batch",
+             Self::InvalidUnits => "expected positive finite reward and value units",
+             #[cfg(any(feature = "cuda-fast", feature = "resident"))]
+--- a/burn/src/supervised/tests/heads.rs
++++ b/burn/src/supervised/tests/heads.rs
+@@ -221,5 +221,5 @@
+         assert!(std::ptr::eq(row, &dense.as_flattened()[3 * i..3 * i + 3]));
+     }
+-    let score = |row: &Row, values: &[f32]| -> Result<_, Error> {
++    let score = |row: &Row, values: &[f32]| -> Result<_, Box<dyn std::error::Error>> {
+         let logits = [f64::from(values[0]), f64::from(values[1])];
+         let [a, b, value] = row.1.map(f64::from);
+@@ -238,5 +238,5 @@
+             &rows,
+             width.try_into()?,
+-            |m, batch| m.predict_batch(batch.iter().map(|r| &r.0)),
++            |m, batch| Ok(m.predict_batch(batch.iter().map(|r| &r.0))?),
+             score,
+         )?;
+--- a/burn/src/supervised/heads.rs
++++ b/burn/src/supervised/heads.rs
+@@ -31,9 +31,8 @@
+ impl Heads {
+     pub(super) fn new(width: usize, columns: &[(usize, Objective)]) -> Result<Self, Error> {
+         let mut remaining = width;
+-        for &(n, objective) in columns {
+-            // A singleton softmax silently gives zero loss and zero gradient.
+-            if n == 0 || (n == 1 && objective == Objective::CrossEntropy) {
++        for &(n, _) in columns {
++            if n == 0 {
+                 return Err(Error::Dimensions);
+             }
+             remaining = remaining.checked_sub(n).ok_or(Error::Dimensions)?;
+--- a/burn/src/supervised/tests/heads.rs
++++ b/burn/src/supervised/tests/heads.rs
+@@ -107,15 +107,8 @@
+ fn malformed_blocks_and_invalid_later_targets_are_rejected() -> TestResult {
+     let device = default_device();
+     let model = learner(&device, CrossEntropy)?.model().clone();
+-    let single = Mlp::new(2, 4, 1, &device, 31)?;
+-    assert_eq!(
+-        Supervised::new(single.clone(), &device, CrossEntropy, RATE).err(),
+-        Some(Error::Dimensions)
+-    );
+-    Supervised::new(single, &device, MeanSquaredError, RATE)?;
+-    let invalid: [&[(usize, Objective)]; 6] = [
++    let invalid: [&[(usize, Objective)]; 5] = [
+         &[],
+-        &[(2, MeanSquaredError), (1, CrossEntropy)],
+         &[(0, CrossEntropy), (3, MeanSquaredError)],
+         &[(2, CrossEntropy)],
+         &[(4, MeanSquaredError)],
+--- a/burn/src/supervised.rs
++++ b/burn/src/supervised.rs
+@@ -46,7 +46,7 @@
+ /// How the learner interprets each network output and target.
+ #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+ pub enum Objective {
+-    /// Use one logit per class and at least two classes. For a binary target with positive probability `p`, use `[1. - p, p]`. Weights must be finite and nonnegative with positive mass per row. Normalize each row independently and average its cross entropy in natural logarithms over the batch.
++    /// Raw logits and finite nonnegative class weights. Each row must have positive mass. Normalize each row independently and average its cross entropy in natural logarithms over the batch.
+     CrossEntropy,
+     /// Real predictions and finite targets. Average squared errors over every element of every row.
+     MeanSquaredError,
+@@ -111,15 +111,14 @@
+     ///
+     /// # Errors
+     ///
+-    /// Rejects invalid widths (including fewer than two logits for cross entropy), duplicate or non-finite model parameters, and a learning rate that is not positive and finite in f32.
++    /// Rejects invalid widths, duplicate or non-finite model parameters, and a learning rate that is not positive and finite in f32.
+     pub fn new(
+         network: M,
+         device: &Device,
+         objective: Objective,
+         rate: f64,
+     ) -> Result<Self, Error> {
+-        let outputs = network.outputs();
+-        Self::with_heads(network, device, &[(outputs, objective)], rate)
++        Self::build(network, device, Heads::Single(objective), rate)
+     }
+
+     /// Train several objectives on the same examples and representation.
+@@ -137,7 +136,11 @@
+         heads: &[(usize, Objective)],
+         rate: f64,
+     ) -> Result<Self, Error> {
+-        let objective = Heads::new(network.outputs(), heads)?;
++        let layout = Heads::new(network.outputs(), heads)?;
++        Self::build(network, device, layout, rate)
++    }
++
++    fn build(network: M, device: &Device, objective: Heads, rate: f64) -> Result<Self, Error> {
+         check_width(network.inputs())?;
+         check_width(network.outputs())?;
+         check_rate(rate)?;

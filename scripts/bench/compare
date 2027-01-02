@@ -1,0 +1,230 @@
+#!/usr/bin/env bash
+# Compare a committed snapshot of Arbolearn against mctx, OpenSpiel, and two Rust crates on Othello.
+# Time one library at a time on one CPU core, then measure endgame accuracy on all but four cores.
+# Requires Linux, Git, GNU userland, taskset and Rust 1.91+. Python peers use uv and Python 3.12.
+# Populate dependency caches before offline runs. CPU and CUDA peers use separate environments under crates/bench/compare/target/python/.
+# Set ARBOLEARN_HARDWARE to a public ID in crates/bench/measurements/hardware.md if known.
+# Give each saved run its own directory in archives/lab/othello/. Keep historical evidence immutable.
+#
+# usage: scripts/bench/compare [-c <commit>] [-l <library>]... [-n <endgames>] [-k <core>] [-p timing|strength] [-s]
+#   -c  commit to measure (default: HEAD, working tree with -s)
+#   -l  a library to measure: mcts, mcts-puct, mcts-uct, mcts-zxqfl, mctrust, mctx, mctx-gpu, open_spiel (default: CPU implementations)
+#   -n  the endgames to generate (default: 1000)
+#   -k  the CPU core of the timing (default: first allowed core)
+#   -p  only this part (default: both)
+#   -s  print records for the working tree or -c revision without changing saved records or positions
+set -euo pipefail
+
+usage() {
+  sed -n '/^# usage:/,/^[^#]/{/^#/s/^# \{0,1\}//p}' "$0" >&2
+  exit 2
+}
+
+commit='' endgames=1000 core='' part='' libraries=() scratch=0
+while getopts c:l:n:k:p:s opt; do
+  case $opt in
+  c) commit=$OPTARG ;;
+  l) libraries+=("$OPTARG") ;;
+  n) endgames=$OPTARG ;;
+  k) core=$OPTARG ;;
+  p) part=$OPTARG ;;
+  s) scratch=1 ;;
+  *) usage ;;
+  esac
+done
+[[ $# -eq $((OPTIND - 1)) ]] || usage
+[[ -z $part || $part == timing || $part == strength ]] || usage
+[[ $endgames =~ ^[0-9]+$ ]] || usage
+[[ $part == timing || $endgames =~ [1-9] ]] || usage
+if [[ $part != strength ]]; then
+  if [[ -z $core ]]; then
+    core=$(awk '/^Cpus_allowed_list:/ {print $2}' /proc/self/status)
+    core=${core%%[-,]*}
+  fi
+  [[ $core =~ ^[0-9]+$ ]] || usage
+  taskset -c "$core" true
+fi
+threads=$(($(nproc) > 5 ? $(nproc) - 4 : 1))
+
+root=$(git -C "$(dirname -- "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)
+dir=$root/crates/bench/compare
+checkout=0
+if ((scratch)) && [[ -z $commit ]]; then
+  checkout=1
+fi
+commit=$(git -C "$root" rev-parse --verify --short --end-of-options "${commit:-HEAD}^{commit}")
+date=$(date -u +%F)
+machine=Unspecified
+if [[ -n ${ARBOLEARN_HARDWARE:-} ]]; then
+  if [[ ! $ARBOLEARN_HARDWARE =~ ^HW[1-9][0-9]*$ ]] || ! grep -q "^| $ARBOLEARN_HARDWARE |" "$root/crates/bench/measurements/hardware.md"; then
+    printf 'Choose a registered ARBOLEARN_HARDWARE ID or leave it unset.\n' >&2
+    exit 2
+  fi
+  machine=$ARBOLEARN_HARDWARE
+fi
+uct=0
+options=()
+local_rules=(mcts mcts-puct)
+if ((checkout)) || git -C "$root" grep -q '^[[:space:]]*Uct[[:space:]]*{' "$commit" -- src/search/_settings.rs; then
+  uct=1
+  local_rules+=(mcts-uct)
+else
+  options+=(--cfg arbolearn_no_uct)
+fi
+# The revision behind the original table predates action lists in evaluations and PUCT virtual loss.
+if ((! checkout)) && git -C "$root" grep -q 'pub struct Evaluated<U>' "$commit" -- src/driver.rs; then
+  options+=(--cfg arbolearn_legacy)
+fi
+((${#libraries[@]})) || libraries=("${local_rules[@]}" mcts-zxqfl mctrust mctx open_spiel)
+needs_cpu_python=0 needs_cuda_python=0
+declare -A seen=()
+for library in "${libraries[@]}"; do
+  case $library in
+  mctx | open_spiel) needs_cpu_python=1 ;;
+  mctx-gpu)
+    if [[ $part == strength ]]; then
+      printf 'mctx-gpu supports timing only. Select mctx for strength.\n' >&2
+      exit 2
+    fi
+    needs_cuda_python=1
+    ;;
+  mcts-uct)
+    if ((! uct)); then
+      printf 'Commit %s does not support UCT.\n' "$commit" >&2
+      exit 2
+    fi
+    ;;
+  mcts | mcts-puct | mcts-zxqfl | mctrust) ;;
+  *) usage ;;
+  esac
+  if [[ -v "seen[$library]" ]]; then
+    printf 'Repeated library %s. Use a separate run for each replicate.\n' "$library" >&2
+    exit 2
+  fi
+  seen[$library]=1
+done
+if [[ $part == timing ]] || ((needs_cuda_python && ${#libraries[@]} == 1)); then
+  endgames=0
+fi
+
+# JAX can load CUDA plugins even with JAX_PLATFORMS=cpu. A shared environment
+# would charge their startup memory to the CPU peer after the first GPU run.
+python_root=$dir/target/python
+prepare_comparison_python() {
+  local backend=$1 env_dir=$python_root/$1
+  if [[ ! -x $env_dir/bin/python ]]; then
+    uv venv -q -p 3.12 "$env_dir"
+  fi
+  uv pip install -q --python "$env_dir/bin/python" -r "$dir/python/requirements/$backend.txt"
+}
+if ((needs_cpu_python || needs_cuda_python)); then
+  unset PYTHONHOME PYTHONPATH
+fi
+if ((needs_cpu_python)); then
+  prepare_comparison_python cpu
+fi
+if ((needs_cuda_python)); then
+  prepare_comparison_python cuda
+  XLA_PYTHON_CLIENT_PREALLOCATE=false "$python_root/cuda/bin/python" -c 'import jax, sys
+if jax.devices()[0].platform != "gpu":
+    sys.exit("mctx-gpu needs a visible GPU. Use -l mctx for CPU timing.")'
+fi
+
+target=$dir/target
+mkdir -p "$target"
+# Keep transient sources beside the committed build. Cargo must create its
+# own target directory to mark it as a cache that it can later clean.
+snapshot=$(mktemp -d "$target/snapshot.XXXXXXXX")
+trap 'rm -rf -- "$snapshot"' EXIT
+if ((! checkout)); then
+  target=$target/committed
+fi
+# The selected revision supplies the library. The harness always comes from
+# this checkout, even when measuring an older library.
+runner=$(git -C "$root" rev-parse HEAD)
+inputs=(scripts/bench/compare crates/bench/compare/Cargo.toml crates/bench/compare/Cargo.lock crates/bench/compare/src)
+if ((needs_cpu_python || needs_cuda_python)); then
+  inputs+=(crates/bench/compare/python)
+fi
+if [[ -n $(git -C "$root" status --porcelain -- "${inputs[@]}") ]]; then
+  runner+=+dirty
+fi
+if ((checkout)); then
+  harness=$dir
+else
+  # Resolve the current harness's relative path dependency inside the selected revision.
+  paths=(Cargo.toml src)
+  # Older revisions kept these workspace members at the repository root.
+  for member in crates/bench/runner crates/bench crates/{envs,mdp,numerics,sampling,validation} bench envs validation; do
+    if git -C "$root" cat-file -e "$commit:$member/Cargo.toml" 2>/dev/null; then
+      paths+=("$member/Cargo.toml" "$member/src")
+    fi
+  done
+  git -C "$root" archive "$commit" "${paths[@]}" | tar -x -C "$snapshot"
+  harness=$snapshot/crates/bench/compare
+  mkdir -p "$harness"
+  cp -R "$dir/Cargo.toml" "$dir/src" "$harness/"
+  # Older snapshots called the local package mcts. Alias only the path dependency
+  # in the staged harness, keeping the crates.io competitor on its own version.
+  if sed -n '/^\[package\]/,/^\[/p' "$snapshot/Cargo.toml" | grep -E '^name[[:space:]]*=[[:space:]]*"mcts"' >/dev/null; then
+    sed -i '/^arbolearn[[:space:]]*=/s/{/{ package = "mcts",/' "$harness/Cargo.toml"
+  fi
+  if [[ -f $dir/Cargo.lock ]]; then
+    cp "$dir/Cargo.lock" "$harness/"
+  fi
+fi
+export ARBOLEARN_BENCH_HARNESS="$runner"
+if ((checkout)) && [[ -n $(git -C "$root" status --porcelain -- Cargo.toml Cargo.lock src crates/{mdp,numerics,sampling}) ]]; then
+  commit+=+dirty
+fi
+cd "$root"
+cargo rustc --release --quiet --manifest-path "$harness/Cargo.toml" --target-dir "$target" -- "${options[@]}"
+# Keep running the same executable if a later build replaces the cached binary.
+bin=$snapshot/arbolearn-compare
+cp "$target/release/arbolearn-compare" "$bin"
+if ((scratch)); then
+  out=$snapshot/out
+  mkdir -p "$out"
+  exec 3>&1
+else
+  mkdir -p "$root/archives/lab/othello"
+  out=$(mktemp -d "$root/archives/lab/othello/run.XXXXXXXX")
+  printf 'Saving this run in %s\n' "$out" >&2
+  {
+    printf 'library=%s\nharness=%s\n' "$commit" "$runner"
+    printf 'binary_sha256=%s\n' "$(sha256sum <"$bin" | cut -d' ' -f1)"
+    printf 'lock_sha256=%s\n' "$(sha256sum <"$harness/Cargo.lock" | cut -d' ' -f1)"
+    rustc --version
+  } >"$out/build.txt"
+  exec 3>"$out/records.jsonl"
+fi
+"$bin" positions "$out" "$endgames"
+
+if [[ $part != strength ]]; then
+  for library in "${libraries[@]}"; do
+    case $library in
+    mctx) cmd=("$python_root/cpu/bin/python" "$dir/python/mctx_bench.py" timing cpu "$out" "$date" "$machine") ;;
+    mctx-gpu) cmd=("$python_root/cuda/bin/python" "$dir/python/mctx_bench.py" timing gpu "$out" "$date" "$machine") ;;
+    open_spiel) cmd=("$python_root/cpu/bin/python" "$dir/python/openspiel_bench.py" timing "$out" "$date" "$machine") ;;
+    *) cmd=("$bin" timing "$library" "$out" "$commit" "$date" "$machine") ;;
+    esac
+    taskset -c "$core" "${cmd[@]}" >&3
+  done
+fi
+if [[ $part != timing ]]; then
+  for library in "${libraries[@]}"; do
+    case $library in
+    mctx-gpu) continue ;;
+    mctx) cmd=("$python_root/cpu/bin/python" "$dir/python/mctx_bench.py" strength "$out" "$date" "$machine" $((threads < 8 ? threads : 8))) ;;
+    open_spiel) cmd=("$python_root/cpu/bin/python" "$dir/python/openspiel_bench.py" strength "$out" "$date" "$machine" "$threads") ;;
+    *) cmd=("$bin" strength "$library" "$out" "$commit" "$date" "$machine" "$threads") ;;
+    esac
+    "${cmd[@]}" >&3
+  done
+fi
+exec 3>&-
+if ((! scratch)); then
+  # A failed run still has its partial JSONL. Only publish the summary when complete.
+  "$bin" collect <"$out/records.jsonl" >"$out/benchmarks.tmp"
+  mv "$out/benchmarks.tmp" "$out/benchmarks.json"
+fi

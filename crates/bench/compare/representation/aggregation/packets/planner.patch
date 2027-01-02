@@ -1,0 +1,21 @@
+--- a/src/search/model/_driver.rs
++++ b/src/search/model/_driver.rs
+@@ -109,7 +109,17 @@
+             if packet <= 1 {
+                 tree.serial_packet()
+             } else {
+-                packet.min(tree.packet_limit())
++                let bound = packet.min(tree.packet_limit());
++                // A fresh planner drains the previous round and never retries a
++                // cancelled leaf. Route the last slots in smaller packets so a
++                // cached visit cannot jump ahead of a blocked expansion.
++                match tree.core.config.node_limit {
++                    Some(cap) => {
++                        let used = u32::try_from(tree.core.store.nodes.len()).unwrap_or(u32::MAX);
++                        bound.min(cap.saturating_sub(used).max(1))
++                    }
++                    None => bound,
++                }
+             }
+         },
+         limit,

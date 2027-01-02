@@ -1,0 +1,118 @@
+--- a/src/rl/control/_table/_learner.rs
++++ b/src/rl/control/_table/_learner.rs
+@@ -104,4 +104,25 @@
+                 let next = &row.next.observation;
+-                let future =
+-                    table.expected_with(next, policy, critic, |a| pending(&next.state, a))?;
++                next.check_actions()?;
++                let future = if let Some(other) = critic
++                    && !policy.branch_rule().uses_scores()
++                {
++                    // Only the payoffs matter for a fixed distribution.
++                    with_values(&next.actions, other.lookup(&next.state), |q| {
++                        next.expectation(policy, q, None)
++                    })
++                } else {
++                    let lookup = table.lookup(&next.state);
++                    with_values(
++                        &next.actions,
++                        |a| pending(&next.state, a).unwrap_or_else(|| lookup(a)),
++                        |scores| match critic {
++                            Some(other) => {
++                                with_values(&next.actions, other.lookup(&next.state), |q| {
++                                    next.expectation(policy, scores, Some(q))
++                                })
++                            }
++                            None => next.expectation(policy, scores, None),
++                        },
++                    )
++                }?;
+                 edge.apply(future)
+--- a/src/rl/control/_table.rs
++++ b/src/rl/control/_table.rs
+@@ -113,3 +113,3 @@
+     pub fn greedy_value(&self, obs: &Discrete<S, A>) -> Option<f64> {
+-        winner(&obs.actions, self.lookup(&obs.state)).map(|(_, value)| value)
++        crate::root::first_max(obs.actions.iter().map(self.lookup(&obs.state))).map(|(_, v)| v)
+     }
+@@ -127,47 +127,6 @@
+     ) -> Result<f64, Error> {
+-        self.expected_with(obs, &policy, None, |_| None)
+-    }
+-
+-    fn expected_with(
+-        &self,
+-        obs: &Discrete<S, A>,
+-        policy: &impl DecisionRule<Discrete<S, A>, A>,
+-        critic: Option<&Self>,
+-        pending: impl Fn(&A) -> Option<f64>,
+-    ) -> Result<f64, Error> {
+         obs.check_actions()?;
+-        let branch = policy.branch_rule();
+-        let read = |scores: &[f64], payoffs: Option<&[f64]>| match branch {
+-            BranchRule::Weighted(r) => match payoffs {
+-                Some(q) => r.expected_with(scores, q),
+-                None => r.expected(scores),
+-            },
+-            BranchRule::Prior(update) => {
+-                obs.with_prior(policy, update, scores, payoffs, |v, _, _| Ok(v))
+-            }
+-        };
+-        if let Some(other) = critic
+-            && !branch.uses_scores()
+-        {
+-            // Fixed distributions need only the payoff row.
+-            return Ok(with_values(&obs.actions, other.lookup(&obs.state), |q| {
+-                read(q, None)
+-            })?);
+-        }
+-        let lookup = self.lookup(&obs.state);
+-        let score = |a: &A| pending(a).unwrap_or_else(|| lookup(a));
+-        // Table writes and staged updates are finite. A second table needs just one lookup for Argmax. Other greedy rules average tied payoffs.
+-        if let BranchRule::Weighted(r) = branch
+-            && r.is_greedy()
+-            && (critic.is_none() || r == Rule::Argmax)
+-        {
+-            let (action, value) = winner(&obs.actions, score).ok_or(Error::NoActions)?;
+-            return Ok(critic.map_or(value, |other| other.value(&obs.state, action)));
+-        }
+-        Ok(with_values(&obs.actions, score, |scores| match critic {
+-            Some(other) => with_values(&obs.actions, other.lookup(&obs.state), |q| {
+-                read(scores, Some(q))
+-            }),
+-            None => read(scores, None),
+-        })?)
++        with_values(&obs.actions, self.lookup(&obs.state), |values| {
++            Ok(obs.expectation(&policy, values, None)?)
++        })
+     }
+@@ -224,7 +183,2 @@
+ }
+-
+-fn winner<A>(actions: &[A], score: impl Fn(&A) -> f64) -> Option<(&A, f64)> {
+-    let (index, value) = crate::root::first_max(actions.iter().map(score))?;
+-    Some((actions.get(index)?, value))
+-}
+
+--- a/src/rl/control.rs
++++ b/src/rl/control.rs
+@@ -245,2 +245,19 @@
+
++    fn expectation(
++        &self,
++        rule: &impl DecisionRule<Self, A>,
++        scores: &[f64],
++        critic: Option<&[f64]>,
++    ) -> Result<f64, root::Error> {
++        match rule.branch_rule() {
++            BranchRule::Weighted(r) => match critic {
++                Some(q) => r.expected_with(scores, q),
++                None => r.expected(scores),
++            },
++            BranchRule::Prior(update) => {
++                self.with_prior(rule, update, scores, critic, |v, _, _| Ok(v))
++            }
++        }
++    }
++
+     /// Checks that this is a nonempty set of legal actions. Small sets need no allocation.

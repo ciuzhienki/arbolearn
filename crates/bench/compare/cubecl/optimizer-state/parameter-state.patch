@@ -1,0 +1,172 @@
+diff --git a/src/optim/module/base.rs b/src/optim/module/base.rs
+--- a/src/optim/module/base.rs
++++ b/src/optim/module/base.rs
+@@ -75,6 +75,14 @@
+         self.state
+             .downcast_ref::<T>()
+             .expect("The dynamic optimizer state should match the optimizer state type.")
++    }
++
++    // The same state type can represent parameters of different ranks.
++    pub(super) fn try_ref<S: RecordState, const D: usize>(&self) -> Option<&S> {
++        if self.rank != D {
++            return None;
++        }
++        self.state.downcast_ref()
+     }
+ 
+     /// The rank of the parameter this state belongs to.
+diff --git a/src/optim/module/module_optimizer.rs b/src/optim/module/module_optimizer.rs
+--- a/src/optim/module/module_optimizer.rs
++++ b/src/optim/module/module_optimizer.rs
+@@ -195,6 +195,40 @@
+             .expect("Should match at least one parameter group.")
+     }
+ 
++    /// Borrow an existing state by parameter ID, rank and concrete state type.
++    ///
++    /// Returns `None` for an absent state or a rank or type mismatch. The state
++    /// type does not identify the optimizer or its configuration. This operation
++    /// neither migrates tensors to the parameter device nor serializes them.
++    pub fn parameter_state<S: crate::RecordState, const D: usize>(
++        &self,
++        parameter: &Param<Tensor<D>>,
++    ) -> Option<&S> {
++        let context = self.param_context.get(&parameter.id)?;
++        context.state.try_ref::<S, D>()
++    }
++
++    /// Replace an existing state without changing optimizer routing or clipping.
++    ///
++    /// Returns the supplied state unchanged on the same mismatches as
++    /// [`parameter_state`](Self::parameter_state). The caller must preserve the
++    /// optimizer's invariants, including moment shapes and step counters.
++    /// Stage changes on a clone to commit several replacements together.
++    pub fn replace_parameter_state<S: crate::RecordState, const D: usize>(
++        &mut self,
++        parameter: &Param<Tensor<D>>,
++        state: S,
++    ) -> Result<(), S> {
++        if let Some(context) = self.param_context.get_mut(&parameter.id)
++            && context.state.try_ref::<S, D>().is_some()
++        {
++            context.state = DynState::create(state, D);
++            Ok(())
++        } else {
++            Err(state)
++        }
++    }
++
+     /// Decompose the optimizer state into a serializable [`OptimizerRecord`].
+     pub fn to_record(&self) -> OptimizerRecord {
+         let mut tensors = Vec::new();
+@@ -552,6 +586,109 @@
+         SgdConfig::new().init()
+     }
+ 
++    #[test]
++    fn parameter_state_requires_existing_id_rank_and_type() {
++        use crate::AdamState;
++
++        let device = Device::default().autodiff();
++        let model = make_model(&device);
++        let mut optim = AdamConfig::new().init();
++        let weight = &model.layer_a.weight;
++        assert!(optim.parameter_state::<AdamState<2>, _>(weight).is_none());
++
++        let x = Tensor::<2>::ones([2, 4], &device);
++        let _ = optim.step(lr(), model.clone(), make_grads(&model, x));
++        let saved: &AdamState<2> = optim.parameter_state(weight).unwrap();
++        let state = saved.clone();
++        let wrong_rank = Param::initialized(weight.id, Tensor::<1>::zeros([16], &device));
++        let missing = make_model(&device).layer_a.weight;
++
++        assert!(
++            optim
++                .parameter_state::<AdamState<2>, _>(&wrong_rank)
++                .is_none()
++        );
++        assert!(optim.parameter_state::<(), _>(weight).is_none());
++        assert!(optim.replace_parameter_state(weight, ()).is_err());
++        assert!(
++            optim
++                .replace_parameter_state(&wrong_rank, state.clone())
++                .is_err()
++        );
++        assert!(optim.replace_parameter_state(&missing, state).is_err());
++        assert!(optim.parameter_state::<AdamState<2>, _>(&missing).is_none());
++        let unchanged: &AdamState<2> = optim.parameter_state(weight).unwrap();
++        assert_eq!(unchanged.momentum.time, 1);
++    }
++
++    #[test]
++    fn staged_parameter_state_preserves_groups_and_does_not_mutate_snapshots() {
++        use crate::AdamState;
++
++        let device = Device::default().autodiff();
++        let model = make_model(&device);
++        let mut optim = sgd().with_group(
++            ParamGroup::from_predicate("layer_a"),
++            AdamConfig::new().build(),
++            Some(GradientClipping::Value(0.01)),
++        );
++        let x = Tensor::<2>::ones([2, 4], &device);
++        let model = optim.step(lr(), model.clone(), make_grads(&model, x.clone()));
++        let weight = &model.layer_a.weight;
++        let mut reference = optim.clone();
++        let next = reference.step(lr(), model.clone(), make_grads(&model, x.clone().neg()));
++        let replacement: &AdamState<2> = reference.parameter_state(weight).unwrap();
++        let mut failed = optim.clone();
++        assert!(
++            failed
++                .replace_parameter_state(weight, replacement.clone())
++                .is_ok()
++        );
++        assert!(
++            failed
++                .replace_parameter_state(&model.layer_b.weight, replacement.clone())
++                .is_err()
++        );
++        drop(failed);
++        let mut staged = optim.clone();
++        assert!(
++            staged
++                .replace_parameter_state(weight, replacement.clone())
++                .is_ok()
++        );
++
++        let original: &AdamState<2> = optim.parameter_state(weight).unwrap();
++        let updated: &AdamState<2> = staged.parameter_state(weight).unwrap();
++        assert_eq!(original.momentum.time, 1);
++        assert_eq!(updated.momentum.time, 2);
++        let before = optim.param_context.get(&weight.id).unwrap();
++        let after = staged.param_context.get(&weight.id).unwrap();
++        assert!(Arc::ptr_eq(&before.optim, &after.optim));
++        assert_eq!(before.path, after.path);
++        assert!(matches!(
++            after.grad_clipping,
++            Some(GradientClipping::Value(_))
++        ));
++        assert!(
++            staged
++                .parameter_state::<AdamState<2>, _>(&model.layer_b.weight)
++                .is_none()
++        );
++
++        // A regular optimizer step consumes the replacement on this parameter.
++        let actual = staged.step(lr(), next.clone(), make_grads(&next, x.clone()));
++        let expected = reference.step(lr(), next.clone(), make_grads(&next, x));
++        actual
++            .layer_a
++            .weight
++            .val()
++            .into_data()
++            .assert_approx_eq::<f32>(
++                &expected.layer_a.weight.val().into_data(),
++                Tolerance::absolute(1e-6),
++            );
++    }
++
+     /// to_record / load_record must fully preserve a stateful optimizer's internal state so that
+     /// a step on the restored optimizer is numerically identical to one taken on the original.
+     #[test]

@@ -1,0 +1,15 @@
+# Preserve the frozen projection shape
+
+The [first implementation](narrow.patch) changes the number of rows passed to the matrix library. Ten of 22 development comparisons differed, though all met tolerance and agreed on decisions. On both Cliff sizes and all three small DQN tasks, losses or parameters differed. Neither reading compact successor rows as one long table nor rounding near ties can support a general claim of bit equality.
+
+## One corrective design
+
+Use the single correction reserved in the [plan](plan.md) to address shape and memory traffic together. Restrict this prototype to eager CUDA and first-legal-maximum roots. Within one target interval group steps by their exact number of live rows. For a group with m live rows per step, combine features by **f32 bit identity**, including the sign of zero. If there are at most m distinct observations across those steps, assign them to one common m-row input and fill unused rows with harmless finite padding. Otherwise use the old path. This needs no change to the matrix dimensions, prior, ordering of legal moves, discounts, rewards, online pass, adjoint or optimizer. Compute the frozen scores on the first use, clear the cache on the actual copy notification and keep all effects local to one submission.
+
+Let f be the map from an original compact row i to its representative. When restoring each live transition, evaluate the original legal ranks at i and the target scores at f(i). Use online scores at i when the selector differs, otherwise use the same target scores at f(i). Features in different rows can carry different legal orders. The map concerns **only** the payoff tensor. Read it in the existing warp computation, without an intermediate gather kernel. Separating features by row count trades some sharing for a better chance of identical output. Equal matrix dimensions do not guarantee equal rounding at all row offsets, pitches or alignments. Measure equality first.
+
+Count the extra host reads and retained indices. This version is intended for fixed replays with repeated small state spaces. It can waste setup time with mostly unique inputs. Check a short group, terminal-only steps, distinct rows exceeding capacity, different masks at identical features, mixed restoration order and sync boundaries. The original negative controls remain. Do not use the CPU labels to fill the table.
+
+### Timing diagnostic
+
+The negative control at sync one has no eligible pair, yet the first two observations averaged a 41% slowdown. Record device frequency and temperature during subsequent collections and inspect every slow case. No censoring by frequency. If the correction preserves all results and has a credible work reduction but the process comparisons are noisy, run a separate matched timing diagnostic with alternating order inside long-lived processes. Do not mix the clocks or call the diagnostic confirmatory. Keep the original timing rule and all originally committed inputs. No validation input has been used.

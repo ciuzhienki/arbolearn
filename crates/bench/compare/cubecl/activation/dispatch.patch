@@ -1,0 +1,46 @@
+--- a/src/_residual.rs
++++ b/src/_residual.rs
+@@ -1,12 +1,9 @@
+ //! Spatial policy and value heads for a fixed grid of features.
+
+-#[cfg(feature = "cube-linear")]
+-use crate::_network::rectifier::relu;
+ use crate::_network::{check_width, dense, heads, read};
+ use crate::{Device, Error, Network};
+ use burn::module::{Module, Param};
+ use burn::nn::{Linear, PaddingConfig2d, conv::Conv2d};
+-#[cfg(not(feature = "cube-linear"))]
+ use burn::tensor::activation::relu;
+ use burn::tensor::{Tensor, TensorData};
+ use mcts::rng::Rng;
+--- a/src/_network/dense/project.rs
++++ b/src/_network/dense/project.rs
+@@ -24,9 +24,6 @@
+     fn bias_gradient(dy: FloatTensor<Self>) -> FloatTensor<Self> {
+         Self::linear_bias_backward(dy)
+     }
+-    fn activation_gradient(out: FloatTensor<Self>, dy: FloatTensor<Self>) -> FloatTensor<Self> {
+-        Self::relu_backward(out, dy)
+-    }
+     fn input_gradient(w: FloatTensor<Self>, dy: FloatTensor<Self>) -> FloatTensor<Self> {
+         Self::linear_x_backward(w, dy)
+     }
+@@ -47,9 +44,6 @@
+
+     fn bias_gradient(dy: FloatTensor<Self>) -> FloatTensor<Self> {
+         super::cube::bias_gradient(dy)
+-    }
+-    fn activation_gradient(out: FloatTensor<Self>, dy: FloatTensor<Self>) -> FloatTensor<Self> {
+-        super::super::rectifier::gradient(out, dy)
+     }
+     #[cfg(feature = "cube-blas")]
+     fn input_gradient(w: FloatTensor<Self>, dy: FloatTensor<Self>) -> FloatTensor<Self> {
+@@ -80,7 +74,7 @@
+         let (x, w, activation) = ops.state;
+         let mut grad = grads.consume::<B>(&ops.node);
+         if let Some(out) = activation {
+-            grad = B::activation_gradient(out, grad);
++            grad = B::relu_backward(out, grad);
+         }
+         debug_assert_eq!(input.is_some(), w.is_some());
+         debug_assert_eq!(weight.is_some(), x.is_some());

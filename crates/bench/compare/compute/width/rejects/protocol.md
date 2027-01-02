@@ -1,0 +1,14 @@
+# Root Elimination with Native Game Proofs
+
+## One Correction Before New Data
+
+Resume the [root comparison](../barriers/protocol.md) with its original schedule, matched controls, budgets, paired scoring, and stopping rules. That protocol incorrectly assumed that the game adapters supplied no proof bounds. The [first collection](../barriers/README.md) stopped on the control selection set. Do not use any of its instances for selection, scoring, or timing here. Start with [fresh keys](../../../../measurements/samples.md) (`commitments.json`) for every stage. Use exactly the same executable. Keep the earlier screen, validation, and both confirmation keys sealed.
+
+The game adapters declare valid utility ranges, with a constant sum in Dots and Boxes. Keep the resulting proof updates, pruning, and possible early exits in **all** methods. This comparison asks whether changing the planned phase quotas improves the ordinary planner. Exact per-action counts describe the schedule on a fresh root without pruning. They need not describe an actual game search with pruning. The scorer uses no solved action values to guide online decisions.
+
+## Proof and Visit Checks
+
+- Confirm the actual budget and candidate masks on every row using the existing worker assertions and [independent reader](../divisor/decode.py). On both games a search below budget must have reported `Solved` inside the worker. Check its choice against the best exact score. Abort on any disagreement. At budget, the records cannot distinguish a coincident proof from exhaustion.
+- For W and M report each nominal profile, actual peak visit count, and frequency of visiting every admitted action. Report departures on both early and full searches. In the scheduling task without proof bounds, the search must spend its budget, cover the same admitted set, and have the exact planned peak. Test every individual count with the existing [synthetic check](../barriers/test_barriers.py) on both budgets for all widths from two to 16. Pruning can also change the eligible set during a game.
+- Keep all decisions. Report the number of early stops and unused visits per task, method, and budget. Charge all actual search effort. Spend no unused visits on other decisions. Reject repeated instances within or across stages. Check overlap with the failed selection by the ordered pair of bitboards, the occupied edge set, or the unordered job list. Reconstruct these identities independently of any policy choice.
+- The primary comparison remains W16 versus T16. Apply the [unchanged thresholds](../divisor/protocol.md#screening-criteria), including the family of four paired intervals and separate severe loss counts. A screening pass allows a new validation stage. A one-standard-error threshold only controls further spending. Do not change a default or publish a speed claim from the screen.

@@ -1,0 +1,500 @@
+diff --git a/crates/device/src/cuda/targets/search.rs b/crates/device/src/cuda/targets/search.rs
+index d04f319..1825ac8 100644
+--- a/crates/device/src/cuda/targets/search.rs
++++ b/crates/device/src/cuda/targets/search.rs
+@@ -183,6 +183,7 @@ fn labels<F: Float>(
+                     params,
+                     row,
+                     expanded,
++                    params[1],
+                     tree,
+                     frozen,
+                     data,
+@@ -204,6 +205,7 @@ fn labels<F: Float>(
+                     params,
+                     row,
+                     expanded,
++                    params[1],
+                     tree,
+                     frozen,
+                     data,
+diff --git a/crates/device/src/forest/estimates.rs b/crates/device/src/forest/estimates.rs
+index a88b992..b40b879 100644
+--- a/crates/device/src/forest/estimates.rs
++++ b/crates/device/src/forest/estimates.rs
+@@ -198,6 +198,7 @@ impl Forest {
+                         block.header,
+                         row,
+                         n,
++                        block.span,
+                         block.tree,
+                         block.frozen,
+                         block.data,
+@@ -219,6 +220,7 @@ impl Forest {
+                     block.header,
+                     row,
+                     n,
++                    block.span,
+                     block.tree,
+                     block.frozen,
+                     block.data,
+diff --git a/crates/device/src/forest/span.rs b/crates/device/src/forest/span.rs
+new file mode 100644
+index 0000000..8784fd1
+--- /dev/null
++++ b/crates/device/src/forest/span.rs
+@@ -0,0 +1,36 @@
++//! One certified upper bound for every interior read of this CPU block.
++
++use crate::kernel::{PREFIX, SUPPORT_COUNT};
++
++pub(super) fn limit(tags: &[u32], width: u32) -> u32 {
++    let mut end = 0;
++    for &tag in tags {
++        // Unused and terminal nodes have no outgoing branches. Only a
++        // strict prefix or packed row certifies that its tail is empty.
++        if tag != 0 {
++            let count = tag & SUPPORT_COUNT;
++            if tag & PREFIX == 0 || count == 0 || count >= width {
++                return width;
++            }
++            end = end.max(count);
++        }
++    }
++    if end == 0 { width } else { end }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn the_whole_block_must_allow_a_shorter_scan() {
++        let packed = PREFIX | 0x4000_0000;
++        let short = [0, PREFIX | 2, packed | 4, 0];
++        assert_eq!(limit(&short, 65), 4);
++        assert_eq!(limit(&[], 65), 65);
++        assert_eq!(limit(&[0, 0], 65), 65);
++        for tag in [1, 0x4000_0000, PREFIX, packed, packed | 65, PREFIX | 66] {
++            assert_eq!(limit(&[PREFIX | 2, tag], 65), 65);
++        }
++    }
++}
+diff --git a/crates/device/src/forest.rs b/crates/device/src/forest.rs
+index acef642..2a739d4 100644
+--- a/crates/device/src/forest.rs
++++ b/crates/device/src/forest.rs
+@@ -3,6 +3,7 @@
+ pub(crate) mod estimates;
+ mod prior;
+ pub(crate) mod ranked;
++mod span;
+ pub use ranked::RevaluedRoot;
+ 
+ use std::sync::Arc;
+@@ -32,6 +33,7 @@ pub struct VectorTargets<Column = Vec<f64>> {
+ }
+ 
+ struct Block {
++    span: u32,
+     header: [u32; HEADER],
+     expanded: Vec<u32>,
+     tree: Vec<u32>,
+@@ -39,6 +41,7 @@ struct Block {
+ }
+ 
+ struct Pass<'a> {
++    span: u32,
+     header: &'a [u32],
+     tree: &'a [u32],
+     frozen: &'a [f32],
+@@ -107,7 +110,14 @@ impl Output for Forest {
+                 .extend_from_slice(result.get(start..start + rows).ok_or(Error::Dimensions)?);
+             return Ok(());
+         }
++        // Non-root parents occupy the next contiguous physical slots.
++        // A horizon leaf in the separate tail has no outgoing links.
++        let base = 5 * plan.nodes;
++        let tags = tree
++            .get(base + rows..base + plan.parents())
++            .ok_or(Error::Dimensions)?;
+         self.blocks.push(Block {
++            span: span::limit(tags, self.original.actions as u32),
+             header: plan
+                 .params
+                 .first_chunk()
+@@ -380,6 +390,7 @@ impl Forest {
+                     block.header,
+                     row,
+                     n,
++                    block.span,
+                     block.tree,
+                     block.frozen,
+                     block.data,
+@@ -427,6 +438,7 @@ impl Forest {
+                 }
+             };
+             let mut pass = Pass {
++                span: block.span,
+                 header: &block.header,
+                 tree: &block.tree,
+                 frozen,
+diff --git a/crates/device/src/kernel/expectation.rs b/crates/device/src/kernel/expectation.rs
+index 891d841..de5120d 100644
+--- a/crates/device/src/kernel/expectation.rs
++++ b/crates/device/src/kernel/expectation.rs
+@@ -152,7 +152,7 @@ pub(super) fn expected(
+             value = first;
+         } else if !finite
+             || rank::tiny(value.abs())
+-            || value.abs() <= magnitude * ((d.a as f64 + 8.) * f64::EPSILON)
++            || value.abs() <= magnitude * ((d.width as f64 + 8.) * f64::EPSILON)
+         {
+             value = exact(d, tree, data, node, p, mass, counted);
+         }
+diff --git a/crates/device/src/kernel/revalue/_tests.rs b/crates/device/src/kernel/revalue/_tests.rs
+index 396b96c..c0f75fe 100644
+--- a/crates/device/src/kernel/revalue/_tests.rs
++++ b/crates/device/src/kernel/revalue/_tests.rs
+@@ -4,6 +4,27 @@ use super::*;
+ use crate::targets::parameters;
+ use arbolearn::root::Rule;
+ 
++#[test]
++fn a_previous_root_weight_cannot_supply_a_missing_chance_outcome() {
++    let params: [u32; crate::plan::HEADER] = [1, 3, 2, 7, 3, 0, 0, 1, 0, 7, 7, 0, 7];
++    let d = dims(&params);
++    let mut slots = branches(d, 0);
++    let mut tree = vec![0; 9 * d.n];
++    let mut data = vec![0.; 10 * d.n];
++    let node = 1;
++    tree[node + 6 * d.n] = 2;
++    tree[node + 7 * d.n] = 3;
++    // Both outcomes are covered. The last entry belongs to a wider previous read.
++    let at = weights_start(slots, node);
++    data[at + 2 * slots.stride] = 1.;
++    assert!(completion::missing_outcome(slots, &tree, &data, node));
++    slots.a = 2;
++    assert!(!completion::missing_outcome(slots, &tree, &data, node));
++    tree[node + 7 * d.n] = 0;
++    data[at + slots.stride] = f64::MIN_POSITIVE;
++    assert!(completion::missing_outcome(slots, &tree, &data, node));
++}
++
+ #[test]
+ fn revisiting_the_same_forest_uses_chance_mass_and_the_acting_player() {
+     let params: [u32; crate::plan::HEADER] = [1, 3, 2, 7, 3, 0, 0, 1, 0, 7, 7, 0, 7];
+@@ -74,6 +95,7 @@ fn revisiting_the_same_forest_uses_chance_mass_and_the_acting_player() {
+                     &params,
+                     0,
+                     6,
++                    params[1],
+                     &tree,
+                     &[],
+                     &mut data,
+@@ -274,7 +296,19 @@ fn empty_prior_and_no_children_have_distinct_outcomes() {
+     let mut dst = [0.; 2];
+     let run = |tree: &[u32], data: &mut [f64], dst: &mut [f64]| {
+         let rule = settings(5, 1., 0, 1., -1.);
+-        row(&params, 0, 2, tree, &[], data, 0, rule, rule, dst)
++        row(
++            &params,
++            0,
++            2,
++            params[1],
++            tree,
++            &[],
++            data,
++            0,
++            rule,
++            rule,
++            dst,
++        )
+     };
+     assert_eq!(run(&tree, &mut data, &mut dst), 0);
+     assert_eq!(dst[0], 9.);
+diff --git a/crates/device/src/kernel/revalue/completion.rs b/crates/device/src/kernel/revalue/completion.rs
+index 90690a0..20eba01 100644
+--- a/crates/device/src/kernel/revalue/completion.rs
++++ b/crates/device/src/kernel/revalue/completion.rs
+@@ -45,7 +45,7 @@ pub(super) fn mixture(
+             let mut count = 0u32;
+             let mut seen = 0.;
+             let mut missing = 0.;
+-            for a in 0..d.a {
++            for a in 0..slots.a {
+                 let visited = edge(slots, tree, node, a) != 0;
+                 if visited {
+                     count += 1;
+@@ -63,7 +63,7 @@ pub(super) fn mixture(
+                     }
+                 }
+             }
+-            if mode & 16u32 != 0 && count < (tree[node + 5 * d.n] & 0x3fff_ffffu32) {
++            if mode & 16u32 != 0 && count < (tree[node + 5 * d.n] & SUPPORT_COUNT) {
+                 let actor = tree[node + 2 * d.n] as usize;
+                 let observed = prior::backup(slots, tree, data, node, actor, choice);
+                 keep = original(d, data, frozen, node + (1 + actor) * d.n) > observed;
+@@ -99,7 +99,7 @@ fn accumulate(
+     );
+     let mut high = base.high;
+     let mut low = base.low;
+-    for a in 0..d.a {
++    for a in 0..slots.a {
+         let child = edge(slots, tree, node, a);
+         if child != 0 {
+             // Match the rounding in the reverse pass. A fresh edge
+diff --git a/crates/device/src/kernel/revalue/layout.rs b/crates/device/src/kernel/revalue/layout.rs
+index bf0f997..e5430df 100644
+--- a/crates/device/src/kernel/revalue/layout.rs
++++ b/crates/device/src/kernel/revalue/layout.rs
+@@ -6,7 +6,10 @@ use super::*;
+ #[cfg_attr(feature = "cuda", expand(derive(Clone, Copy)))]
+ #[derive(Clone, Copy)]
+ pub(in crate::kernel) struct Layout {
++    // Interior scans may exclude a certified empty tail. Keep the full
++    // row width for numerical bounds even on a shorter scan.
+     pub a: usize,
++    pub width: usize,
+     pub p: usize,
+     pub n: usize,
+     pub edges: usize,
+@@ -29,6 +32,7 @@ pub(in crate::kernel) fn branches(d: Dims, owner: usize) -> Layout {
+ pub(in crate::kernel) fn interior(d: Dims, owner: usize, compact: bool) -> Layout {
+     Layout {
+         a: d.a,
++        width: d.a,
+         lanes: d.b,
+         owner,
+         p: d.p,
+@@ -41,6 +45,12 @@ pub(in crate::kernel) fn interior(d: Dims, owner: usize, compact: bool) -> Layou
+     }
+ }
+ 
++#[cfg(any(test, feature = "cuda"))]
++#[cfg_attr(feature = "cuda", cube)]
++pub(super) fn report(rows: usize, actions: usize, players: usize) -> Layout {
++    columns(rows, actions, players, false)
++}
++
+ // Improved decisions can put probability on an unvisited action.
+ // A fresh projection from counts is restricted to visited support.
+ #[cfg_attr(feature = "cuda", cube)]
+@@ -52,6 +62,7 @@ pub(in crate::kernel) fn columns(
+ ) -> Layout {
+     Layout {
+         a: actions,
++        width: actions,
+         p: players,
+         n: rows,
+         edges: rows,
+@@ -69,7 +80,7 @@ pub(in crate::kernel) fn columns(
+ pub(in crate::kernel) fn edge(d: Layout, tree: &[u32], node: usize, a: usize) -> usize {
+     if d.columns {
+         if d.include_unvisited || tree[node + (3 + a) * d.edges] > 0 {
+-            node + (3 + 2 * d.a + (2 + a) * d.p) * d.edges
++            node + (3 + 2 * d.width + (2 + a) * d.p) * d.edges
+         } else {
+             0usize
+         }
+@@ -101,7 +112,11 @@ pub(in crate::kernel) fn weights_start(d: Layout, node: usize) -> usize {
+         // Live improvement writes the policy first, then ranking
+         // scores. Frozen projections preserve the policy and reuse
+         // the rank scratch for their new weights.
+-        let offset = if d.include_unvisited { 3usize } else { 3 + d.a };
++        let offset = if d.include_unvisited {
++            3usize
++        } else {
++            3 + d.width
++        };
+         node + offset * d.edges
+     } else if d.compact {
+         d.p * d.n + d.owner
+diff --git a/crates/device/src/kernel/revalue/pass.rs b/crates/device/src/kernel/revalue/pass.rs
+index 04802bf..b640455 100644
+--- a/crates/device/src/kernel/revalue/pass.rs
++++ b/crates/device/src/kernel/revalue/pass.rs
+@@ -8,6 +8,7 @@ pub(super) fn interior(
+     d: Dims,
+     lane: usize,
+     expanded: u32,
++    span: u32,
+     tree: &[u32],
+     frozen: &[f32],
+     data: &mut [f64],
+@@ -16,7 +17,8 @@ pub(super) fn interior(
+ ) -> u32 {
+     let mut failure = 0u32;
+     // At depth one backup stored the exact edge returns. There are no interior decisions and only the root has link storage.
+-    let slots = branches(d, lane);
++    let mut slots = branches(d, lane);
++    slots.a = span as usize;
+     let nodes = if d.depth == 1 {
+         // A short CPU block in a mixed schedule can finish at depth one
+         // even though the whole forest needs interior backups.
+@@ -85,7 +87,7 @@ pub(super) fn interior(
+                     // Each lane owns its root scratch row. Copy chance
+                     // probabilities including missing outcomes for completion.
+                     let start = weights_start(slots, node);
+-                    for a in 0..d.a {
++                    for a in 0..slots.a {
+                         let source = node + (1 + 3 * d.p) * d.n + a * d.edges;
+                         data[start + a * slots.stride] = original(d, &*data, frozen, source);
+                     }
+@@ -186,6 +188,7 @@ pub(crate) fn targets(
+     params: &[u32],
+     lane: usize,
+     expanded: u32,
++    span: u32,
+     tree: &[u32],
+     frozen: &[f32],
+     data: &mut [f64],
+@@ -207,6 +210,7 @@ pub(crate) fn targets(
+         d,
+         lane,
+         expanded,
++        span,
+         tree,
+         frozen,
+         data,
+@@ -372,7 +376,7 @@ pub(crate) fn reported(
+     value: &mut [f64],
+ ) -> u32 {
+     read(
+-        report_layout(rows, actions, players),
++        layout::report(rows, actions, players),
+         row,
+         result,
+         scores,
+@@ -385,18 +389,13 @@ pub(crate) fn reported(
+     )
+ }
+ 
+-#[cfg(any(test, feature = "cuda"))]
+-#[cfg_attr(feature = "cuda", cube)]
+-pub(super) fn report_layout(rows: usize, actions: usize, players: usize) -> Layout {
+-    super::layout::columns(rows, actions, players, false)
+-}
+-
+ // Write one coordinate at the root, or every coordinate when player == d.p. Keep all players below the root for subsequent decisions.
+ #[cfg_attr(feature = "cuda", cube)]
+ pub(crate) fn row(
+     params: &[u32],
+     lane: usize,
+     expanded: u32,
++    span: u32,
+     tree: &[u32],
+     frozen: &[f32],
+     data: &mut [f64],
+@@ -406,7 +405,7 @@ pub(crate) fn row(
+     scores: &mut [f64],
+ ) -> u32 {
+     let d = dims(params);
+-    let failure = interior(d, lane, expanded, tree, frozen, data, own, others);
++    let failure = interior(d, lane, expanded, span, tree, frozen, data, own, others);
+     let slots = branches(d, lane);
+     for a in 0..d.a {
+         let child = link(d, tree, lane, a);
+@@ -468,6 +467,7 @@ pub(crate) fn update(
+                 params,
+                 lane,
+                 expanded,
++                params[1],
+                 tree,
+                 frozen,
+                 data,
+diff --git a/crates/device/src/kernel/revalue/prior/reverse.rs b/crates/device/src/kernel/revalue/prior/reverse.rs
+index 938345d..edcf491 100644
+--- a/crates/device/src/kernel/revalue/prior/reverse.rs
++++ b/crates/device/src/kernel/revalue/prior/reverse.rs
+@@ -150,7 +150,7 @@ mod tests {
+ 
+     #[test]
+     fn unsupported_winner_never_enters_the_offset_solve() {
+-        let d = pass::report_layout(1, 3, 1);
++        let d = layout::report(1, 3, 1);
+         let tree = [1; 6];
+         let mut data = [0.; 14];
+         let start = weights_start(d, 0);
+@@ -174,7 +174,7 @@ mod tests {
+     #[test]
+     fn sparse_reports_keep_the_upper_endpoint_of_full_bisection() {
+         let mut rng = arbolearn::rng::Rng::new(73115);
+-        let d = pass::report_layout(1, 9, 1);
++        let d = layout::report(1, 9, 1);
+         let mut tree = [1; 12];
+         tree[10] = 0;
+         let mut data = [f64::NAN; 32];
+diff --git a/crates/device/src/kernel/revalue/prior.rs b/crates/device/src/kernel/revalue/prior.rs
+index c9e262b..b04b5b1 100644
+--- a/crates/device/src/kernel/revalue/prior.rs
++++ b/crates/device/src/kernel/revalue/prior.rs
+@@ -28,7 +28,7 @@ pub(crate) fn prior_reported(
+     value: &mut [f64],
+ ) -> u32 {
+     read(
+-        pass::report_layout(rows, actions, players),
++        layout::report(rows, actions, players),
+         row,
+         result,
+         scores,
+@@ -47,6 +47,7 @@ pub(crate) fn prior_targets(
+     params: &[u32],
+     lane: usize,
+     expanded: u32,
++    span: u32,
+     tree: &[u32],
+     frozen: &[f32],
+     data: &mut [f64],
+@@ -65,7 +66,7 @@ pub(crate) fn prior_targets(
+ ) -> u32 {
+     let d = dims(params);
+     let rule = settings(mode, parameter, k, trace_decay, prior_limit);
+-    let failure = pass::interior(d, lane, expanded, tree, frozen, data, rule, rule);
++    let failure = pass::interior(d, lane, expanded, span, tree, frozen, data, rule, rule);
+     if failure == 0 {
+         read(
+             branches(d, lane),
+diff --git a/crates/device/src/kernel/revalue.rs b/crates/device/src/kernel/revalue.rs
+index 53453ab..15c33c8 100644
+--- a/crates/device/src/kernel/revalue.rs
++++ b/crates/device/src/kernel/revalue.rs
+@@ -95,7 +95,7 @@ fn cutoff(
+ #[cfg_attr(feature = "cuda", cube)]
+ fn decision_actor(d: Layout, tree: &[u32], node: usize) -> usize {
+     if d.columns {
+-        tree[node + (3 + d.a) * d.edges] as usize
++        tree[node + (3 + d.width) * d.edges] as usize
+     } else {
+         tree[node + 2 * d.n] as usize
+     }
+diff --git a/crates/device/src/kernel.rs b/crates/device/src/kernel.rs
+index 7c283de..eaf9c5c 100644
+--- a/crates/device/src/kernel.rs
++++ b/crates/device/src/kernel.rs
+@@ -139,10 +139,13 @@ fn node_at(d: Dims, tree: &[u32], row: usize, ordinal: usize) -> usize {
+ // fits in 30 bits because the checked i32 output length includes
+ // two columns per action. Bit 31 marks a strict prefix and bit 30
+ // marks a reverse map from packed slots to original model actions.
++pub(crate) const PREFIX: u32 = 0x8000_0000;
++pub(crate) const SUPPORT_COUNT: u32 = 0x3fff_ffff;
++
+ #[cfg_attr(feature = "cuda", cube)]
+ fn support_word(actions: usize, count: u32, end: usize) -> u32 {
+     if count != 0 && end == count as usize && end < actions {
+-        count | 0x8000_0000u32
++        count | PREFIX
+     } else {
+         count
+     }
+@@ -154,8 +157,8 @@ fn action_span(d: Dims, tree: &[u32], node: usize) -> usize {
+     let mut span = d.a;
+     if node >= d.b {
+         let tag = tree[node + 5 * d.n];
+-        if tag >= 0x8000_0000u32 {
+-            span = (tag & 0x3fff_ffffu32) as usize;
++        if tag >= PREFIX {
++            span = (tag & SUPPORT_COUNT) as usize;
+         }
+     }
+     span

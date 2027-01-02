@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Check the full optional Rust panels that supplied the small ordinary regression witnesses.
+#
+# usage: test/regressions
+set -euo pipefail
+cd -P "$(dirname "$0")/../.."
+if [[ ${ARBOLEARN_REVIEW_TREE-} != "$PWD" ]]; then
+  exec python3 -BS scripts/measurements.py run \
+    --group budget-regressions --group budget-menus --group general-budget-panels \
+    --group general-skill-transfer --group general-transfer-countdown --group general-option-projection \
+    -- scripts/test/regressions "$@"
+fi
+check_panel() {
+  local example=$1 count=$2 output
+  shift 2
+  output=$(cargo test --offline --locked --release --example "$example" -- --ignored "$@") || {
+    printf '%s\n' "$output" >&2
+    return 1
+  }
+  printf '%s\n' "$output"
+  if ! grep -Fq "test result: ok. $count passed" <<<"$output"; then
+    echo "Expected $count archived $example checks" >&2
+    return 1
+  fi
+}
+check_panel generalization 1 no_new_budget_losses
+check_panel options 5 observed::replay:: observed::projection::archive::verify
+check_panel budget 10 tests::replay_ replay_candidate_losses replay_resume_disagreements \
+  replay_gate_disagreements replay_tail_disagreements replay_confirm_disagreements replay_confirm_checks_cases

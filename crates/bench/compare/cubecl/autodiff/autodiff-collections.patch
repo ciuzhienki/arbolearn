@@ -1,0 +1,10 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -66,7 +66,4 @@
+ /// This avoids elaborate import wrangling having to happen in every module.
+ mod collections {
+-    #[cfg(not(feature = "std"))]
+     pub use hashbrown::{HashMap, HashSet};
+-    #[cfg(feature = "std")]
+-    pub use std::collections::{HashMap, HashSet};
+ }

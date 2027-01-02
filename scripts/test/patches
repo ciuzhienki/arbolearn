@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# Checks that every experiment patch still matches the sources that it was recorded against. crates/bench/compare/patches.tsv names the base commit of each one, so later changes to the current sources cannot break it. Fails for a patch that the list omits, whose SHA-256 changed, or that no longer applies there. Patches marked staged are only parsed here, since scripts/test/archive runs the studies that can be rebuilt offline.
+#
+# usage: test/patches [--export <new-directory> [<patch>]]
+#   --export  export the inputs for a listed patch, defaulting to the original CubeCL study
+set -euo pipefail
+
+cd "$(dirname "$0")/../.."
+log() { scripts/log "$1" test/patches "$2"; }
+fail() {
+  log E "$1"
+  exit 1
+}
+list=crates/bench/compare/patches.tsv
+
+# Recover verified patch and CubeCL inputs from the tests attachment when
+# the source commits predate the public history.
+export_base() {
+  [[ $1 =~ ^[0-9a-f]{40}$ ]] || fail "invalid base commit $1"
+  if git cat-file -e "$1^{commit}" 2>/dev/null; then
+    mkdir -- "$2"
+    git archive "$1" | tar -x -C "$2"
+  else
+    python3 -BS -m scripts.measurement.patchbase "$1" "$2"
+  fi
+}
+
+if [[ ($# == 2 || $# == 3) && $1 == --export ]]; then
+  patch=${3-crates/bench/compare/cubecl/optimizer-state/live/derivative.patch}
+  mapfile -t bases < <(awk -F '\t' -v name="$patch" '$4 == name {print $1}' "$list")
+  ((${#bases[@]} == 1)) || fail "expected one base commit for $patch in $list"
+  export_base "${bases[0]}" "$2"
+  exit
+fi
+(($# == 0)) || {
+  echo "usage: test/patches [--export <new-directory> [<patch>]]" >&2
+  exit 1
+}
+
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+status=0
+report() {
+  log E "$1"
+  status=1
+}
+
+scripts/ls-files '*.patch' | tr '\0' '\n' | sort >"$work/found"
+grep -v '^#' "$list" | cut -f4 | sort >"$work/listed"
+while read -r patch; do
+  report "$patch: only in $list or only in the tree (hint: add or remove its line)"
+done < <(comm -3 "$work/found" "$work/listed" | tr -d '\t')
+
+count=0
+while IFS=$'\t' read -r base state digest patch; do
+  [[ -f $patch ]] || continue
+  if [[ ! -d $work/$base ]]; then
+    export_base "$base" "$work/$base"
+  fi
+  if [[ $(sha256sum <"$patch") != "$digest  -" ]]; then
+    report "$patch: does not match its recorded SHA-256"
+  fi
+  case $state in
+  forward) args=(--check) ;;
+  reverse) args=(--check --reverse) ;;
+  staged) args=(--numstat) ;;
+  *) fail "$patch: unknown state '$state'" ;;
+  esac
+  file=$PWD/$patch
+  if ! message=$(cd "$work/$base" && GIT_CEILING_DIRECTORIES=$work git apply "${args[@]}" -- "$file" 2>&1 >/dev/null); then
+    report "$patch: does not apply to its base commit: ${message%%$'\n'*}"
+  fi
+  count=$((count + 1))
+done < <(grep -v '^#' "$list")
+((status)) || log I "checked $count patches"
+exit "$status"

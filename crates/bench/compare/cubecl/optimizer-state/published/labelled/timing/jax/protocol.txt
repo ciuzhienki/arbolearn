@@ -1,0 +1,15 @@
+# Continuing Training on One Resident Workload
+
+Repeat the [window study](../window/protocol.md) with seeds 8301 through 8312. Compare `window` with [JAX](../../../../../../training/supervised/continuation.py) in separate fresh processes on an otherwise idle A16. Balance first position within each case and shuffle cases within each seed. Keep every result, including the first numerical failures. A separate dry run with seed 8015 checks the harness. Do not use it in the estimates.
+
+Use the same Rust generator and executable for the independent fixture export and the timed Rust run. Keep the [three shapes, objectives and rate](../protocol.md). Record the fingerprint of the actual f32 weights, training rows and holdout rows JAX receives. Keep both optimizers resident. Use checked gradients, f32 highest precision, regular Adam powers, no JAX memory preallocation, and no profiler or forced synchronous launches. Keep the GPU free between workers. No special JAX compilation cache.
+
+Both implementations complete one ordinary update, then perform 34 consecutive intervals of 32 updates without resetting any state. Repeat the same resident sequence starting from batch one. Rust refreshes four groups of eight inside each interval and publishes a usable learner once. JAX uses one compiled scan over the packed block. Both expose 32 losses and wait for state completion by the end. Neither timer includes the ordinary update, compilation, recording, initial staging, validation, process startup or JSON. The workers prepare different executables and state during setup. Report setup separately without interpreting it as cold compilation latency.
+
+After three warm intervals, measure per-process median and rank-30 P95 of 31 intervals. Retain the samples. Compare matched seeds using the median of per-pair ratios, counts below one, rows per second, peak process RSS and one device sample after the last interval. Keep all scheduled maintenance and synchronization in the measurements.
+
+## Numerical Conditions
+
+Check every loss through the extra ordinary update at 1090. Check the weights, both Adam moments, held-out scores and quality at steps 33, 129, 1089 and 1090. Check the live clock before the ordinary resumption. Compare each Rust f32 scalar to JAX with the existing [control tolerances](../../../../../../training/control_metrics.py), absolute 0.000005 plus relative 0.00005. Align moment slots by parameter shape and moment number before comparison.
+
+Show cumulative pass counts at four horizons for losses, weights, moments and scores. Preserve the first failing coordinate, values and worst absolute difference by field. Separately report mean classification accuracy or regression MAE over 512 holdout rows per seed, including failed trajectories, and paired quality differences. A pass at a short horizon cannot admit a longer trajectory. Only compare speed as a substitute on a case if all seeds pass through resumption. For failed cases retain the complete timing and memory diagnostics without claiming numerical equivalence or ranking the implementations.

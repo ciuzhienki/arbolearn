@@ -1,0 +1,234 @@
+--- a/burn/src/_capture/gradient.rs
++++ b/burn/src/_capture/gradient.rs
+@@ -242,7 +242,7 @@
+ }
+
+ #[derive(Default)]
+-struct PendingRoots(usize);
++pub(super) struct PendingRoots(usize);
+
+ impl PendingRoots {
+     // Count staged roots even when output validation later fails.
+@@ -263,7 +263,11 @@
+         Ok((next, seed))
+     }
+
+-    fn account(&mut self, count: usize, loss: &Tensor<1>) -> Result<Option<Tensor<1>>, Error> {
++    pub(super) fn account(
++        &mut self,
++        count: usize,
++        loss: &Tensor<1>,
++    ) -> Result<Option<Tensor<1>>, Error> {
+         self.0 = self.0.saturating_add(count);
+         if self.0 < ROOT_INTERVAL {
+             return Ok(None);
+--- a/burn/bench/graph/groups.rs
++++ b/burn/bench/graph/groups.rs
+@@ -16,6 +16,8 @@
+ use burn_cubecl::tensor::CubeTensor;
+ #[path = "groups/banks.rs"]
+ mod banks;
++#[path = "groups/live.rs"]
++mod live;
+
+ type Training<M> = (M, State, Tensor<1>);
+
+@@ -51,8 +53,16 @@
+
+ impl<T> Group<T> {
+     fn stage(&self, schedule: &CubeTensor, slots: &[CubeTensor]) -> Result<Inputs, Error> {
++        self.stage_from(schedule, slots, self.schedule.clone())
++    }
++    fn stage_from(
++        &self,
++        schedule: &CubeTensor,
++        slots: &[CubeTensor],
++        source: CubeTensor,
++    ) -> Result<Inputs, Error> {
+         let mut refresh = Inputs::default();
+-        refresh.push(schedule, self.schedule.clone())?;
++        refresh.push(schedule, source)?;
+         for (dst, src) in slots.iter().zip(&self.inputs) {
+             refresh.push(dst, src.clone())?;
+         }
+@@ -74,6 +84,7 @@
+     // group already returns every loss with a single host read.
+     reports: Vec<CubeTensor>,
+     complete: bool,
++    pending_roots: super::gradient::PendingRoots,
+ }
+
+ fn controls(values: Vec<f32>, width: usize, device: &Device) -> Result<CubeTensor, Error> {
+@@ -198,6 +209,7 @@
+             groups,
+             reports: Vec::new(),
+             complete: false,
++            pending_roots: Default::default(),
+         })
+     }
+
+--- a/burn/bench/graph/groups/banks.rs
++++ b/burn/bench/graph/groups/banks.rs
+@@ -1,6 +1,8 @@
+ //! Private parameter banks for the dynamic replay diagnostic.
+ //! Construction only. Never remap the caller's optimizer or write to a
+ //! handle obtained from an ordinary learner (valid() can alias online).
++#[path = "banks/state.rs"]
++pub(in crate::_capture::groups) mod state;
+ use crate::{
+     _capture::Snapshot,
+     _cube::{Import, raw, refresh::Inputs},
+@@ -173,7 +175,27 @@
+ // Rebuild only sealed, all-float modules. These IDs belong to a fresh
+ // diagnostic optimizer. They cannot index a caller's live Adam state.
+ pub(super) fn private<M: Snapshot>(model: &M, train: bool) -> Result<M, Error> {
++    rebuild(model, train, false, copies(&gather(model, train)?)?)
++}
++
++pub(super) fn read_target<M: Snapshot>(model: &M) -> Result<Vec<CubeTensor>, Error> {
++    let values = gather(model, false)?;
++    check(&[&values], true)?;
++    Ok(values)
++}
++
++pub(super) fn restore_target<M: Snapshot>(model: &M, values: Vec<CubeTensor>) -> Result<M, Error> {
++    rebuild(model, false, true, values)
++}
++
++fn rebuild<M: Snapshot>(
++    model: &M,
++    train: bool,
++    preserve: bool,
++    values: Vec<CubeTensor>,
++) -> Result<M, Error> {
+     struct Replace {
++        preserve: bool,
+         values: std::vec::IntoIter<CubeTensor>,
+         train: bool,
+         failed: bool,
+@@ -185,11 +207,16 @@
+                 return p;
+             };
+             let t = Tensor::<D>::from_primitive::<Cuda>(Cuda::import(x));
+-            Param::from_tensor(if self.train { t.autodiff() } else { t })
++            if self.preserve {
++                p.map(|_| t)
++            } else {
++                Param::from_tensor(if self.train { t.autodiff() } else { t })
++            }
+         }
+     }
+     let mut replace = Replace {
+-        values: copies(&gather(model, train)?)?.into_iter(),
++        preserve,
++        values: values.into_iter(),
+         train,
+         failed: false,
+     };
+--- a/burn/bench/q_control/rolling.rs
++++ b/burn/bench/q_control/rolling.rs
+@@ -10,9 +10,58 @@
+     Device, Error, Mlp, MlpWeights,
+ };
+
+-pub struct RollingReplay(Groups<Mlp, Update>);
++pub struct RollingReplay(Groups<Mlp, Update>, DqnConfig, usize);
+
+ impl RollingReplay {
++    /// Resume one resident group on a staged copy. Reject incompatible clocks and devices before launch.
++    pub fn advance(
++        &mut self,
++        agent: &mut super::Dqn<Mlp>,
++        group: usize,
++        rates: &[f64],
++    ) -> Result<Vec<Update>, Error> {
++        let config = agent.config();
++        if config.rule != self.1.rule
++            || config.gamma != self.1.gamma
++            || agent.device != Device::cuda(0)
++            || agent.devices.shards(self.2)?.count() != 1
++            || rates.is_empty()
++        {
++            return Err(Error::Dimensions);
++        }
++        let last = agent
++            .updates
++            .checked_add(rates.len() as u64)
++            .ok_or(Error::InvalidInterval)?;
++        let mut staged = agent.stage();
++        let mut reports = (staged.updates + 1..=last)
++            .map(|step| Update::new(step, config.sync_every, 0.))
++            .collect::<Vec<_>>();
++        let steps = rates
++            .iter()
++            .zip(&reports)
++            .map(|(&rate, r)| (rate, r.synced))
++            .collect::<Vec<_>>();
++        let result = self.0.advance(
++            &staged.online,
++            Some(&staged.target),
++            &mut staged.optimizer,
++            group,
++            &steps,
++        )?;
++        if reports.len() != result.losses.len() {
++            return Err(Error::Output);
++        }
++        for (report, loss) in reports.iter_mut().zip(result.losses) {
++            report.loss = loss;
++        }
++        staged.online = result.model;
++        staged.target = result.target.ok_or(Error::Output)?;
++        staged.updates = last;
++        *agent = staged;
++        Ok(reports)
++    }
++
+     /// Keep all losses on the recording stream until the entire fit ends.
+     pub fn defer_losses(&mut self) -> Result<(), Error> {
+         self.0.defer_losses()
+@@ -79,7 +128,11 @@
+                 },
+             )?
+         };
+-        Ok(Self(fit))
++        Ok(Self(
++            fit,
++            config,
++            inputs.first().ok_or(Error::EmptyBatch)?.rows(),
++        ))
+     }
+ }
+
+@@ -104,3 +157,11 @@
+ #[cfg(all(test, not(feature = "cpu"), not(feature = "fusion")))]
+ #[path = "rolling/tests.rs"]
+ mod tests;
++
++#[cfg(all(test, not(feature = "cpu"), not(feature = "fusion")))]
++#[path = "rolling/continuation.rs"]
++mod continuation;
++
++#[cfg(all(test, not(feature = "cpu"), not(feature = "fusion")))]
++#[path = "rolling/timing.rs"]
++mod timing;
+--- a/burn/bench/q_control/rolling/tests.rs
++++ b/burn/bench/q_control/rolling/tests.rs
+@@ -6,7 +6,7 @@
+     root::Rule::Argmax,
+ };
+
+-fn same_update(actual: Update, expected: Update) {
++pub(super) fn same_update(actual: Update, expected: Update) {
+     assert_eq!(
+         (actual.step, actual.synced),
+         (expected.step, expected.synced)
+@@ -14,7 +14,7 @@
+     assert!((actual.loss - expected.loss).abs() <= 2e-5 * (1. + expected.loss.abs()));
+ }
+
+-fn same_weights(actual: MlpWeights, expected: &Mlp) -> Result<(), Error> {
++pub(super) fn same_weights(actual: MlpWeights, expected: &Mlp) -> Result<(), Error> {
+     let expected = expected.export()?;
+     assert_eq!(actual.data.len(), expected.data.len());
+     for (x, y) in actual.data.into_iter().zip(expected.data) {

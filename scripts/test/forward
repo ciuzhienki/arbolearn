@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Recompute all saved policy scores without Cargo, training, or a planner.
+#
+# usage: test/forward
+set -euo pipefail
+cd -P "$(dirname "$0")/../.."
+if [[ ${ARBOLEARN_REVIEW_TREE-} != "$PWD" ]]; then
+  exec python3 -BS scripts/measurements.py run \
+    --group general-transfer-shift \
+    -- scripts/test/forward "$@"
+fi
+out_dir=$(mktemp -d)
+trap 'rm -rf -- "$out_dir"' EXIT
+
+shift=docs/performance/generalization/transfer-budget/slippery/adaptive/shift
+tail_study=$shift/refit/confirm/tail
+rustc --edition 2024 -Dwarnings --test "$shift/forward.rs" -o "$out_dir/test-forward"
+"$out_dir/test-forward"
+rustc --edition 2024 -Dwarnings -O "$shift/forward.rs" -o "$out_dir/forward"
+python3 -BS -c '
+import lzma, shutil, sys
+for path in sys.argv[1:]:
+    with lzma.open(path) as stream:
+        shutil.copyfileobj(stream, sys.stdout.buffer)
+' "$shift"/histories-*.csv.xz "$shift"/refit/outcomes.csv.xz \
+  "$shift"/refit/confirm/panel-*.csv.xz "$tail_study"/panel-*.csv.xz \
+  "$tail_study"/escape/panel-*.csv.xz "$tail_study"/escape/filters/panel-*.csv.xz \
+  "$tail_study"/escape/filters/gap/panel-*.csv.xz |
+  "$out_dir/forward" --expect 1120

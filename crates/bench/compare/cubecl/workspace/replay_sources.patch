@@ -1,0 +1,333 @@
+--- a/src/_adam.rs
++++ b/src/_adam.rs
+@@ -35,6 +35,4 @@
+ #[cfg(feature = "profile-rolling")]
+ pub(crate) use cube::rolling;
+-#[cfg(feature = "profile-rolling")]
+-pub(crate) mod bridge;
+ mod fused;
+
+--- a/published/bridge.rs
++++ b/published/bridge.rs
+@@ -1,5 +1,3 @@
+-//! Hand off the existing Burn optimizer state to a recorded group.
+-//! Use a private metadata template to preserve each ID, path and rank.
+-//! No optimizer released to a learner ever shares a mutable staging slot.
++//! Adapter installed inside _adam in a disposable test tree.
+ //! Full slots always use Burn's Adam schema. A vacant slot means no previous step.
+ use super::fused::Fused;
+@@ -87,5 +85,5 @@
+ // A fresh collector per private optimizer. Drop it before exposing a clone.
+ // The adapter's Weak cannot prolong a transaction or observe a different one.
+-struct Capture(Arc<Mutex<Observed>>, Device);
++pub(crate) struct Capture(Arc<Mutex<Observed>>, Device);
+
+ struct Route {
+@@ -120,5 +118,9 @@
+         old: Option<DynState>,
+     ) -> (BridgeTensor, Option<DynState>) {
+-        self.inner.step_dyn(rank, lr, x, g, old)
++        let (w, next) = self.inner.step_dyn(rank, lr, x, g, old);
++        if let Some(s) = &next {
++            self.observe(s);
++        }
++        (w, next)
+     }
+
+@@ -224,4 +226,6 @@
+     // Only a freshly reconstructed private optimizer, before any publication.
+     Separate,
++    // Ordinary calls in a temporary, unshared optimizer.
++    Observe,
+     // Set only slots from the private empty template.
+     Install(&'a Bank, usize),
+@@ -255,4 +259,5 @@
+         let adam = match self.mode {
+             Mode::Separate => guard.take().ok_or(Error::Dimensions)?,
++            Mode::Observe => guard.clone().ok_or(Error::Dimensions)?,
+             Mode::Install(source, _) => {
+                 if guard.is_some() {
+@@ -289,5 +294,5 @@
+         if let Mode::Install(_, fail_after) = self.mode {
+             *guard = Some(adam.clone());
+-            if cfg!(test) && self.bank.order.len() + 1 == fail_after {
++            if self.bank.order.len() + 1 == fail_after {
+                 return Err(Error::Output);
+             }
+@@ -341,4 +346,8 @@
+         }
+         Ok(walk.bank)
++    }
++
++    pub(crate) fn observe(&self, model: &impl Module) -> Result<Bank, Error> {
++        self.drain(model, Mode::Observe)
+     }
+ }
+@@ -400,5 +409,5 @@
+         bank: &Bank,
+         fail_after: usize,
+-    ) -> Result<ModuleOptimizer, Error> {
++    ) -> Result<(ModuleOptimizer, Capture), Error> {
+         if self.order != bank.order || self.order.len() != bank.states.len() {
+             return Err(Error::Dimensions);
+@@ -415,5 +424,8 @@
+             return Err(Error::Dimensions);
+         }
+-        Ok(new)
+-    }
+-}
++        Ok((new, capture))
++    }
++}
++
++#[cfg(feature = "cpu")]
++mod faults;
+--- a/src/_adam/cube.rs
++++ b/src/_adam/cube.rs
+@@ -366,4 +366,5 @@
+
+ #[cfg(feature = "profile-rolling")]
++#[path = "../../bench/graph/groups/optimizer.rs"]
+ pub(crate) mod rolling;
+
+--- a/src/_capture.rs
++++ b/src/_capture.rs
+@@ -12,4 +12,5 @@
+
+ #[cfg(feature = "profile-rolling")]
++#[path = "../bench/graph/groups.rs"]
+ pub(crate) mod groups;
+
+--- a/src/_capture/gradient.rs
++++ b/src/_capture/gradient.rs
+@@ -246,5 +246,5 @@
+
+ #[derive(Default)]
+-pub(super) struct PendingRoots(usize);
++struct PendingRoots(usize);
+
+ impl PendingRoots {
+@@ -267,9 +267,5 @@
+     }
+
+-    pub(super) fn account(
+-        &mut self,
+-        count: usize,
+-        loss: &Tensor<1>,
+-    ) -> Result<Option<Tensor<1>>, Error> {
++    fn account(&mut self, count: usize, loss: &Tensor<1>) -> Result<Option<Tensor<1>>, Error> {
+         self.0 = self.0.saturating_add(count);
+         if self.0 < ROOT_INTERVAL {
+--- a/bench/graph/groups.rs
++++ b/bench/graph/groups.rs
+@@ -251,5 +251,5 @@
+     }
+
+-    fn refresh(&self, init: &State, i: usize, group: &Group<T>) -> Result<Inputs, Error> {
++    fn refresh(&self, i: usize, group: &Group<T>) -> Result<Inputs, Error> {
+         if group.reports.len() != self.width {
+             return Err(Error::Output);
+@@ -258,5 +258,9 @@
+         // Always restore parameters and moments, including supervised
+         // networks with no bootstrap target.
+-        let state = if i == 0 { init } else { &self.run.output.1 };
++        let state = if i == 0 {
++            &self.init
++        } else {
++            &self.run.output.1
++        };
+         for (dst, src) in self.entry.iter().zip(state) {
+             for (out, value) in dst.iter().zip(src) {
+@@ -275,41 +279,17 @@
+     }
+
+-    // A fixed fit uses its initial state and needs only the losses.
+-    // A continuing learner supplies a checked state in the same order and
+-    // copies the outputs it needs before the common completion barrier.
+-    fn deferred(
+-        &self,
+-        init: &State,
+-        groups: &[Group<T>],
+-        export: impl FnOnce() -> Result<Vec<CubeTensor>, Error>,
+-    ) -> Result<(Vec<f32>, Vec<CubeTensor>), Error> {
++    fn deferred(&self) -> Result<Vec<f32>, Error> {
+         use crate::{_capture::SyncOnFailure, _cube::refresh::finish_reports};
+-        if groups.is_empty() || groups.len() > self.groups.len() || init.len() != self.entry.len() {
+-            return Err(Error::Dimensions);
+-        }
+-        // The last report lives in the recording itself. Earlier reports
+-        // occupy distinct storage even if the same input group recurs.
+-        let reports = if groups.len() == 1 {
+-            &[][..]
+-        } else {
+-            let skip = self
+-                .reports
+-                .len()
+-                .checked_sub(groups.len())
+-                .ok_or(Error::Output)?;
+-            self.reports.get(skip..).ok_or(Error::Output)?
+-        };
++        let report = self.reports.last().ok_or(Error::Output)?;
+         let frozen = self.frozen.as_deref().unwrap_or_default();
+         let state = &self.run.output.1;
+         let writes = || state.iter().flatten().chain(frozen);
+         self.run.stream.executes(|| {
+-            // On failure, complete queued copies before releasing any exports.
+-            let saved;
+             let guard = SyncOnFailure(&self.run.device);
+-            for (i, group) in groups.iter().enumerate() {
+-                let mut refresh = self.refresh(init, i, group)?;
++            for (i, group) in self.groups.iter().enumerate() {
++                let mut refresh = self.refresh(i, group)?;
+                 if i > 0 {
+-                    let dst = reports.get(i - 1).ok_or(Error::Output)?;
+-                    refresh.push(dst, reports.last().ok_or(Error::Output)?.clone())?;
++                    let dst = self.reports.get(i - 1).ok_or(Error::Output)?;
++                    refresh.push(dst, report.clone())?;
+                 }
+                 // SAFETY: as in read_refreshed, every input is private.
+@@ -322,5 +302,4 @@
+                         refresh.upload(|| {
+                             if i > 0 {
+-                                let report = reports.last().ok_or(Error::Output)?;
+                                 report
+                                     .client
+@@ -335,13 +314,7 @@
+                 }
+             }
+-            saved = export()?;
+-            let outputs = state.iter().flatten().chain(frozen.iter()).chain(&saved);
+-            let losses = if reports.is_empty() {
+-                finish_vector(&self.run.output.2, self.width, outputs)?
+-            } else {
+-                finish_reports(reports, self.width, outputs)?
+-            };
++            let losses = finish_reports(&self.reports, self.width, writes())?;
+             std::mem::forget(guard);
+-            Ok((losses, saved))
++            Ok(losses)
+         })
+     }
+@@ -351,5 +324,5 @@
+             self.complete = false;
+             self.run.check_stream()?;
+-            let (losses, _) = self.deferred(&self.init, &self.groups, || Ok(Vec::new()))?;
++            let losses = self.deferred()?;
+             let steps = self.groups.iter().flat_map(|group| group.reports.iter());
+             let reports = steps
+@@ -382,5 +355,5 @@
+         self.run.check_stream()?;
+         for (i, group) in self.groups.iter().enumerate() {
+-            let refresh = self.refresh(&self.init, i, group)?;
++            let refresh = self.refresh(i, group)?;
+             let frozen = self.frozen.as_deref().unwrap_or_default();
+             // SAFETY: record requires private slots and no escaped aliases.
+--- a/bench/graph/groups/banks.rs
++++ b/bench/graph/groups/banks.rs
+@@ -1,3 +1,3 @@
+-//! Private parameter banks for grouped training.
++//! Private parameter banks for the dynamic replay diagnostic.
+ //! Construction only. Never remap the caller's optimizer or write to a
+ //! handle obtained from an ordinary learner (valid() can alias online).
+@@ -15,7 +15,4 @@
+ use cubecl_environment::stream::StreamId;
+ use std::collections::HashSet;
+-
+-#[path = "banks/state.rs"]
+-pub(super) mod state;
+
+ // CUDA initializers pad rows, including odd output widths. Only the source
+--- a/bench/graph/groups/sequence.rs
++++ b/bench/graph/groups/sequence.rs
+@@ -11,6 +11,4 @@
+ #[path = "column.rs"]
+ pub(crate) mod column;
+-#[path = "sequence/window.rs"]
+-pub(crate) mod window;
+
+ type Loss<M> = Box<dyn Fn(&M) -> Result<burn::tensor::Tensor<1>, Error> + Send>;
+--- a/published/labelled/window.rs
++++ b/published/labelled/window.rs
+@@ -1,18 +1,26 @@
+-impl Groups<Mlp, ()> {
++//! Continue a sequence using the same private slots and deferred loss
++//! checks as a fresh fit. Never expose a view of a recorded state.
++use super::super::{Group, Groups, Snapshot, banks, control_row, controls, raw};
++use crate::{
++    _adam::{bridge::Bank, parameters},
++    _network::check_rate,
++    Error,
++};
++
++impl<M: Snapshot + Sync> Groups<M, ()> {
+     /// Import and export once across several replays. Caller discards the
+     /// candidate bank on any error and validates the clock before binding.
+-    fn window(
++    pub(super) fn window(
+         &mut self,
+-        model: &Mlp,
++        model: &M,
+         optimizer: &mut Bank,
+         order: &[usize],
+         rates: &[f64],
+-        pending: &mut PendingRoots,
+-    ) -> Result<(Mlp, Vec<f32>), Error> {
++    ) -> Result<(M, Vec<f32>), Error> {
+         self.run.check_stream()?;
+         if self.frozen.is_some()
+             || self.run.output.0.layout() != model.layout()
+-            || order.is_empty()
+-            || order.len() > self.groups.len()
++            || order.len() < 2
++            || order.len() > self.reports.len()
+             || self.width.checked_mul(order.len()) != Some(rates.len())
+         {
+@@ -46,4 +54,5 @@
+         // Retain root accounting on failure. Only the exported parameters
+         // become trainable Burn roots, independent of the number of replays.
++        let mut pending = std::mem::take(&mut self.pending_roots);
+         let written = self.run.output.1.as_flattened();
+         let result = self.deferred(&initial, &groups, || {
+@@ -54,4 +63,5 @@
+             Ok(values)
+         });
++        self.pending_roots = pending;
+         let (losses, mut copies) = result?;
+         // The optional cleanup seed requires the same stream barrier but
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -67,6 +67,4 @@
+ #[cfg(all(feature = "cuda-graph", feature = "cube-loss", feature = "cube-adam"))]
+ pub use _capture::gradient::{CudaUpdate, PrepareCudaUpdate};
+-#[cfg(feature = "profile-rolling")]
+-pub use _capture::groups::sequence::window::CudaWindow;
+ #[cfg(feature = "cuda-graph")]
+ pub use _capture::{Captured, PrepareCudaGraph};
+--- a/src/planning.rs
++++ b/src/planning.rs
+@@ -32,11 +32,4 @@
+ #[cfg(test)]
+ mod _tests;
+-#[cfg(all(
+-    test,
+-    feature = "profile-rolling",
+-    not(feature = "cpu"),
+-    not(feature = "fusion")
+-))]
+-mod window;
+ pub(crate) use _batch::Encoded;
+ #[cfg(all(test, feature = "cpu-fast"))]
+--- a/src/supervised/tests.rs
++++ b/src/supervised/tests.rs
+@@ -16,11 +16,4 @@
+ ))]
+ mod graph;
+-
+-#[cfg(all(
+-    feature = "profile-rolling",
+-    not(feature = "cpu"),
+-    not(feature = "fusion")
+-))]
+-mod window;
+
+ type Row = ([f32; 2], [f32; 3]);

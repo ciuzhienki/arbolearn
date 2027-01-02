@@ -1,0 +1,201 @@
+diff --git a/src/runtime/server.rs b/src/runtime/server.rs
+--- a/src/runtime/server.rs
++++ b/src/runtime/server.rs
+@@ -8,7 +8,7 @@
+     collections::HashMap,
+     grads::{BackwardMode, Gradients},
+     graph::{
+-        NodeRef, StepBoxed,
++        NodeRef, Parent, StepBoxed,
+         traversal::{GraphTraversal, TraversalItem},
+     },
+     tensor::NodeRefCount,
+@@ -27,10 +27,22 @@
+     distributed: Option<GradSyncContext>,
+ }
+
++// The step and its checkpoint actions have the same lifetime. Register,
++// move and consume them under one key, including when a step is replaced.
++struct RecordedStep {
++    step: StepBoxed,
++    actions: CheckpointerBuilder,
++}
++
++impl TraversalItem for RecordedStep {
++    fn parents(&self) -> &[Parent] {
++        self.step.parents()
++    }
++}
++
+ #[derive(Default)]
+ pub struct AutodiffServer {
+-    steps: HashMap<NodeId, StepBoxed>,
+-    actions_builder: HashMap<NodeId, CheckpointerBuilder>,
++    steps: HashMap<NodeId, RecordedStep>,
+     memory_management: GraphMemoryManagement,
+ }
+
+@@ -45,7 +57,6 @@
+ impl AutodiffServer {
+     pub fn extend(&mut self, other: AutodiffServer) {
+         self.steps.extend(other.steps);
+-        self.actions_builder.extend(other.actions_builder);
+         self.memory_management.extend(other.memory_management);
+     }
+
+@@ -55,8 +66,7 @@
+
+         self.memory_management.register(rc, parents);
+
+-        self.steps.insert(node_id, step);
+-        self.actions_builder.insert(node_id, actions);
++        self.steps.insert(node_id, RecordedStep { step, actions });
+     }
+
+     pub fn backward<NC: NodeCleaner, B: Backend>(
+@@ -106,7 +116,6 @@
+         self.memory_management
+             .free_unavailable_nodes(|node_id: &NodeId| {
+                 self.steps.remove(node_id);
+-                self.actions_builder.remove(node_id);
+                 NC::clean(&mut cleaner, node_id);
+             });
+         for node_id in consumed {
+@@ -117,7 +126,6 @@
+     pub(crate) fn free_unused_roots(&mut self, mut on_free_graph: impl FnMut(&NodeId)) {
+         self.memory_management.free_unused_roots(|node_id| {
+             self.steps.remove(node_id);
+-            self.actions_builder.remove(node_id);
+             on_free_graph(node_id);
+         });
+     }
+@@ -127,7 +135,7 @@
+         nodes: &[NodeId],
+         #[cfg(feature = "std")] root_backend: core::any::TypeId,
+     ) -> TapeResult {
+-        let root_depth = self.steps[&nodes[0]].depth();
++        let root_depth = self.steps[&nodes[0]].step.depth();
+         let mut tape = (0..root_depth + 1)
+             .map(|_| Vec::with_capacity(1))
+             .collect::<Vec<_>>();
+@@ -143,7 +151,7 @@
+         // Ancestry and duplicate visits were already handled by collect_steps. Reuse its
+         // order instead of walking the graph again; the same IDs are used for cleanup.
+         for &id in nodes {
+-            let step = self
++            let RecordedStep { step, actions } = self
+                 .steps
+                 .remove(&id)
+                 .expect("Validated steps must remain registered until tape construction");
+@@ -180,9 +188,7 @@
+                 steps.push(step);
+             }
+
+-            if let Some(node_builder) = self.actions_builder.remove(&id) {
+-                builder.extend(node_builder);
+-            }
++            builder.extend(actions);
+         }
+
+         let checkpointer = builder.build(NodeTree::new(tree));
+@@ -222,3 +228,100 @@
+         self.memory_management.maybe_useful()
+     }
+ }
++
++#[cfg(all(test, feature = "std"))]
++mod recorded_step {
++    use super::*;
++    use crate::{checkpoint::builder::CheckpointingAction, graph::Step};
++
++    #[derive(Debug)]
++    struct Stub {
++        depth: usize,
++        parents: Vec<Parent>,
++    }
++
++    impl Step for Stub {
++        fn step(self: Box<Self>, _: &mut Gradients, _: &mut Checkpointer) {}
++        fn depth(&self) -> usize {
++            self.depth
++        }
++        fn parents(&self) -> &[Parent] {
++            &self.parents
++        }
++    }
++
++    fn register(
++        server: &mut AutodiffServer,
++        id: NodeId,
++        depth: usize,
++        parents: Vec<Parent>,
++        tag: Option<u16>,
++    ) {
++        let checkpoint = tag.map(|tag| CheckpointingAction::Computed {
++            node_id: id,
++            state_content: Box::new(tag),
++        });
++        let actions = CheckpointerBuilder::new(checkpoint.into_iter().collect(), vec![]);
++        server.register(
++            NodeRefCount::new(id),
++            Box::new(Stub { depth, parents }),
++            actions,
++        );
++    }
++
++    fn consume(server: &mut AutodiffServer, root: NodeId, expected: &[(NodeId, u16)]) {
++        let nodes = GraphTraversal.collect_steps(root, &server.steps).unwrap();
++        let mut result = server.build_tape(&nodes, core::any::TypeId::of::<()>());
++        assert_eq!(result.tape.iter().map(Vec::len).sum::<usize>(), nodes.len());
++        for &(id, tag) in expected {
++            assert_eq!(result.checkpointer.retrieve_node_output::<u16>(id), tag);
++        }
++        assert!(result.checkpointer.is_empty());
++    }
++
++    #[test]
++    fn merging_and_consuming_a_branch_preserves_its_sibling() {
++        let [a, b, x, y] = core::array::from_fn(|_| NodeId::new());
++        let leaf = |id| Parent::new(id, true);
++        let mut first = AutodiffServer::default();
++        let mut second = AutodiffServer::default();
++        register(&mut first, a, 0, vec![], Some(11));
++        register(&mut second, b, 0, vec![], Some(71));
++        register(&mut first, y, 1, vec![leaf(a)], Some(3));
++        first.extend(second);
++        register(&mut first, x, 1, vec![leaf(b), leaf(a), leaf(b)], Some(7));
++        consume(&mut first, x, &[(a, 11), (b, 71), (x, 7)]);
++        assert_eq!(first.steps.len(), 1);
++        consume(&mut first, y, &[(y, 3)]);
++        assert!(first.steps.is_empty());
++    }
++
++    #[test]
++    fn replacing_a_step_drops_its_old_action_even_when_the_new_list_is_empty() {
++        let mut server = AutodiffServer::default();
++        let id = NodeId::new();
++        register(&mut server, id, 0, vec![], Some(23));
++        register(&mut server, id, 0, vec![], None);
++        consume(&mut server, id, &[]);
++    }
++
++    #[test]
++    fn failed_validation_keeps_the_actions_for_retry() {
++        let mut server = AutodiffServer::default();
++        let parent = NodeId::new();
++        let child = NodeId::new();
++        register(
++            &mut server,
++            child,
++            2,
++            vec![Parent::new(parent, false)],
++            Some(1),
++        );
++        assert_eq!(
++            GraphTraversal.collect_steps(child, &server.steps),
++            Err(parent)
++        );
++        register(&mut server, parent, 1, vec![], Some(2));
++        consume(&mut server, child, &[(parent, 2), (child, 1)]);
++    }
++}

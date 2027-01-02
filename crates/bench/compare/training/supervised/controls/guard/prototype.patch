@@ -1,0 +1,238 @@
+--- a/burn/src/_adam/check.rs
++++ b/burn/src/_adam/check.rs
+@@ -11,5 +11,5 @@
+
+ // 2^64 is the first positive f32 whose square exceeds f32::MAX.
+-const LIMIT: f32 = f32::from_bits((127 + 64) << 23);
++pub(super) const LIMIT: f32 = f32::from_bits((127 + 64) << 23);
+
+ #[cfg(feature = "cube-adam")]
+@@ -237,4 +237,25 @@
+     }
+
++    // A rolling fit requires one job per trainable f32 parameter.
++    // Its optimizer checks those same reduced gradients as it reads them.
++    #[cfg(feature = "profile-rolling")]
++    pub(crate) fn scheduled(
++        &mut self,
++        model: &impl Module,
++        loss: Tensor<1>,
++    ) -> Result<(GradientsParams, super::rolling::Report), Error> {
++        let (loss, gradients, check) = extract(model, loss)?;
++        if loss.dims() != [1]
++            || check.mixed
++            || check.device_ok.is_some()
++            || !self.scalars.is_empty()
++        {
++            return Err(Error::Output);
++        }
++        let group = check.cuda.ok_or(Error::Dimensions)?;
++        let report = self.packed.scheduled(group, gradients.len())?;
++        Ok((gradients, report))
++    }
++
+     fn push(&mut self, loss: Tensor<1>, check: Check) -> Result<(), Error> {
+         if loss.dims() != [1] {
+--- a/burn/src/_adam/check/cuda.rs
++++ b/burn/src/_adam/check/cuda.rs
+@@ -125,10 +125,37 @@
+
+     pub(super) fn push(&mut self, group: &Group) -> bool {
+-        if self.steps < 2
+-            || self.steps > u32::MAX as usize / size_of::<f32>()
++        if self.steps < 2 {
++            return false;
++        }
++        let Some((output, slot)) = self.reserve(group) else {
++            return false;
++        };
++        group.launch(output, Some(slot));
++        true
++    }
++
++    #[cfg(feature = "profile-rolling")]
++    pub(super) fn scheduled(
++        &mut self,
++        group: Group,
++        count: usize,
++    ) -> Result<crate::_adam::rolling::Report, crate::Error> {
++        if group.gradients.len() != count {
++            return Err(crate::Error::Dimensions);
++        }
++        let (output, row) = self.reserve(&group).ok_or(crate::Error::Dimensions)?;
++        Ok(crate::_adam::rolling::Report {
++            source: group.loss,
++            output: output.clone(),
++            row,
++        })
++    }
++
++    fn reserve(&mut self, group: &Group) -> Option<(&CubeTensor, u32)> {
++        if self.steps > u32::MAX as usize / size_of::<f32>()
+             || self.used as usize >= self.steps
+             || group.gradients.is_empty()
+         {
+-            return false;
++            return None;
+         }
+         let loss = &group.loss;
+@@ -149,9 +176,9 @@
+             || output.handle.size() > u64::from(u32::MAX)
+         {
+-            return false;
+-        }
+-        group.launch(output, Some(self.used));
++            return None;
++        }
++        let slot = self.used;
+         self.used += 1;
+-        true
++        Some((output, slot))
+     }
+
+--- a/burn/src/_adam/cube.rs
++++ b/burn/src/_adam/cube.rs
+@@ -73,5 +73,9 @@
+ // Keep the compile-time branch outside the runtime flag. A fixed
+ // recording has no target arguments to index in its generated kernel.
+-#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
++#[allow(
++    clippy::too_many_arguments,
++    clippy::collapsible_if,
++    clippy::indexing_slicing
++)]
+ fn step_kernel_group(
+     x: Sequence<LinearView<'_, f32>>,
+@@ -84,4 +88,6 @@
+     controls: Sequence<LinearView<'_, f32>>,
+     mut target: Sequence<LinearViewMut<'_, f32>>,
++    source: Sequence<LinearView<'_, f32>>,
++    mut output: Sequence<Box<[Atomic<u32>]>>,
+     row: u32,
+     base_rate: f32,
+@@ -105,4 +111,8 @@
+         eps = values.read_checked(start + 2);
+         sync = values.read_checked(start + 3) > 0.0f32;
++        if i == 0 {
++            let loss = source.index(0).read_checked(0usize);
++            output[0][row as usize].fetch_or(u32::reinterpret(loss));
++        }
+     }
+     let count = comptime!(x.len());
+@@ -111,7 +121,17 @@
+         let param = x.index(k);
+         if param.is_in_bounds(i) {
++            let grad = g.index(k).read(i);
++            if comptime!(rolling) {
++                // Invalid gradients and the loss share the same zeroed slot.
++                // Atomic OR makes multiple chunks idempotent, including -0.
++                let limit = comptime!(crate::_adam::check::LIMIT.to_bits());
++                let magnitude = u32::reinterpret(grad) & 0x7fff_ffffu32;
++                if magnitude >= limit {
++                    output[0][row as usize].fetch_or(0x7fc0_0000u32);
++                }
++            }
+             let (value, first, second) = adam(
+                 param.read(i),
+-                g.index(k).read(i),
++                grad,
+                 old_m.index(k),
+                 old_v.index(k),
+@@ -251,4 +271,6 @@
+ struct Schedule<'a> {
+     controls: &'a CubeTensor,
++    source: &'a CubeTensor,
++    output: &'a CubeTensor,
+     row: u32,
+     target: &'a [CubeTensor],
+@@ -263,8 +285,12 @@
+     let fresh = first.fresh && schedule.is_none();
+     let mut controls = SequenceArg::new();
++    let mut source = SequenceArg::new();
++    let mut output = SequenceArg::new();
+     let mut target = SequenceArg::new();
+     let mut row = 0;
+     if let Some(step) = schedule {
+         controls.push(step.controls.clone().into_linear_view());
++        source.push(step.source.clone().into_linear_view());
++        output.push(step.output.clone().into_buffer_arg());
+         for slot in step.target {
+             target.push(slot.clone().into_linear_view());
+@@ -291,6 +317,6 @@
+     let count = calculate_cube_count_elemwise(&client, elements, dim);
+     step_kernel_group::launch(
+-        &client, count, dim, x, g, old_m, old_v, next, m, v, controls, target, row, rate, bias,
+-        eps, fresh,
++        &client, count, dim, x, g, old_m, old_v, next, m, v, controls, target, source, output, row,
++        rate, bias, eps, fresh,
+     );
+ }
+--- a/burn/src/_adam/cube/rolling.rs
++++ b/burn/src/_adam/cube/rolling.rs
+@@ -6,4 +6,10 @@
+
+ pub(crate) type State = Vec<[CubeTensor; 3]>;
++
++pub(crate) struct Report {
++    pub(crate) source: CubeTensor,
++    pub(crate) output: CubeTensor,
++    pub(crate) row: u32,
++}
+
+ pub(crate) struct Flow {
+@@ -44,5 +50,14 @@
+
+     // Fail closed on fallback, parameter reorder, missing gradient, or divergent optimizer history.
+-    pub(crate) fn commit(&mut self) -> Result<(), Error> {
++    pub(crate) fn commit(&mut self, report: Report) -> Result<(), Error> {
++        if report.row != self.row
++            || [&report.source, &report.output].iter().any(|v| {
++                v.handle.service != self.schedule.handle.service
++                    || v.device != self.schedule.device
++                    || v.handle.stream != self.schedule.handle.stream
++            })
++        {
++            return Err(Error::Dimensions);
++        }
+         let mut jobs = self.pending.lock().map_err(|_| Error::Output)?;
+         if self.row as usize >= self.schedule.shape().num_elements() / 4 {
+@@ -98,4 +113,6 @@
+                 Some(Schedule {
+                     controls: &self.schedule,
++                    source: &report.source,
++                    output: &report.output,
+                     row: self.row,
+                     target,
+--- a/burn/src/_capture/groups.rs
++++ b/burn/src/_capture/groups.rs
+@@ -197,6 +197,5 @@
+             for i in 0..width {
+                 let loss = loss(i, &current, target.as_ref())?;
+-                current = pending.step(current, &mut optimizer, rate, loss)?;
+-                flow.commit()?;
++                current = pending.scheduled(current, &mut optimizer, rate, loss, &mut flow)?;
+             }
+             let losses = pending.into_vector(&current)?;
+--- a/burn/src/_parallel.rs
++++ b/burn/src/_parallel.rs
+@@ -293,4 +293,20 @@
+     }
+
++    #[cfg(feature = "profile-rolling")]
++    pub(crate) fn scheduled<M: Module>(
++        &mut self,
++        model: M,
++        optimizer: &mut ModuleOptimizer,
++        rate: f64,
++        loss: Tensor<1>,
++        flow: &mut crate::_adam::rolling::Flow,
++    ) -> Result<M, Error> {
++        let (grads, report) = self.losses.scheduled(&model, loss)?;
++        self.check_weights |= parameters::needs_check(rate, false);
++        let next = optimizer.step(rate, model, grads);
++        flow.commit(report)?;
++        Ok(next)
++    }
++
+     // The staged model receives only additive Adam updates. A nonfinite
+     // coordinate cannot become finite in a later step of this fit.

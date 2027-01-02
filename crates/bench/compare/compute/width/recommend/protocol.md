@@ -1,0 +1,44 @@
+# Final Choice from the Same Search
+
+## Question
+
+Can removing the last log prior or the priority for visit leaders improve the deterministic Search default? Freeze every visited state, prediction, expansion, backup, and halving decision before reading the result. Change no public API. This screen targets one fixed rule across domains. A selection after seeing the domain or the test board is outside it.
+
+The [earlier game screen](../defaults/README.md) found that many severe P4 losses still had a winning action among those visited. Only an offline solver knew which move won. The [control tasks](../controls/README.md) permit the same test with learned model error. A complete root can have misleading values even when no action is missing.
+
+## Readers
+
+Use [T16](../defaults/method.rs), the deterministic play default, for primary comparisons. Use Q32 with its official recommendation as a fixed search comparator selected previously on independent control data. On Othello also measure the previous [local winners](../../../../measurements/samples.md) (`../defaults/selection.tsv`) as diagnostics. Execute identical searches only once. Keep both priors and budgets of 32 and 128 in every task. All trees start fresh, use serial calls, and have no outstanding requests at read time.
+
+Read the public Outcome. Native calls `played_action`. The others examine the original halving candidates with completed visits, including those subsequently eliminated. Use `allowed_edges` in stored order, the candidate set from halving, and `standardized_scale` at the maximum completed root count. All values are from the mover's perspective. Use the original recommendation if proof or tighter root action bounds require special treatment. Record any such fallback. Refuse unsupported evidence or any disagreement between Native and its reconstruction on the remaining roots.
+
+| Reader | Eligible Set | Rank within Set |
+| --- | --- | --- |
+| Native | Library | Library |
+| Leader1 | Most completed visits | Scaled Q plus log prior |
+| Leader0 | Most completed visits | Q |
+| Count | Most completed visits | Stored order |
+| All1 | Every visited candidate | Scaled Q plus log prior |
+| All0 | Every visited candidate | Q |
+
+Keep the first stored action on ties. This order still favors larger priors. Zero removes only the last additive log term. Both the expansion policy and the earlier halving cuts can still use priors. Leader1 is a numerical check and cannot win the screen. Evaluate Count separately even if most leaders are unique. Count strict winners, ties (exact or within 1e-12 in the score), fallback roots, and switches. Retain fallback roots in the analysis and separately report gains excluding them. Require exact action agreement for Leader1 and Native. A recommendation mismatch or a mismatch on replay stops the study for investigation. Compare equal priors directly by Q. Otherwise reconstruct the single-rounded score with exact rational products of the recorded binary floats and the rounded log. Give priority to exact score ties when counting near ties. Recompute the fallback flag from solved status and the mask of narrowed action bounds. Retain all fallback observations and report both pooled and conditional gains. A raw Q maximum can favor an early lucky sample with few visits. Include these cases in harm accounting.
+
+## Panels and Work
+
+Use random Othello positions at 11 empty squares with the same [leaf values and lookahead](../defaults/protocol.md) and newly committed streams. Compare with prior-only Z and flat F. Score legal moves with perfect continuation and verify labels independently with the second board representation. Use the [same fitted dynamics](../controls/protocol.md) on FrozenLake8, stock control, and four-leg dispatch. Compare with the immediate mean of the two forecasts and a one-step sweep. Check the true action values with independent dynamic programming. The weak and informed priors retain their earlier meanings. No true label enters the tree or its readers.
+
+The independent unit is a board or a pool of eight control decisions sharing a fit. Pair both budgets, priors, and rules in each unit. Development has 256 boards and 32 pools per control task. Validation has 512 boards and 64 pools per control task. Collect both panels in separate outputs without reading validation outcomes. Rank on development alone and lock the winner by name and hash before opening validation. Examine validation once without changing the selection. Halt on failure. Any later confirmation requires fresh seeds, an independent protocol, and a new simultaneous analysis. This study supplies descriptive estimates and falsification only.
+
+Use SHA-256 on a lowercase 64-character random hexadecimal ASCII salt per panel for the [commitments](../../../../measurements/samples.md) (`commitments.json`). The first 16 hex digits of SHA-256 on `recommend:v1:<panel>:<salt>:<task>:<index>:<stream>` supply each seed. Boards use streams zero through three for the starting board, search, rollout, and method order. The order stream also shuffles the six readers. The model tasks shuffle with the complement of the pool seed. The control generator uses stream zero to create the fit and all decisions. Publish salts only after both panels have returned. Bind the original library, both earlier drivers, the extractors, and this protocol before development. These are local commitments without independent timestamps.
+
+Charge creation, initial and recurrent evaluation, visits, lookahead, rollouts, and release. Measure each reader separately on the same drained tree in shuffled order, including any projection to public statistics and proof fallback. Combine search and release time with one reader time per hypothetical deployment. Sum search and release once plus all six reader times for physical collection. Record audit work and exclude logging and independent labels from deployment. Report shared empirical fitting costs separately. Host load and shared tree caches can affect short timings. Record units, clock resolution, proof exits, and unused visits. No reader can access the offline winning mask or fitted model labels.
+
+## Stop Rule
+
+For each task and panel divide total payoff changes by the sum of best minus worst legal values on the same decisions. Count each root once per prior and budget. A zero denominator supplies no evidence. Average the four task ratios equally. Treat absolute differences of at most 1e-9 on control labels as ties for discrepancy counts. Use the raw label differences for means. A severe loss relative to Native turns a game win into a loss or costs more than 0.02 in lake payoff or 0.05 in stock or dispatch payoff. Report both directions and incidence among all decisions, changed moves, and changed payoffs. Report any severe loss in an eight-decision pool separately.
+
+Select the largest development gain over Native among Leader0, Count, All1, and All0. Break exact ties by lower elapsed time, then ASCII name. Report all four, including failed or redundant readers. On each panel separately require this development winner to improve the equally weighted score by at least 0.001 over Native, improve at least two tasks including Othello, and lose no more than 0.005 in any task. Also require positive overall gain against Q32 Native on the same decisions and no task worse by more than 0.005. For each prior and budget require that the ratio against T16 Native is no lower than -0.01 per task. Require that total deployment time on each task at each budget is no greater than 105% of T16 Native. These timings cover an external reader using only existing APIs, including materializing its statistics. Separately report median and 95th percentile reader time. A total time pass can hide substantial extra readout work.
+
+For each task require a severe loss share below 1% among all decisions and below 5% among changed payoffs. Fewer than 20 changed payoffs is insufficient to advance. An unchanged task can neither demonstrate benefit nor establish conditional safety. The same unit contributes four decisions across priors and budgets. Small changes can inflate the conditional denominator. No amount of local improvement compensates for a failed condition. The threshold on observed harm is a screen, not an inferential safety certificate. Mark a cell as unsuitable for deployment if a direct control has higher mean payoff at equal or lower measured cost. This diagnostic cannot reverse the screen.
+
+Report ordinary paired 95% intervals on task-level changes using independent clusters and a first-order approximation for the common opportunity denominator. These intervals are descriptive, especially with few switches or small pools. A qualifying screen would motivate confirmation only. No change to the library is authorized by these comparisons.

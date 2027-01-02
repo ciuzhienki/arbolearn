@@ -1,0 +1,105 @@
+--- a/src/optim/module/module_optimizer.rs
++++ b/src/optim/module/module_optimizer.rs
+@@ -366,7 +366,8 @@
+ }
+ 
+ struct ModuleOptimizerMapper<'a> {
+-    path: Vec<String>,
++    path: String,
++    path_offsets: Vec<usize>,
+     optimizer_groups: Vec<&'a OptimizerGroup>,
+     states: &'a mut HashMap<ParamId, OptimizationContext>,
+     grads: &'a mut GradAdaptor,
+@@ -381,7 +382,8 @@
+         lr_module: ModuleLearningRate,
+     ) -> Self {
+         Self {
+-            path: vec![],
++            path: String::new(),
++            path_offsets: Vec::new(),
+             optimizer_groups,
+             states,
+             grads,
+@@ -408,11 +410,19 @@
+ 
+ impl ModuleMapper for ModuleOptimizerMapper<'_> {
+     fn enter_module(&mut self, name: &str, _container_type: &str) {
+-        self.path.push(name.to_string());
++        // Save the byte length so even dotted or empty names round-trip.
++        let offset = self.path.len();
++        if !self.path_offsets.is_empty() {
++            self.path.push('.');
++        }
++        self.path_offsets.push(offset);
++        self.path.push_str(name);
+     }
+ 
+     fn exit_module(&mut self, _name: &str, _container_type: &str) {
+-        self.path.pop();
++        if let Some(offset) = self.path_offsets.pop() {
++            self.path.truncate(offset);
++        }
+     }
+ 
+     fn map_float<const D: usize>(&mut self, param: Param<Tensor<D>>) -> Param<Tensor<D>> {
+@@ -430,18 +440,13 @@
+                 tensor
+             };
+ 
+-            let path = self.path.join(".");
+-            let (optim, grad_clipping, existing_dyn_state) = match entry.map(|(_, s)| s) {
+-                Some(OptimizationContext {
+-                    optim,
+-                    grad_clipping,
+-                    state,
+-                    ..
+-                }) => (optim, grad_clipping, Some(state)),
++            let path = &self.path;
++            let (optim, grad_clipping, existing_dyn_state, mut saved_path) = match entry {
++                Some((_, s)) => (s.optim, s.grad_clipping, Some(s.state), s.path),
+                 None => {
+                     let (optim, grad_clipping) =
+                         self.optimizer_from_param(id, Some(path.as_str())).clone();
+-                    (optim, grad_clipping, None)
++                    (optim, grad_clipping, None, None)
+                 }
+             };
+ 
+@@ -472,11 +477,13 @@
+             );
+ 
+             if let Some(state) = state {
++                // Reuse the allocation, but keep the current path if the parameter moved.
++                saved_path.get_or_insert_default().clone_from(path);
+                 self.states.insert(
+                     key.unwrap_or(id),
+                     OptimizationContext {
+                         optim,
+-                        path: Some(path),
++                        path: saved_path,
+                         state,
+                         grad_clipping,
+                     },
+@@ -526,6 +533,22 @@
+         ModuleLearningRate::from(0.01_f64)
+     }
+ 
++    #[test]
++    fn step_refreshes_saved_paths_when_layers_move() {
++        let device = Device::default().autodiff();
++        let model = make_model(&device);
++        let id = model.layer_a.weight.id.val().to_string();
++        let mut optim: ModuleOptimizer = AdamConfig::new().init();
++        let x = Tensor::<2>::ones([2, 4], &device);
++
++        let mut model = optim.step(lr(), model.clone(), make_grads(&model, x.clone()));
++        assert_eq!(optim.to_record().paths[&id], "layer_a.weight");
++
++        core::mem::swap(&mut model.layer_a, &mut model.layer_b);
++        _ = optim.step(lr(), model.clone(), make_grads(&model, x));
++        assert_eq!(optim.to_record().paths[&id], "layer_b.weight");
++    }
++
+     /// A parameter trains under the checkpointing strategy of the device it
+     /// was created on. The update leaves the tape and comes back, and it must
+     /// come back with that strategy, or the next step's operations merge

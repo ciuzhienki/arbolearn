@@ -1,0 +1,272 @@
+diff --git a/burn/src/_capture/predict.rs b/burn/src/_capture/predict.rs
+index a76d8bf..d7f4ab9 100644
+--- a/burn/src/_capture/predict.rs
++++ b/burn/src/_capture/predict.rs
+@@ -96,15 +96,64 @@ impl<M: Network> Predictor<M> {
+         })
+     }
+ 
++    // Only Captured uses this route, on a graph whose full matrix was
++    // initialized before warmup. The public predictor still requires full data.
++    pub(super) fn predict_prefix<const TX: bool>(
++        &mut self,
++        data: TensorData,
++    ) -> Result<Vec<f32>, Error>
++    where
++        M: super::Snapshot,
++    {
++        let graph = self.graph.as_ref().ok_or(Error::Dimensions)?;
++        graph.check_stream()?;
++        let &[rows, columns] = data.shape().as_slice() else {
++            return Err(Error::Dimensions);
++        };
++        if !M::INDEPENDENT_ROWS || !(1..self.inputs.dims()[0]).contains(&rows) {
++            return Err(Error::Dimensions);
++        }
++        let [capacity, width] = self.inputs.dims();
++        if columns != width || data.dtype() != DType::F32 {
++            return Err(Error::Dimensions);
++        }
++        let bytes = data.into_bytes();
++        if self.storage.size_in_used() != (capacity * width * size_of::<f32>()) as u64
++            || bytes.len() != rows * width * size_of::<f32>()
++        {
++            return Err(Error::Dimensions);
++        }
++        let mut values = graph.stream.executes(|| {
++            self.client.write(&self.storage, bytes);
++            // Keep the existing after_writes, stream, launch and host barrier.
++            self.forward::<TX>(None)
++        })?;
++        let width = self.model.outputs();
++        if width == 0 || self.inputs.dims()[0].checked_mul(width) != Some(values.len()) {
++            return Err(Error::Output);
++        }
++        // A previously rejected batch can leave an infinite result in
++        // a stale row. Discard the suffix before validating the live scores.
++        values.truncate(rows * width);
++        Ok(values)
++    }
++
+     pub fn predict(&mut self, refresh: Option<TensorData>) -> Result<Vec<f32>, Error> {
++        self.predict_mode::<false>(refresh)
++    }
++
++    pub(super) fn predict_mode<const TX: bool>(
++        &mut self,
++        refresh: Option<TensorData>,
++    ) -> Result<Vec<f32>, Error> {
+         if let Some(graph) = &self.graph {
+             graph.check_stream()?;
+-            return graph.stream.executes(|| self.forward(refresh));
++            return graph.stream.executes(|| self.forward::<TX>(refresh));
+         }
+-        self.forward(refresh)
++        self.forward::<TX>(refresh)
+     }
+ 
+-    fn forward(&mut self, refresh: Option<TensorData>) -> Result<Vec<f32>, Error> {
++    fn forward<const TX: bool>(&mut self, refresh: Option<TensorData>) -> Result<Vec<f32>, Error> {
+         if let Some(data) = refresh {
+             if data.dtype() != DType::F32 || data.shape().as_slice() != self.inputs.dims() {
+                 return Err(Error::Dimensions);
+@@ -119,16 +168,24 @@ impl<M: Network> Predictor<M> {
+             self.client.write(&self.storage, bytes);
+         }
+         let download = |output: Tensor<2>| {
+-            output
+-                .try_into_data()
+-                .map_err(|_| Error::Output)?
+-                .try_into_vec::<f32>()
+-                .map_err(|_| Error::Output)
++            let data = if TX {
++                let [data]: [TensorData; 1] = burn::tensor::Transaction::default()
++                    .register(output)
++                    .try_execute()
++                    .map_err(|_| Error::Output)?
++                    .try_into()
++                    .map_err(|_| Error::Output)?;
++                data
++            } else {
++                output.try_into_data().map_err(|_| Error::Output)?
++            };
++            data.try_into_vec::<f32>().map_err(|_| Error::Output)
+         };
+         if let Some(graph) = &mut self.graph {
+             // SAFETY: This owner and the graph are confined to the recording
+             // thread. The model and input are private, held until graph drop.
+-            // download materializes all nonempty data before returning.
++            // A nonempty download waits for this replay before returning.
++            // Only row-independent snapshots can discard the suffix.
+             unsafe {
+                 graph.read_with(
+                     |launch| {
+@@ -149,6 +206,115 @@ impl<M: Network> Predictor<M> {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn prefix_refresh_keeps_private_suffix_and_exact_public_shape() -> Result<(), Error> {
++        use cubecl_environment::stream::StreamId;
++        let d = Device::cuda(0);
++        if !crate::_cube::eager_cuda(&d) {
++            return Ok(());
++        }
++        let weights = Mlp::new(3, 5, 7, &d, 91)?.export()?;
++        let data = |n: usize, value: f32| TensorData::new(vec![value; n * 3], [n, 3]);
++        let mut runner = Predictor::new(&weights, data(3, 1.), true)?;
++        let original = runner.predict(None)?;
++        for invalid in [0, 3, 4] {
++            assert_eq!(
++                runner.predict_prefix::<false>(data(invalid, 2.)),
++                Err(Error::Dimensions)
++            );
++        }
++        assert_eq!(
++            runner.predict_prefix::<false>(TensorData::new(vec![2f32; 4], [1, 4])),
++            Err(Error::Dimensions)
++        );
++        assert_eq!(runner.predict(Some(data(1, 2.))), Err(Error::Dimensions));
++        assert!(matches!(
++            StreamId::allocate().executes(|| runner.predict_prefix::<false>(data(1, 3.))),
++            Err(Error::Cuda(_))
++        ));
++        assert_eq!(runner.predict(None)?, original);
++        let head = runner.predict_prefix::<false>(data(1, 2.))?;
++        assert_eq!(head.len(), 7);
++        let full = runner.predict(None)?;
++        assert_eq!(full.get(..7), Some(head.as_slice()));
++        assert_eq!(full.get(7..), original.get(7..));
++        assert_eq!(
++            runner
++                .inputs
++                .clone()
++                .try_into_vec_as::<f32>()
++                .map_err(|_| Error::Output)?,
++            [2., 2., 2., 1., 1., 1., 1., 1., 1.]
++        );
++        Ok(())
++    }
++
++    #[test]
++    fn only_row_independent_snapshots_can_shorten_a_transfer() -> Result<(), Error> {
++        use crate::{_capture::Snapshot, _inference::Inference, Captured};
++        use burn::module::Module;
++
++        #[derive(Module, Debug)]
++        struct Coupled {
++            dense: Mlp,
++        }
++
++        impl Network for Coupled {
++            fn inputs(&self) -> usize {
++                1
++            }
++            fn outputs(&self) -> usize {
++                1
++            }
++            fn forward(&self, input: Tensor<2>) -> Tensor<2> {
++                let x = self.dense.forward(input);
++                x.clone() + x.sum_dim(0)
++            }
++        }
++
++        impl Snapshot for Coupled {
++            fn snapshot(&self, device: &Device) -> Result<Self, Error> {
++                Ok(Self {
++                    dense: self.dense.snapshot(device)?,
++                })
++            }
++        }
++
++        let d = Device::cuda(0);
++        if !crate::_cube::eager_cuda(&d) {
++            return Ok(());
++        }
++        let model = Mlp::from_weights(
++            &MlpWeights {
++                inputs: 1,
++                hidden: 1,
++                outputs: 1,
++                data: vec![2., 0., 1., 0.],
++            },
++            &d,
++        )?;
++        let direct = Captured::new(&model, 0, 3)?;
++        assert_eq!(direct.score(vec![1., 2., f32::MAX], &d), Err(Error::Output));
++        assert_eq!(direct.score(vec![3.], &d), Err(Error::Dimensions));
++        assert_eq!(direct.score_live::<false>(vec![3.], &d)?, [6.]);
++        assert_eq!(
++            direct.score_live::<true>(vec![1., 2., f32::MAX], &d),
++            Err(Error::Output)
++        );
++        assert_eq!(direct.score_live::<true>(vec![3.], &d)?, [6.]);
++        let coupled = Inference::new(&Coupled { dense: model }, &d).capture(0, 3)?;
++        assert_eq!(
++            coupled.model.score_live::<true>(vec![2., 4.], &d),
++            Err(Error::Dimensions)
++        );
++        // A tail [2, 4] is padded with its first row, even after [6, 7, 8].
++        assert_eq!(
++            coupled.scores(vec![6., 7., 8., 2., 4.])?,
++            [54., 56., 58., 20., 24.]
++        );
++        Ok(())
++    }
++
+     #[test]
+     fn a_stream_override_cannot_replace_the_captured_input() -> Result<(), Error> {
+         use cubecl_environment::stream::StreamId;
+diff --git a/burn/src/_capture.rs b/burn/src/_capture.rs
+index 9afb728..c7d4994 100644
+--- a/burn/src/_capture.rs
++++ b/burn/src/_capture.rs
+@@ -258,6 +258,10 @@ pub trait PrepareCudaGraph {
+ // Implementations must copy all parameters into a new, private model.
+ // No user-defined forward or shared, mutable tensor can enter the capture.
+ pub(crate) trait Snapshot: Network {
++    // Opt in only if each output row depends exclusively on the same input
++    // row. Partial refresh leaves initialized but stale rows in the suffix.
++    const INDEPENDENT_ROWS: bool = false;
++
+     fn snapshot(&self, device: &Device) -> Result<Self, Error>;
+ }
+ 
+@@ -321,6 +325,37 @@ impl<M: Network> Captured<M> {
+         }
+         Ok(output)
+     }
++
++    pub(crate) fn score_live<const TX: bool>(
++        &self,
++        data: Vec<f32>,
++        _: &Device,
++    ) -> Result<Vec<f32>, Error>
++    where
++        M: Snapshot,
++    {
++        if data.is_empty() || self.inputs == 0 || !data.len().is_multiple_of(self.inputs) {
++            return Err(Error::Dimensions);
++        }
++        let rows = data.len() / self.inputs;
++        if rows > self.rows || (rows < self.rows && !M::INDEPENDENT_ROWS) {
++            return Err(Error::Dimensions);
++        }
++        let data = TensorData::new(data, [rows, self.inputs]);
++        let mut runner = self
++            .runner
++            .try_borrow_mut()
++            .map_err(|_| Error::Cuda("re-entering a captured predictor"))?;
++        let output = if rows == self.rows {
++            runner.predict_mode::<TX>(Some(data))?
++        } else {
++            runner.predict_prefix::<TX>(data)?
++        };
++        if !output.iter().all(|v| v.is_finite()) {
++            return Err(Error::Output);
++        }
++        Ok(output)
++    }
+ }
+ 
+ mod predict;

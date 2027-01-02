@@ -1,0 +1,44 @@
+diff --git a/bench/compare/training/control_report.py b/bench/compare/training/control_report.py
+index 74e689c4..4846df2a 100644
+--- a/bench/compare/training/control_report.py
++++ b/bench/compare/training/control_report.py
+@@ -294,7 +294,39 @@ def print_cuda_images(worker, images):
+             )
+ 
+ 
++def peer_images(trial, peer):
++    """Compare observed filenames only for libraries used on both sides."""
++    for index, start in enumerate(trial.get("starts") or [trial]):
++        images = start.get("cuda_libs") or {}
++        left, right = images.get("rust"), images.get(peer)
++        if not left or not right:
++            continue
++        for category in sorted(left.keys() & right.keys()):
++            rust = sorted(left[category])
++            other = sorted(right[category])
++            if rust != other:
++                yield index, category, rust, other
++
++
+ def finish(output, args, failures, mismatched, contended):
++    # A stable difference between implementations is useful context even
++    # when no individual worker loads different files on successive starts.
++    peer = output.get("peer")
++    for key, trial in output["results"].items():
++        seen = set()
++        differences = {}
++        for index, category, rust, other in peer_images(trial, peer):
++            differences.setdefault(category, []).append(index)
++            mapping = (category, tuple(rust), tuple(other))
++            if mapping not in seen:
++                seen.add(mapping)
++                print(
++                    f"{key} different CUDA filenames for {category} at pair {index}, "
++                    f"rust={rust} {peer}={other}. Check the library search paths.",
++                    flush=True,
++                )
++        if differences:
++            trial["cuda_libs_peer_differences"] = differences
+     changed = [
+         f"{key}/{worker}"
+         for key, trial in output["results"].items()

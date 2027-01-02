@@ -1,0 +1,1226 @@
+diff --git a/examples/posterior/sampler/gradient.rs b/examples/posterior/sampler/gradient.rs
+--- a/examples/posterior/sampler/gradient.rs
++++ b/examples/posterior/sampler/gradient.rs
+@@ -13,6 +13,22 @@
+     entries: Vec<(usize, u64, f64)>,
+ }
+ 
++// Tiny probabilities can vanish when added individually to the largest one, yet sum to more than the normalization tolerance.
++fn normalized(student: &[f64]) -> bool {
++    let mut total = 0.;
++    let mut lost = 0.;
++    for &p in student {
++        if !(0.0..=1.).contains(&p) {
++            return false;
++        }
++        let add = p - lost;
++        let next = total + add;
++        lost = (next - total) - add;
++        total = next;
++    }
++    (total - 1.).abs() <= 1e-10
++}
++
+ impl Training {
+     /// Differentiate cross-entropy in logits. Supply the original prior and a student distribution fixed before the draws.
+     /// Preserve the original action order and prior for replay. Checks on paid slots and total weight cannot detect a permutation of unpaid counts.
+@@ -21,8 +37,7 @@
+             || prior.len() != student.len()
+             || prior.contains(&0)
+             || prior.iter().try_fold(0_u64, |a, &p| a.checked_add(p)) != Some(self.total)
+-            || !student.iter().all(|x| (0.0..=1.).contains(x))
+-            || (student.iter().sum::<f64>() - 1.).abs() > 1e-10
++            || !normalized(student)
+         {
+             return Err("expected the original prior and a student distribution");
+         }
+@@ -194,3 +209,14 @@
+         Ok(())
+     }
+ }
++
++#[test]
++fn student_tail_below_half_a_unit_at_one() {
++    let mut p = vec![2.0_f64.powi(-54); (1 << 21) + 1];
++    p[0] = 1. - 2.0_f64.powi(-33);
++    assert!(normalized(&p));
++    p[0] = 1.;
++    assert!(!normalized(&p));
++    p.reverse();
++    assert!(!normalized(&p));
++}
+diff --git a/src/rl/planning/_one_step.rs b/src/rl/planning/_one_step.rs
+--- a/src/rl/planning/_one_step.rs
++++ b/src/rl/planning/_one_step.rs
+@@ -9,6 +9,8 @@
+ use crate::search::Error;
+ use crate::utility::{Player, Utility};
+ 
++mod selected;
++
+ impl<A, U: Utility> OneStepValues<A, U> {
+     /// Apply a Boltzmann policy to the acting player's coordinate, preserving observation order and the minimum weight for single-precision search priors.
+     ///
+@@ -61,10 +63,9 @@
+ }
+ 
+ /// Evaluate every live action once with the same [`Model`] used in search.
+-/// [`Self::new`] uses all observed actions. [`super::Planner::one_step`] also
+-/// applies the planner's root exclusions. The model sees the original observation.
+-/// Use [`Policy`] or [`BatchPolicy`] for a greedy decision, [`Self::values`] for Q,
+-/// or [`Self::evaluate`] to compute a tree policy and its training targets.
++/// [`Self::new`] uses all observed actions. [`super::Planner::one_step`] also applies the planner's root exclusions. The model sees the original observation.
++/// Use [`Policy`] or [`BatchPolicy`] for a greedy decision, [`Self::values`] for Q, or [`Self::evaluate`] to compute a tree policy and its training targets.
++/// Use [`Self::values_at`] when each root needs only a subset of its actions.
+ /// The greedy decision ignores priors, visit allocation, and exploration noise.
+ /// A chance prediction supplies its afterstate value, without sampling another edge.
+ ///
+@@ -166,20 +167,14 @@
+         )
+     }
+ 
+-    /// Back up one visit per eligible action and apply the same root rule
+-    /// as a discrete or sampled tree. Slots and tie breaks follow observation
+-    /// order. A retained tree can have a different order after sorting by prior.
+-    ///
+-    /// A prior update conditions the model's **initial** policy on the
+-    /// eligible actions. As in tree search, a mask that leaves no positive
+-    /// weight gives those actions a uniform prior. A visit rule is uniform
+-    /// too, since every action has one visit. No exploration noise is added.
++    /// Back up one visit per eligible action and apply the same root rule as a discrete or sampled tree. Slots and tie breaks follow observation order. A retained tree can have a different order after sorting by prior.
++    ///
++    /// A prior update conditions the model's **initial** policy on the eligible actions. As in tree search, a mask that leaves no positive weight gives those actions a uniform prior. A visit rule is uniform too, since every action has one visit. No exploration noise is added.
+     /// Use [`Self::values`] for raw Q values without a policy or root charge.
+     ///
+     /// # Errors
+     ///
+-    /// As for [`Self::values`]. An invalid rule, charge, or requested elite
+-    /// count fails before calling the model.
++    /// As for [`Self::values`]. An invalid rule, charge, or requested elite count fails before calling the model.
+     pub fn evaluate<S, A: Copy + Eq>(
+         &mut self,
+         observations: &[&Discrete<S, A>],
+@@ -209,7 +204,7 @@
+     }
+ 
+     // Write the recurrent responses straight into the requested output.
+-    // A greedy call never constructs branches, visits or a policy vector.
++    // A greedy call never constructs branches, visits, or a policy vector.
+     fn sweep<S, A: Copy + Eq, Row, Slot>(
+         &mut self,
+         observations: &[&Discrete<S, A>],
+@@ -246,12 +241,7 @@
+             }
+             slots = slots.saturating_add(count);
+         }
+-        let mut batch = Inference {
+-            model: self.model,
+-            roots: Vec::with_capacity(observations.len()),
+-            outputs: Vec::new(),
+-        };
+-        super::_model::initial(batch.model, observations, &mut batch.roots, self.limit)?;
++        let mut batch = Inference::new(self.model, observations, self.limit)?;
+ 
+         let mut rows = Vec::with_capacity(observations.len());
+         for (row, root) in active.clone().zip(&batch.roots) {
+@@ -274,32 +264,68 @@
+             rows.push(make(*player, row, policy));
+         }
+ 
++        batch.write(
++            self.limit,
++            slots,
++            active.map(Active::iter),
++            rows.iter_mut().flat_map(slots_of).map(payoff),
++            Transition::check,
++        )?;
++        Ok(rows)
++    }
++}
++
++impl<'a, S, A: Copy + Eq, M: Model<S, A>> Inference<'a, S, A, M> {
++    fn new(
++        model: &'a mut M,
++        observations: &[&Discrete<S, A>],
++        limit: usize,
++    ) -> Result<Self, PlanError> {
++        let mut batch = Self {
++            model,
++            roots: Vec::with_capacity(observations.len()),
++            outputs: Vec::new(),
++        };
++        super::_model::initial(batch.model, observations, &mut batch.roots, limit)?;
++        Ok(batch)
++    }
++
++    fn write<'b>(
++        &mut self,
++        limit: usize,
++        slots: usize,
++        actions: impl Iterator<Item = impl Iterator<Item = A>>,
++        mut destinations: impl Iterator<Item = &'b mut M::Utility>,
++        check: impl Fn(&Transition<M::Handle, A, M::Utility>) -> Result<(), Error>,
++    ) -> Result<(), PlanError>
++    where
++        M::Utility: 'b,
++    {
+         // Validate the entire batch before the first transition. Every root above is a decision, so the handles and rows are aligned.
+-        let mut inputs = batch
++        let mut inputs = self
+             .roots
+             .iter()
+             .filter_map(Prediction::handle)
+-            .zip(active)
++            .zip(actions)
+             .flat_map(|(handle, row)| {
+-                row.iter().map(move |action| Input {
++                row.map(move |action| Input {
+                     parent: handle,
+                     action,
+                 })
+             });
+-        let mut destinations = rows.iter_mut().flat_map(slots_of).map(payoff);
+-        let mut chunk = Vec::with_capacity(slots.min(self.limit));
++        let mut chunk = Vec::with_capacity(slots.min(limit));
+         loop {
+             chunk.clear();
+-            chunk.extend(inputs.by_ref().take(self.limit));
++            chunk.extend(inputs.by_ref().take(limit));
+             if chunk.is_empty() {
+                 break;
+             }
+-            batch.model.evaluate_borrowed(&chunk, &mut batch.outputs);
+-            if batch.outputs.len() != chunk.len() {
+-                return Err(batch.model.incomplete_batch());
+-            }
+-            for edge in &batch.outputs {
+-                edge.check().map_err(PlanError::Search)?;
++            self.model.evaluate_borrowed(&chunk, &mut self.outputs);
++            if self.outputs.len() != chunk.len() {
++                return Err(self.model.incomplete_batch());
++            }
++            for edge in &self.outputs {
++                check(edge).map_err(PlanError::Search)?;
+                 let value = edge.action_value();
+                 if !crate::root::finite(value) {
+                     return Err(PlanError::Search(Error::NonFiniteValue));
+@@ -308,19 +334,18 @@
+                     .next()
+                     .ok_or(PlanError::Search(Error::EvaluationCount))? = value;
+             }
+-            for edge in batch.outputs.drain(..) {
+-                retire(batch.model, edge.child);
++            for edge in self.outputs.drain(..) {
++                retire(self.model, edge.child);
+             }
+         }
+         if destinations.next().is_some() {
+             return Err(PlanError::Search(Error::EvaluationCount));
+         }
+-        Ok(rows)
+-    }
+-}
+-
+-// Keep the original observation for initial prediction and validation. Scan
+-// its allowed actions in order without copying or rebuilding the legal menu.
++        Ok(())
++    }
++}
++
++// Keep the original observation for initial prediction and validation. Scan its allowed actions in order without copying or rebuilding the legal menu.
+ #[derive(Clone, Copy)]
+ struct Active<'a, A> {
+     actions: &'a [A],
+diff --git a/src/rl/planning/_one_step/selected.rs b/src/rl/planning/_one_step/selected.rs
+new file mode 100644
+--- /dev/null
++++ b/src/rl/planning/_one_step/selected.rs
+@@ -0,0 +1,249 @@
++//! A separate slot list for every observation. Keep the full root inputs.
++
++use super::*;
++
++impl<M, X> OneStep<'_, M, X> {
++    /// Evaluate the requested action slots, in request order. Slots index
++    /// `observation.actions` **before** exclusions. Each row can ask for a different subset. The model still receives each complete observation.
++    ///
++    /// Share initial and recurrent calls across rows up to the batch limit.
++    /// As with [`Self::values`], use a model that gives the same reply regardless of the other rows when comparing two batches.
++    ///
++    /// # Errors
++    ///
++    /// Returns [`PlanError::NoAction`] for an empty row and
++    /// [`PlanError::InvalidPolicy`] for an unknown, excluded, or repeated slot before calling the model. Also rejects malformed predictions, invalid observations, and non-finite returns as in [`Self::values`].
++    ///
++    /// ```
++    /// use arbolearn::rl::{Discrete, planning::{ActionValues, OneStep}};
++    /// use arbolearn::rng::Rng;
++    /// use arbolearn::root::VisitSampler;
++    ///
++    /// let obs = Discrete::new(0, [2, 7, 5]);
++    /// let mut model = ActionValues::new(|_: &i32, a: i32| f64::from(a));
++    /// let mut prior: VisitSampler = [1, 3, 2].into_iter().collect();
++    /// let mut rng = Rng::new(14);
++    /// let plan = prior.posterior(4, 1..=7, &mut rng).unwrap();
++    /// let rows = OneStep::new(&mut model).values_at(&[(&obs, plan.slots())])?;
++    /// let m: Vec<_> = rows[0].iter().map(|&q| q as u64).collect();
++    /// let draws = plan.finish(&m, &mut rng).unwrap();
++    /// assert!(draws.iter().all(|&slot| slot < obs.actions.len()));
++    /// # Ok::<(), arbolearn::rl::planning::PlanError>(())
++    /// ```
++    pub fn values_at<S, A: Copy + Ord>(
++        &mut self,
++        requests: &[(&Discrete<S, A>, &[usize])],
++    ) -> Result<Vec<Vec<M::Utility>>, PlanError>
++    where
++        M: Model<S, A>,
++        X: AsRef<[A]>,
++    {
++        if requests.is_empty() {
++            return Ok(Vec::new());
++        }
++        let mut scratch = Vec::new();
++        let mut observations = Vec::with_capacity(requests.len());
++        let mut slots = 0_usize;
++        let exclude = self.exclude.as_ref();
++        for &(obs, indices) in requests {
++            if indices.is_empty() {
++                return Err(PlanError::NoAction);
++            }
++            if indices.len() > obs.actions.len()
++                || indices
++                    .iter()
++                    .any(|&i| obs.actions.get(i).is_none_or(|a| exclude.contains(a)))
++            {
++                return Err(PlanError::InvalidPolicy);
++            }
++            // Check uniqueness without sorting the request or allocating a mask the size of a potentially much larger action space.
++            if !indices.is_sorted_by(|x, y| x < y) {
++                scratch.clear();
++                scratch.extend_from_slice(indices);
++                scratch.sort_unstable();
++                if !scratch.is_sorted_by(|x, y| x < y) {
++                    return Err(PlanError::InvalidPolicy);
++                }
++            }
++            observations.push(obs);
++            slots = slots.saturating_add(indices.len());
++        }
++        let mut batch = Inference::new(self.model, &observations, self.limit)?;
++        for (obs, root) in observations.iter().zip(&batch.roots) {
++            root.check_ordered().map_err(PlanError::Search)?;
++            let Prediction::Decision { actions, .. } = root else {
++                return Err(PlanError::NoAction);
++            };
++            check_observed(&obs.actions, actions)?;
++        }
++        let mut rows: Vec<_> = requests
++            .iter()
++            .map(|(_, indices)| vec![M::Utility::zero(); indices.len()])
++            .collect();
++        batch.write(
++            self.limit,
++            slots,
++            requests.iter().map(|&(obs, indices)| {
++                indices
++                    .iter()
++                    .filter_map(move |&i| obs.actions.get(i).copied())
++            }),
++            rows.iter_mut().flatten(),
++            Transition::check_ordered,
++        )?;
++        Ok(rows)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::model::Evaluator;
++    use crate::rl::planning::{ActionValues, InferenceCounts, Measured, Planner};
++    use crate::root::VisitSampler;
++    use crate::utility::GeneralSum;
++
++    #[test]
++    fn multiple_posteriors_use_full_inputs_and_only_requested_transitions() {
++        let a = Discrete::new(30_u32, [4, 8, 0, 2, 7, 6]);
++        let b = Discrete::new(10_u32, [8, 7, 1, 4]);
++        let mut rng = Rng::new(79);
++        let mut prior: VisitSampler = [3, 0, 2, 1, 4, 5].into_iter().collect();
++        let first = prior.posterior(9, 1..=20, &mut rng).unwrap();
++        let second = [3, 2];
++        let expected = first
++            .slots()
++            .iter()
++            .map(|&i| f64::from(a.state + a.actions[i]))
++            .collect::<Vec<_>>();
++        let size = first.slots().len() + second.len();
++        let mut model = Measured::new(ActionValues::new(|s: &u32, a| f64::from(*s + a)));
++        for limit in [1, 2, 3, 16] {
++            let result = OneStep::new(&mut model)
++                .with_batch_limit(limit)
++                .values_at(&[(&a, first.slots()), (&b, &second)])
++                .unwrap();
++            assert_eq!(result[0], expected);
++            assert_eq!(result[1], [14., 11.]);
++            assert_eq!(
++                model.take_counts(),
++                InferenceCounts {
++                    initial_batches: 2usize.div_ceil(limit),
++                    initial_rows: 2,
++                    recurrent_batches: size.div_ceil(limit),
++                    recurrent_rows: size,
++                }
++            );
++        }
++        let replies: Vec<_> = expected.iter().map(|&q| q as u64 - 29).collect();
++        let draws = first.finish(&replies, &mut rng).unwrap();
++        assert_eq!(draws.len(), 9);
++        assert!(draws.into_iter().all(|i| i < 6 && i != 1));
++    }
++
++    #[test]
++    fn invalid_slot_lists_do_no_model_work() {
++        let obs = Discrete::new((), [3, 7, 2, 4]);
++        let model = Measured::new(ActionValues::new(|_: &(), _: i32| 1.));
++        let mut planner = Planner::new(model, 8);
++        planner.spec.exclude = vec![7];
++        let mut one = planner.one_step();
++        assert!(one.values_at::<(), i32>(&[]).unwrap().is_empty());
++        assert_eq!(one.values_at(&[(&obs, &[])]), Err(PlanError::NoAction));
++        for bad in [
++            &[1][..],
++            &[0, 4],
++            &[2, 3, 2],
++            &[usize::MAX],
++            &[0, 2, 2, 3, 0],
++        ] {
++            assert_eq!(
++                one.values_at(&[(&obs, &[0]), (&obs, bad)]),
++                Err(PlanError::InvalidPolicy)
++            );
++        }
++        assert_eq!(planner.evaluator.counts(), InferenceCounts::default());
++        assert_eq!(
++            planner.one_step().values_at(&[(&obs, &[3, 0])]),
++            Ok(vec![vec![1., 1.]])
++        );
++        assert_eq!(planner.spec.exclude, [7]);
++    }
++
++    #[derive(Default)]
++    struct Handles {
++        released: Vec<u8>,
++        fail: bool,
++    }
++
++    type Pair = GeneralSum<2>;
++
++    impl Model<u8, u8> for Handles {
++        type Handle = u8;
++        type Utility = Pair;
++
++        fn initial(&mut self, rows: &[&Discrete<u8, u8>], out: &mut Vec<Prediction<u8, u8, Pair>>) {
++            for row in rows {
++                assert_eq!(row.actions.len(), 3);
++                out.push(Prediction::Decision {
++                    handle: row.state,
++                    player: 1,
++                    value: Pair::zero(),
++                    actions: vec![4, 3, 2, 1],
++                    priors: vec![1.; 4],
++                });
++            }
++        }
++
++        fn release(&mut self, handle: u8) {
++            self.released.push(handle);
++        }
++    }
++
++    impl Evaluator<u8, u8, Pair> for Handles {
++        fn evaluate(&mut self, input: &[&Input<u8, u8>], out: &mut Vec<Transition<u8, u8, Pair>>) {
++            for i in input {
++                let a = f64::from(i.action);
++                out.push(Transition {
++                    reward: GeneralSum([a, 2.]),
++                    discount: 0.25,
++                    child: Prediction::Decision {
++                        handle: i.parent + i.action,
++                        player: 0,
++                        value: GeneralSum([-a, a]),
++                        actions: vec![2, 1],
++                        priors: vec![1., 1.],
++                    },
++                });
++                assert!(!self.fail, "interrupt partial recurrent output");
++            }
++        }
++    }
++
++    #[test]
++    fn unrequested_invalid_actions_still_invalidate_the_entire_batch() {
++        let mut model = Handles::default();
++        let obs = Discrete::new(10, [2, 3, 1]);
++        for invalid in [[1, 3, 3], [2, 1, 5]] {
++            let bad = Discrete::new(20, invalid);
++            let result = OneStep::new(&mut model).values_at(&[(&obs, &[2]), (&bad, &[0])]);
++            assert_eq!(result, Err(PlanError::Search(Error::InvalidActions)));
++            assert_eq!(std::mem::take(&mut model.released), [10, 20]);
++        }
++        let result = OneStep::new(&mut model)
++            .values_at(&[(&obs, &[1, 2])])
++            .unwrap();
++        assert_eq!(
++            result[0],
++            [GeneralSum([2.25, 2.75]), GeneralSum([0.75, 2.25])]
++        );
++        assert_eq!(std::mem::take(&mut model.released), [13, 11, 10]);
++
++        model.fail = true;
++        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++            let _result = OneStep::new(&mut model).values_at(&[(&obs, &[1, 2])]);
++        }));
++        assert!(caught.is_err());
++        assert_eq!(model.released, [13, 10]);
++    }
++}
+diff --git a/src/root.rs b/src/root.rs
+--- a/src/root.rs
++++ b/src/root.rs
+@@ -27,6 +27,7 @@
+ mod _mean;
+ mod _moments;
+ mod _pooling;
++mod _posterior;
+ mod _prior;
+ mod _projection;
+ mod _reservation;
+@@ -47,6 +48,7 @@
+ pub use _loss::{PolicyLoss, policy_loss};
+ pub use _masked::{masked_argmax_by, masked_maximum_by};
+ pub use _pooling::Pooling;
++pub use _posterior::Posterior;
+ pub use _prior::{
+     KlDirection, LogPolicy, PolicyCost, PriorExample, PriorUpdate, PriorValue, improved_policy,
+     prior_targets,
+diff --git a/src/root/_posterior.rs b/src/root/_posterior.rs
+new file mode 100644
+--- /dev/null
++++ b/src/root/_posterior.rs
+@@ -0,0 +1,243 @@
++//! Independent posterior draws from a single batch of partial observations.
++
++use super::{_visits::rank, Rng, VisitSampler};
++use std::ops::RangeInclusive;
++
++#[cfg(test)]
++mod tests;
++
++/// A single request for integer multipliers. See [`VisitSampler::posterior`].
++/// Complete the request once, even if several independent draws share it.
++#[derive(Debug)]
++#[must_use]
++pub struct Posterior {
++    slots: Vec<usize>,
++    counts: Vec<u64>,
++    initial: usize,
++    stops: Vec<Stop>,
++    lo: u64,
++    hi: u64,
++    upper: u128,
++}
++
++#[derive(Debug)]
++struct Stop {
++    terminal: usize,
++    end: usize,
++}
++
++impl VisitSampler {
++    /// Plan `draws` independent samples with probability proportional to
++    /// `count[i] * multiplier[i]`. Obtain all requested multipliers in one batch, then call [`Posterior::finish`]. Counts can be any integer prior.
++    /// Zero counts never require a reply. The prior is left intact.
++    ///
++    /// Each multiplier must be fixed before planning, within the given positive bounds, and independent of the batch and the random stream.
++    /// Exactness is for these integers, assuming independent uniform random words. Rounding a continuous model to integers changes the target.
++    /// The draws are independent **before** conditioning on the request.
++    /// Neither a full policy nor the probability of a draw is returned.
++    ///
++    /// For a group with count `b` out of `P` and bounds `L..=H`, the chance of requesting at least one of its slots is
++    /// `1 - ((P-b)L / (bH + (P-b)L))^draws`. The group could be the entire menu. Plan for as many replies as there are positive counts.
++    ///
++    /// On a prepared row of size `n`, with `d` distinct requested slots and `k` draws, planning takes `O((d + k) log(n + 1))` work and
++    /// `O(d + k)` extra space. Temporarily removing slots needs exclusive access only during planning. Integer rank sampling may retry.
++    ///
++    /// Returns `None` without consuming randomness for zero draws, no positive mass, invalid bounds, overflow of `P * H` in `u128`, or if the draw schedule cannot be reserved.
++    ///
++    /// ```
++    /// use arbolearn::rng::Rng;
++    /// use arbolearn::root::VisitSampler;
++    ///
++    /// let mut prior: VisitSampler = [5, 0, 2, 1].into_iter().collect();
++    /// let mut rng = Rng::new(7);
++    /// let request = prior.posterior(4, 1..=8, &mut rng).unwrap();
++    /// let replies: Vec<_> = request.slots().iter().map(|&i| [1, 4, 2, 8][i]).collect();
++    /// let actions = request.finish(&replies, &mut rng).unwrap();
++    /// assert_eq!(actions.len(), 4);
++    /// assert!(actions.iter().all(|&i| matches!(i, 0 | 2 | 3)));
++    /// ```
++    pub fn posterior(
++        &mut self,
++        draws: usize,
++        bounds: RangeInclusive<u64>,
++        rng: &mut Rng,
++    ) -> Option<Posterior> {
++        if bounds.is_empty() {
++            return None;
++        }
++        let (lo, hi) = bounds.into_inner();
++        Posterior::prepare(self, draws, lo, hi, |n| rank(n, rng))
++    }
++}
++
++impl Posterior {
++    fn prepare(
++        prior: &mut VisitSampler,
++        draws: usize,
++        lo: u64,
++        hi: u64,
++        mut pick: impl FnMut(u128) -> u128,
++    ) -> Option<Self> {
++        if draws == 0 || prior.total() == 0 || lo == 0 || lo > hi {
++            return None;
++        }
++        let upper = prior.total().checked_mul(u128::from(hi))?;
++        let mut stops = Vec::new();
++        stops.try_reserve_exact(draws).ok()?;
++        let mut slots = Vec::new();
++        let mut counts = Vec::new();
++
++        // Draw each list's final ticket first. Its label is independent of all earlier tickets. Every list can skip repeats of these labels.
++        for _ in 0..draws {
++            let terminal = prior.select(pick(prior.total()))?;
++            stops.push(Stop { terminal, end: 0 });
++        }
++        let stop = prior.total() * u128::from(lo);
++        let width = u128::from(hi - lo);
++        let initial;
++        {
++            let mut pool = Pool {
++                prior,
++                slots: &mut slots,
++                counts: &mut counts,
++            };
++            for list in &stops {
++                pool.remove(list.terminal)?;
++            }
++            initial = pool.slots.len();
++            for list in &mut stops {
++                // Keep just discoveries. The mass of a visible event is the stop mass plus the nonterminal mass on all undiscovered slots.
++                while width != 0 && pool.prior.total() != 0 {
++                    let digit = pick(stop + pool.prior.total() * width);
++                    if digit < stop {
++                        break;
++                    }
++                    let i = pool.prior.select((digit - stop) / width)?;
++                    pool.remove(i)?;
++                }
++                list.end = pool.slots.len();
++            }
++        }
++        Some(Self {
++            slots,
++            counts,
++            initial,
++            stops,
++            lo,
++            hi,
++            upper,
++        })
++    }
++
++    /// Distinct original slot indices, in the order required by [`Self::finish`].
++    /// The order is random. Evaluate each slot once, keeping its position.
++    #[must_use]
++    pub fn slots(&self) -> &[usize] {
++        &self.slots
++    }
++
++    /// Supply one fixed multiplier per requested slot in request order.
++    /// Use new random words, for example by continuing the same `rng`.
++    /// Returns original slot indices in draw order. Repeated winners are possible. A missing, extra, or out-of-range reply returns `None`
++    /// without drawing further random words.
++    pub fn finish(self, multipliers: &[u64], rng: &mut Rng) -> Option<Vec<usize>> {
++        self.resolve(multipliers, |n| rank(n, rng))
++    }
++
++    fn resolve(
++        self,
++        multipliers: &[u64],
++        mut pick: impl FnMut(u128) -> u128,
++    ) -> Option<Vec<usize>> {
++        if multipliers.len() != self.slots.len()
++            || multipliers.iter().any(|x| !(self.lo..=self.hi).contains(x))
++        {
++            return None;
++        }
++
++        let mut prefix = Prefix {
++            accepted: Vec::with_capacity(self.slots.len()),
++            total: self.upper,
++        };
++        let mut replies = self.slots.iter().zip(self.counts).zip(multipliers);
++        for ((_, p), &m) in replies.by_ref().take(self.initial) {
++            prefix.add(p, m, self.lo, self.hi);
++        }
++        let mut out = Vec::with_capacity(self.stops.len());
++        for list in self.stops {
++            let mut winner = None;
++            while prefix.accepted.len() < list.end {
++                let ((&i, p), &m) = replies.next()?;
++                if winner.is_none() {
++                    winner = prefix.hidden(&self.slots, &mut pick).or_else(|| {
++                        (pick(u128::from(self.hi - self.lo)) < u128::from(m - self.lo)).then_some(i)
++                    });
++                }
++                // Even after a win, later draws skip these discoveries.
++                prefix.add(p, m, self.lo, self.hi);
++            }
++            out.push(
++                winner
++                    .or_else(|| prefix.hidden(&self.slots, &mut pick))
++                    .unwrap_or(list.terminal),
++            );
++        }
++        Some(out)
++    }
++}
++
++// Undo the temporary mask before the model sees the request. Neither the full prior nor a scratch row of menu width is retained in the plan.
++struct Pool<'a> {
++    prior: &'a mut VisitSampler,
++    slots: &'a mut Vec<usize>,
++    counts: &'a mut Vec<u64>,
++}
++
++impl Pool<'_> {
++    fn remove(&mut self, slot: usize) -> Option<()> {
++        let p = self.prior.set(slot, 0)?;
++        if p != 0 {
++            self.slots.push(slot);
++            self.counts.push(p);
++        }
++        Some(())
++    }
++}
++
++impl Drop for Pool<'_> {
++    fn drop(&mut self) {
++        for (&i, &p) in self.slots.iter().zip(&*self.counts) {
++            self.prior.restore(i, p);
++        }
++    }
++}
++
++// A gap before a visible event may hide accepted tickets on known slots.
++// Integrate the rejected ones. The total left is exactly the visible mass plus the mass of all hidden successes, always at least P * L.
++struct Prefix {
++    accepted: Vec<u128>,
++    total: u128,
++}
++
++impl Prefix {
++    fn add(&mut self, count: u64, m: u64, lo: u64, hi: u64) {
++        let p = u128::from(count);
++        self.total -= p * u128::from(hi - m);
++        let earlier = self.accepted.last().copied().unwrap_or(0);
++        self.accepted.push(earlier + p * u128::from(m - lo));
++    }
++
++    fn hidden(&self, slots: &[usize], pick: &mut impl FnMut(u128) -> u128) -> Option<usize> {
++        let mass = *self.accepted.last()?;
++        if mass == 0 {
++            return None;
++        }
++        let digit = pick(self.total);
++        if digit >= mass {
++            return None;
++        }
++        slots
++            .get(self.accepted.partition_point(|&end| end <= digit))
++            .copied()
++    }
++}
+diff --git a/src/root/_posterior/tests.rs b/src/root/_posterior/tests.rs
+new file mode 100644
+--- /dev/null
++++ b/src/root/_posterior/tests.rs
+@@ -0,0 +1,215 @@
++use super::*;
++use std::collections::BTreeMap;
++
++#[test]
++fn no_partial_requests_or_invalid_replies() {
++    let mut rng = Rng::new(703);
++    let before = rng.clone();
++    let mut prior: VisitSampler = [2, 0, 1].into_iter().collect();
++    assert!(prior.posterior(0, 1..=3, &mut rng).is_none());
++    assert!(prior.posterior(1, 0..=1, &mut rng).is_none());
++    assert!(
++        prior
++            .posterior(1, RangeInclusive::new(2, 1), &mut rng)
++            .is_none()
++    );
++    assert!(prior.posterior(usize::MAX, 1..=1, &mut rng).is_none());
++    let mut zeros: VisitSampler = [0, 0].into_iter().collect();
++    assert!(zeros.posterior(2, 1..=2, &mut rng).is_none());
++    let mut large: VisitSampler = [u64::MAX, u64::MAX].into_iter().collect();
++    assert!(large.posterior(2, 1..=u64::MAX, &mut rng).is_none());
++    assert_eq!(rng, before);
++    let source = prior.clone();
++    for bad in [vec![], vec![1, 2, 3], vec![0], vec![4]] {
++        let mut tape = Rng::new(9);
++        let plan = prior.posterior(1, 1..=3, &mut tape).unwrap();
++        let size = plan.slots().len();
++        let before = tape.clone();
++        let mut replies = bad;
++        if replies.len() == 1 {
++            replies.resize(size, replies[0]);
++        }
++        assert!(plan.finish(&replies, &mut tape).is_none());
++        assert_eq!(tape, before);
++    }
++    assert_eq!(source, prior);
++}
++
++#[test]
++fn restore_counts_on_early_exit_and_unwind() {
++    let mut prior: VisitSampler = [3, 2, 0, 1].into_iter().collect();
++    let source = prior.clone();
++    let mut call = 0;
++    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++        let _plan = Posterior::prepare(&mut prior, 2, 1, 3, |n| {
++            call += 1;
++            assert!(call < 4, "after a discovery");
++            n - 1
++        });
++    }));
++    assert!(caught.is_err());
++    assert_eq!(prior, source);
++    let plan = Posterior::prepare(&mut prior, 1, 1, 3, |n| if n == 6 { 0 } else { n });
++    assert!(plan.is_none());
++    assert_eq!(prior, source);
++}
++
++#[test]
++fn equal_bounds_reuse_the_original_ranks() {
++    let mut prior: VisitSampler = [u64::MAX, 0, 1, u64::MAX].into_iter().collect();
++    let mut rng = Rng::new(1);
++    let mut reference = rng.clone();
++    let expected: Vec<_> = (0..32)
++        .map(|_| prior.draw(&mut reference).unwrap())
++        .collect();
++    let plan = prior.posterior(32, 2..=2, &mut rng).unwrap();
++    let replies = vec![2; plan.slots().len()];
++    assert_eq!(plan.finish(&replies, &mut rng), Some(expected));
++    assert_eq!(rng, reference);
++}
++
++#[test]
++fn every_visible_event_has_a_cost_bound_even_at_extreme_ratios() {
++    let mut prior: VisitSampler = [1, 0, u64::MAX - 3, 2].into_iter().collect();
++    let limit = u64::MAX;
++    let mut calls = 0;
++    // The last available rank forces a discovery whenever one is possible.
++    let plan = Posterior::prepare(&mut prior, 1024, 1, limit, |n| {
++        calls += 1;
++        n - 1
++    })
++    .unwrap();
++    assert_eq!(calls, 1026);
++    assert_eq!(plan.slots(), [3, 2, 0]);
++    let mut count = 0;
++    let actions = plan
++        .resolve(&[1, limit, 1], |n| {
++            count += 1;
++            if count == 1 { n - 1 } else { 0 }
++        })
++        .unwrap();
++    assert_eq!(actions, vec![2; 1024]);
++    assert_eq!(count, 1024);
++}
++
++#[test]
++fn the_last_rank_can_belong_to_a_single_count() {
++    let mut prior: VisitSampler = [u64::MAX, 0, 1].into_iter().collect();
++    let plan = Posterior::prepare(&mut prior, 1, 1, u64::MAX, |n| n - 1).unwrap();
++    assert_eq!(plan.slots(), [2, 0]);
++    assert_eq!(plan.resolve(&[1, 1], |n| n - 1), Some(vec![2]));
++}
++
++// Explore the actual integer rank branches. The least common multiple raised to the largest possible number of ranks gives a common exact denominator for every leaf.
++#[derive(Default)]
++struct Laws {
++    winners: BTreeMap<Vec<usize>, u128>,
++    hits: BTreeMap<usize, u128>,
++}
++
++fn branches(
++    p: &mut VisitSampler,
++    m: &[u64],
++    bounds: (u64, u64),
++    k: usize,
++    tape: &mut Vec<u128>,
++    weight: u128,
++    laws: &mut Laws,
++) {
++    let mut digits = tape.iter().copied();
++    let mut pending = None;
++    let mut pick = |limit: u128| {
++        assert!(limit > 0);
++        if limit == 1 {
++            return 0;
++        }
++        if let Some(x) = digits.next() {
++            assert!(x < limit);
++            return x;
++        }
++        if pending.is_none() {
++            pending = Some(limit);
++        }
++        0
++    };
++    let plan = Posterior::prepare(p, k, bounds.0, bounds.1, &mut pick).unwrap();
++    let mut paid = 0;
++    let mut replies = Vec::new();
++    for &i in plan.slots() {
++        assert_ne!(p.count(i), Some(0));
++        assert_eq!(paid & (1 << i), 0);
++        paid |= 1 << i;
++        replies.push(m[i]);
++    }
++    let winners = plan.resolve(&replies, &mut pick).unwrap();
++    if let Some(limit) = pending {
++        assert_eq!(weight % limit, 0);
++        for i in 0..limit {
++            tape.push(i);
++            branches(p, m, bounds, k, tape, weight / limit, laws);
++            tape.pop();
++        }
++    } else {
++        assert!(winners.iter().all(|&i| paid & (1 << i) != 0));
++        *laws.winners.entry(winners).or_default() += weight;
++        for subset in 1..1_usize << m.len() {
++            if subset & paid != 0 {
++                *laws.hits.entry(subset).or_default() += weight;
++            }
++        }
++    }
++}
++
++fn exact(prior: &[u64], m: &[u64], lo: u64, hi: u64, k: u32) {
++    let mut visits: VisitSampler = prior.iter().copied().collect();
++    let hi_mass = visits.total() * u128::from(hi);
++    assert!(hi_mass <= 6);
++    let support = prior.iter().filter(|&&p| p > 0).count() as u32;
++    let unit = 60_u128.pow(3 * (k + support - 1));
++    let mut laws = Laws::default();
++    branches(
++        &mut visits,
++        m,
++        (lo, hi),
++        k as usize,
++        &mut vec![],
++        unit,
++        &mut laws,
++    );
++    let z: u128 = prior.iter().zip(m).map(|(p, x)| u128::from(p * x)).sum();
++    assert_eq!(laws.winners.len(), support.pow(k) as usize);
++    assert_eq!(laws.winners.values().sum::<u128>(), unit);
++    for (winners, weight) in laws.winners {
++        let top = winners
++            .iter()
++            .map(|&i| u128::from(prior[i] * m[i]))
++            .product::<u128>();
++        assert_eq!(weight, unit / z.pow(k) * top);
++    }
++    for group in 1..1_usize << m.len() {
++        let b: u128 = prior
++            .iter()
++            .enumerate()
++            .filter(|(i, _)| group & (1 << i) != 0)
++            .map(|(_, &n)| u128::from(n))
++            .sum();
++        let other = (visits.total() - b) * u128::from(lo);
++        let missed = unit / (other + b * u128::from(hi)).pow(k) * other.pow(k);
++        assert_eq!(laws.hits.get(&group).copied().unwrap_or(0), unit - missed);
++    }
++}
++
++#[test]
++fn exact_joint_draws_and_all_group_costs() {
++    for x in 1..=3 {
++        for y in 1..=3 {
++            exact(&[1, 0, 1], &[x, 1, y], 1, 3, 3);
++        }
++    }
++    for corner in 0_u64..8 {
++        let m = [0, 1, 2].map(|i| 1 + ((corner >> i) & 1));
++        exact(&[1, 1, 1], &m, 1, 2, 2);
++    }
++    exact(&[2, 0, 1], &[1, 1, 2], 1, 2, 3);
++    exact(&[1, 1], &[2, 3], 2, 3, 2);
++}
+diff --git a/src/root/_visits.rs b/src/root/_visits.rs
+--- a/src/root/_visits.rs
++++ b/src/root/_visits.rs
+@@ -4,8 +4,7 @@
+ 
+ /// Sample action slots in proportion to completed visits, as in [`super::Rule::Visits`].
+ /// Zero counts are allowed. Preserve the action order when saving or changing a row.
+-/// A Fenwick tree holds one integer subtotal per slot. Building from an iterator
+-/// takes linear time. A draw or replacement takes logarithmic time.
++/// A binary indexed tree holds one integer subtotal per slot. Building from an iterator takes linear time. A draw or replacement takes logarithmic time.
+ ///
+ /// ```
+ /// use arbolearn::root::VisitSampler;
+@@ -21,19 +20,22 @@
+ /// `outcome.visit_counts().map(|(_, count, _)| count).collect::<VisitSampler>()`.
+ /// To sample only visits in the latest search, use the third field.
+ /// This reads the empirical distribution even if play uses a different rule.
++///
++/// For a distribution tilted by bounded integer factors, use [`Self::posterior`] to plan a single batch of requests.
+ #[derive(Clone, Debug, Default, Eq, PartialEq)]
+ pub struct VisitSampler {
+     tree: Vec<u128>,
+     total: u128,
++    // Sum of squared counts modulo 2^128. Used only when the total fits in u64, so the true sum is then at most total² and fits in u128.
++    // Modular updates recover the exact sum after crossing back down.
++    squares: u128,
+ }
+ 
+ fn probability(count: u64, total: u128) -> f64 {
+     super::Samples::count_ratio(u128::from(count), total)
+ }
+ 
+-// On a dense row each input is a u32 visit count represented exactly in
+-// f64. Up to this width the sum is exact too, even with u32::MAX visits
+-// everywhere. The scalar fast path supplies the total it already checked.
++// On a dense row each input is a u32 visit count represented exactly in f64. Up to this width the sum is exact too, even with u32::MAX visits everywhere. The scalar fast path supplies the total it already checked.
+ #[inline]
+ pub(super) fn normalize_counts(
+     weights: &mut [f64],
+@@ -43,8 +45,7 @@
+     let mass = if weights.len() <= EXACT_WIDTH {
+         subtotal.map_or_else(|| weights.iter().sum(), |n| n as f64)
+     } else {
+-        // The scalar pass uses wrapping addition. A row of at most
+-        // (2^64 - 1) / (2^32 - 1) entries cannot have wrapped.
++        // The scalar pass uses wrapping addition. A row of at most (2^64 - 1) / (2^32 - 1) entries cannot have wrapped.
+         const FITS_U64: u64 = u64::MAX / u32::MAX as u64;
+         let total = match subtotal {
+             Some(n) if weights.len() as u64 <= FITS_U64 => u128::from(n),
+@@ -73,9 +74,7 @@
+     }
+ }
+ 
+-// The nonnegative counts share this exact total. When it fits in the
+-// significand, every numerator does too. Otherwise reuse the previous
+-// exact quotient across repeated counts, including masked zero runs.
++// The nonnegative counts share this exact total. When it fits in 53 bits, every numerator does too. Otherwise reuse the previous exact quotient across repeated counts, including masked zero runs.
+ #[inline]
+ pub(super) fn probabilities(total: u128) -> impl FnMut(u64) -> f64 {
+     debug_assert_ne!(total, 0);
+@@ -124,8 +123,7 @@
+     }
+ 
+     // Each step clears one bit, visiting a disjoint predecessor subtree.
+-    // With start = end & (end + 1), these are exactly the lower subtrees
+-    // of the node at end. Their number equals the trailing ones in end.
++    // With start = end & (end + 1), these are exactly the lower subtrees of the node at end. Their number equals the trailing ones in end.
+     #[allow(clippy::indexing_slicing)]
+     fn range_sum(&self, start: usize, mut end: usize) -> u128 {
+         debug_assert!(end <= self.len());
+@@ -159,49 +157,75 @@
+         let add = u128::from(count);
+         self.tree.push(earlier + add);
+         self.total += add;
+-    }
+-
+-    /// Replace a count. Returns the previous count or `None` without
+-    /// changing the row if the slot is out of range.
++        self.squares = self.squares.wrapping_add(add * add);
++    }
++
++    /// Replace a count. Returns the previous count or `None` without changing the row if the slot is out of range.
+     pub fn set(&mut self, slot: usize, count: u64) -> Option<u64> {
+         let previous = self.count(slot)?;
+         if previous != count {
+-            let old = u128::from(previous);
+-            let new = u128::from(count);
+-            self.total = self.total - old + new;
+-            let mut i = slot;
+-            while let Some(sum) = self.tree.get_mut(i) {
+-                *sum = *sum - old + new;
+-                i |= i + 1;
+-            }
++            self.replace(slot, previous, count);
+         }
+         Some(previous)
++    }
++
++    pub(super) fn restore(&mut self, slot: usize, count: u64) {
++        debug_assert_eq!(self.count(slot), Some(0));
++        self.replace(slot, 0, count);
++    }
++
++    #[inline]
++    fn replace(&mut self, mut slot: usize, old: u64, new: u64) {
++        let (old, new) = (u128::from(old), u128::from(new));
++        self.total = self.total - old + new;
++        self.squares = self.squares.wrapping_sub(old * old).wrapping_add(new * new);
++        while let Some(sum) = self.tree.get_mut(slot) {
++            *sum = *sum - old + new;
++            slot |= slot + 1;
++        }
+     }
+ 
+     /// Map a zero-based visit rank to the slot that owns it, in input order.
+     /// Returns `None` at or beyond the total, including an all-zero row.
+     #[must_use]
+-    pub fn select(&self, mut rank: u128) -> Option<usize> {
++    pub fn select(&self, rank: u128) -> Option<usize> {
+         if rank >= self.total {
+             return None;
+         }
+-        let mut step = 1usize << self.len().ilog2();
++        if self.len() <= 2 {
++            return Some(usize::from(rank >= *self.tree.first()?));
++        }
++        // Every subtree and the remaining rank fit when the total does.
++        // Prefer the full-width path when two draws are more likely to agree than differ. A predictable search can beat narrow arithmetic.
++        Some(
++            if self.total <= u128::from(u64::MAX) && self.squares <= (self.total * self.total) / 2 {
++                self.find(rank as u64, |r, n| r.checked_sub(n as u64))
++            } else {
++                self.find(rank, u128::checked_sub)
++            },
++        )
++    }
++
++    #[inline]
++    fn find<T: Copy>(&self, mut rank: T, skip: impl Fn(T, u128) -> Option<T>) -> usize {
++        // A valid rank can skip at most `len - 1` slots. In particular the top node of a power-of-two row is never needed.
++        let mut step = 1usize << (self.len() - 1).ilog2();
+         let mut skipped = 0;
+         while step != 0 {
+-            let end = skipped + step;
++            // The prefix uses only higher bits, so end = skipped + step.
++            let end = skipped | step;
+             if let Some(&mass) = self.tree.get(end - 1)
+-                && mass <= rank
++                && let Some(rest) = skip(rank, mass)
+             {
+-                rank -= mass;
++                rank = rest;
+                 skipped = end;
+             }
+             step >>= 1;
+         }
+-        Some(skipped)
+-    }
+-
+-    /// Independently draw one slot. The integer rank preserves one-visit
+-    /// intervals even above 2^53. With no visits the stream is unchanged.
++        skipped
++    }
++
++    /// Independently draw one slot. The integer rank preserves one-visit intervals even above 2^53. With no visits the stream is unchanged.
+     pub fn draw(&self, rng: &mut Rng) -> Option<usize> {
+         self.draw_after(0, rng)
+     }
+@@ -211,32 +235,37 @@
+         self.range_sum(0, end)
+     }
+ 
+-    // A circular replay buffer can start at the oldest slot, preserving
+-    // the sequence of draws after eviction and checkpoint restoration.
++    // A circular replay buffer can start at the oldest slot, preserving the sequence of draws after eviction and checkpoint restoration.
+     pub(crate) fn draw_after(&self, offset: u128, rng: &mut Rng) -> Option<usize> {
+         let n = self.total;
+         if n == 0 || offset >= n {
+             return None;
+         }
+-        let rank = if let Ok(size) = usize::try_from(n) {
+-            crate::rng::index(rng, size) as u128
+-        } else {
+-            // At least half of all candidate words are accepted.
+-            let mask = u128::MAX >> (n - 1).leading_zeros();
+-            loop {
+-                let bits = (u128::from(rng.next_u64()) << 64) | u128::from(rng.next_u64());
+-                let candidate = bits & mask;
+-                if candidate < n {
+-                    break candidate;
+-                }
+-            }
+-        };
++        let rank = rank(n, rng);
+         let tail = n - offset;
+         self.select(if rank < tail {
+             rank + offset
+         } else {
+             rank - tail
+         })
++    }
++}
++
++// The caller has already checked that at least one rank is available.
++pub(super) fn rank(n: u128, rng: &mut Rng) -> u128 {
++    debug_assert_ne!(n, 0);
++    if let Ok(size) = usize::try_from(n) {
++        crate::rng::index(rng, size) as u128
++    } else {
++        // At least half of all candidate words are accepted.
++        let mask = u128::MAX >> (n - 1).leading_zeros();
++        loop {
++            let bits = (u128::from(rng.next_u64()) << 64) | u128::from(rng.next_u64());
++            let candidate = bits & mask;
++            if candidate < n {
++                break candidate;
++            }
++        }
+     }
+ }
+ 
+@@ -280,10 +309,30 @@
+             }
+         }
+         assert_eq!(counts.total(), rank);
++        if rank <= u128::from(u64::MAX) {
++            assert_eq!(
++                counts.squares,
++                expected.iter().map(|&p| u128::from(p).pow(2)).sum::<u128>()
++            );
++        }
+         assert_eq!(counts.select(rank), None);
+         assert_eq!(counts.select(u128::MAX), None);
+         assert_eq!(counts.count(expected.len()), None);
+         assert_eq!(counts.probability(usize::MAX), None);
++    }
++
++    #[test]
++    fn a_single_count_can_change_the_rank_width() {
++        for n in [2, 3, 31, 32, 33, 255, 256, 257] {
++            let mut p = vec![0; n];
++            p[0] = u64::MAX - 1;
++            let mut counts = p.iter().copied().collect::<VisitSampler>();
++            for value in [1, 2, u64::MAX, 2, 1, 0] {
++                assert_eq!(counts.set(n - 1, value), Some(p[n - 1]));
++                p[n - 1] = value;
++                compare(&counts, &p);
++            }
++        }
+     }
+ 
+     #[test]

@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# Rebuild CPU study tables from saved decisions without training or Cargo.
+#
+# usage: test/studies [--jobs N]
+set -euo pipefail
+jobs=1
+if (($#)); then
+  if [[ $# != 2 || $1 != --jobs || ! ${2-} =~ ^[1-9][0-9]*$ ]]; then
+    echo "usage: $0 [--jobs N]" >&2
+    exit 2
+  fi
+  jobs=$2
+fi
+cd -P "$(dirname "$0")/../.."
+if [[ ${ARBOLEARN_REVIEW_TREE-} != "$PWD" ]]; then
+  exec python3 -BS scripts/measurements.py run \
+    --group general-budget-panels --group general-signal-allocation --group general-transfer-budget \
+    --group general-transfer-shift --group general-transfer-slippery --group q-decisions \
+    --group q-exchange --group q-learning --group q-refresh \
+    --group q-selection --group q-single --group q-size \
+    --group q-system \
+    -- scripts/test/studies "$@"
+fi
+panels=docs/performance/generalization
+refresh=bench/compare/training/quality/refresh
+decisions=$refresh/decisions
+selection=$decisions/selection
+risk=$panels/transfer-budget/slippery/adaptive
+shift=$risk/shift
+confirm=$shift/refit/confirm
+escape=$confirm/tail/escape
+allocation=$panels/replication/allocation
+
+# Verify the focused source lists as well as the recorded data and protocols.
+sha256sum --strict -c "$decisions/training.sha256" "$selection/training.sha256" \
+  "$selection/single/sources.sha256" "$selection/single/replay.sha256" \
+  "$decisions/exchange/sources.sha256" "$allocation/multistage/collector.sha256"
+python3 -BS "$shift/check_sources.py"
+
+studies=(
+  "$refresh" "$refresh/confirm" "$refresh/periods" "$decisions"
+  "$selection" "$selection/single" "$selection/size" "$decisions/exchange" "$decisions/system"
+  "$panels/replication" "$allocation" "$allocation/multistage"
+  "$panels/transfer-budget" "$panels/transfer-budget/slippery" "$risk"
+  "$shift" "$shift/refit" "$confirm" "$confirm/tail" "$escape" "$escape/filters" "$escape/filters/gap"
+)
+for study in "${studies[@]}"; do
+  printf 'Checking %s\n' "$study"
+  (cd "$study" && sha256sum --strict -c records.sha256)
+  # The additional panels reuse the original alpha protocol.
+  if [[ $study != "$panels/replication" ]]; then
+    (cd "$study" && sha256sum --strict -c protocol.sha256)
+  fi
+  case "$study" in
+  "$decisions" | "$selection" | "$selection/single" | "$selection/size" | "$decisions/exchange")
+    (cd "$study" && sha256sum --strict -c commitment.sha256)
+    ;;
+  "$decisions/system")
+    (cd "$study" && sha256sum --strict -c setup-protocol.sha256 setup-records.sha256)
+    ;;
+  esac
+done
+
+# Keep Python modules isolated. A worker returns only the summary table, never the raw histories.
+python3 -BS - "$jobs" "${studies[@]}" <<'CHECK'
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+
+def compare(study):
+    result = subprocess.check_output([sys.executable, "-BS", study / "review.py"])
+    subprocess.run(["diff", "-u", study / "summary.tsv", "-"], input=result, check=True)
+
+
+with ThreadPoolExecutor(int(sys.argv[1])) as pool:
+    try:
+        for _ in pool.map(compare, map(Path, sys.argv[2:])):
+            pass
+    except BaseException:
+        pool.shutdown(cancel_futures=True)
+        raise
+CHECK
+python3 -BS "$risk/calibration.py" | diff -u "$risk/calibration.tsv" -
+for study in "$refresh" "$decisions" "$selection" "$selection/single" "$selection/size" \
+  "$decisions/exchange" "$decisions/system" \
+  "$allocation/multistage" "$panels/transfer-budget/slippery" "$risk" \
+  "$shift" "$shift/refit" "$confirm" "$confirm/tail" "$escape" "$escape/filters" "$escape/filters/gap"; do
+  python3 -BS "$study/test_review.py"
+done

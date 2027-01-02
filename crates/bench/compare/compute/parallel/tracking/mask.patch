@@ -1,0 +1,200 @@
+diff --git a/crates/device/src/kernel/backup.rs b/crates/device/src/kernel/backup.rs
+--- a/crates/device/src/kernel/backup.rs
++++ b/crates/device/src/kernel/backup.rs
+@@ -242,8 +242,7 @@
+ 
+ #[path = "backup/completion.rs"]
+ mod completion;
+-use completion::blend;
+-pub(super) use completion::cached;
++pub(super) use completion::{blend, cached};
+ 
+ #[cfg_attr(feature = "cuda", cube)]
+ pub(super) fn mixed(
+diff --git a/crates/device/src/kernel/backup/completion.rs b/crates/device/src/kernel/backup/completion.rs
+--- a/crates/device/src/kernel/backup/completion.rs
++++ b/crates/device/src/kernel/backup/completion.rs
+@@ -68,7 +68,7 @@
+ 
+ #[cfg_attr(feature = "cuda", cube)]
+ #[inline]
+-pub(super) fn blend(
++pub(in super::super) fn blend(
+     d: Dims,
+     tree: &[u32],
+     data: &[Real],
+diff --git a/crates/device/src/kernel/policy.rs b/crates/device/src/kernel/policy.rs
+--- a/crates/device/src/kernel/policy.rs
++++ b/crates/device/src/kernel/policy.rs
+@@ -3,6 +3,8 @@
+ 
+ #[path = "index.rs"]
+ mod index;
++#[path = "mask.rs"]
++mod mask;
+ #[path = "tilt.rs"]
+ pub(super) mod tilt;
+ 
+@@ -293,6 +295,16 @@
+                 action = a;
+             }
+         }
++    } else if mask::DOUBLE
++        && d.rule == 0
++        && d.a > 2
++        && d.a <= 32
++        && d.standard
++        && node != row
++        && scores[row] == 1.0
++        && tree[node + 3 * d.n] == 0
++    {
++        action = mask::choose(d, row, node, tree, data, scores, target);
+     } else if d.a > 1 {
+         action = select(
+             d, row, node, tree, data, &*out, scores, reals, false, target,
+diff --git a/crates/device/src/kernel/mask.rs b/crates/device/src/kernel/mask.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/device/src/kernel/mask.rs
+@@ -0,0 +1,141 @@
++//! Interior tracking in standard units with up to 32 actions.
++//! Unvisited moves have the same Q and count. Rounding preserves the
++//! order of their weights and probabilities. The prior resolves any
++//! new ties. Only its first maximum can win among the unvisited moves.
++
++use super::*;
++
++pub(super) const DOUBLE: bool = Real::MANTISSA_DIGITS == f64::MANTISSA_DIGITS;
++
++#[cfg_attr(feature = "cuda", cube)]
++pub(super) fn choose(
++    d: Dims,
++    row: usize,
++    node: usize,
++    tree: &[u32],
++    data: &[Real],
++    scores: &mut [Real],
++    target: u32,
++) -> usize {
++    let actor = tree[node + 2 * d.n] as usize;
++    let slots = action_span(d, tree, node);
++    let pos = (1 + 2 * d.p + actor) * d.n;
++    let mut seen = backup::empty(data[node + (1 + actor) * d.n]);
++    let mut pending = 0u32;
++    let mut most = 0u32;
++    let mut top = lowest();
++    let mut largest = lowest();
++    let mut first = slots;
++    for a in 0..slots {
++        let prior = prob(d, data, node, a);
++        let child = link(d, tree, node, a);
++        let count = if child == 0 {
++            0u32
++        } else {
++            tree[child + 4 * d.n]
++        };
++        if count != 0 {
++            let q = data[child + pos];
++            backup::include(&mut seen, count, q, prior);
++            most = most.max(count);
++            if prior > 0.0 {
++                top = top.max(q);
++            }
++            pending |= 1u32 << (a as u32);
++        } else if prior >= 0.0 && prior > largest {
++            first = a;
++            largest = prior;
++        }
++    }
++    let (_, scale) = transform(d, row, &*scores, zero(), zero(), most);
++    let mut common = zero();
++    if largest > 0.0 {
++        let (q, _) = backup::blend(d, tree, data, node, actor, true, false, false, seen);
++        top = top.max(q);
++        common = ((q - top) * scale).exp();
++    }
++    // Keep every term of the original denominator in slot order.
++    let mut mass = zero();
++    for a in 0..slots {
++        let prior = prob(d, data, node, a);
++        let visited = pending & (1u32 << (a as u32)) != 0;
++        let mut weight = zero();
++        if prior > 0.0 {
++            weight = if visited {
++                let q = data[link(d, tree, node, a) + pos];
++                tilt::weight(prior, (q - top) * scale)
++            } else {
++                prior * common
++            };
++        }
++        if visited || a == first {
++            scores[row + (3 + a) * d.b] = weight;
++        }
++        mass += weight;
++    }
++    if first < slots {
++        pending |= 1u32 << (first as u32);
++    }
++    let mut best = lowest();
++    let mut weight = lowest();
++    let mut winner = d.a;
++    while pending != 0 {
++        let a = pending.trailing_zeros() as usize;
++        pending &= pending - 1;
++        let prior = prob(d, data, node, a);
++        let count = visits(d, tree, node, a);
++        let mut probability = scores[row + (3 + a) * d.b];
++        if mass > 0.0 {
++            probability /= mass;
++        }
++        let x = deficit(probability, count_as_real(target), count_as_real(count));
++        if prior >= 0.0 && better(x, prior, best, weight) {
++            winner = a;
++            best = x;
++            weight = prior;
++        }
++    }
++    winner
++}
++
++#[test]
++fn unseen_ties_use_prior_then_slot_even_with_a_stale_link() {
++    let d = dims(&[1, 32, 1, 4, 3, 0, 1, u32::MAX, 0, 4, 4, 0, 4]);
++    let mut tree = [0; 38 * 4];
++    let mut data = [zero(); 36 * 4];
++    let mut scores = [zero(); 68];
++    let mut out = [0; 67];
++    let node = 1;
++    tree[node + 4 * d.n] = 2;
++    tree[node + 5 * d.n] = 5;
++    tree[node + 6 * d.n] = 2;
++    tree[2 + 4 * d.n] = 1;
++    tree[node + (6 + 31) * d.n] = 3;
++    data[2 + 3 * d.n] = -0.0;
++    data[3 + 3 * d.n] = 16.0;
++    scores[0] = 1.0;
++    scores[67] = 1.0;
++    let x = (one() * 0.375).next_up();
++    for (initial, y, expected) in [
++        (-0.0, x, 1),
++        (-2.0, x.next_up(), 31),
++        (-4096.0, x.next_up(), 0),
++        (4096.0, x, 1),
++    ] {
++        data[node + d.n] = initial;
++        for a in 0..32 {
++            data[node + (4 + a) * d.n] = match a {
++                0 => 1.0 - (x + y),
++                1 => x,
++                2 => -0.0,
++                3 => 0.0,
++                31 => y,
++                _ => -1.0,
++            };
++        }
++        let reference = select(d, 0, node, &tree, &data, &out, &mut scores, &[], false, 2);
++        let result = general(d, 0, node, &tree, &data, &mut out, &mut scores, &[], 2);
++        assert_eq!(reference, expected);
++        assert_eq!(result, reference);
++    }
++}

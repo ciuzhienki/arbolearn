@@ -1,0 +1,45 @@
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -829,6 +829,18 @@
+ ]
+ 
+ [[package]]
++name = "burn-linalg"
++version = "0.22.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "a4e7494d1142d945c9f1bd88b9aa68e4af7b190482e8cff47011d338057d857b"
++dependencies = [
++ "burn-core",
++ "burn-fusion",
++ "burn-std",
++ "num-traits",
++]
++
++[[package]]
+ name = "burn-ndarray"
+ version = "0.22.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -853,11 +865,23 @@
+ ]
+ 
+ [[package]]
++name = "burn-nn"
++version = "0.22.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "05e7f5bf156d303acaf85c01ad803c229f1eb0ae1736c3ea936eb68c01a86f14"
++dependencies = [
++ "burn-core",
++ "burn-linalg",
++ "num-traits",
++]
++
++[[package]]
+ name = "burn-optim"
+ version = "0.22.1"
+ dependencies = [
+  "burn-core",
+  "burn-derive",
++ "burn-nn",
+  "burn-pack",
+  "derive-new",
+  "hashbrown 0.16.1",

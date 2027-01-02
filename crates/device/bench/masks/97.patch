@@ -1,0 +1,45 @@
+--- a/control.rs
++++ b/candidate.rs
+@@ -31,9 +31,40 @@
+ }
+
+-// Validate the full row even when the caller will exclude some actions.
+-// Sum in slot order during validation. Discard the provisional sum if it could overflow or if all positive weights are subnormal. In these cases scaling each term before adding preserves the original rounding order.
++// A dense row can prove its scale from the sum alone. Accumulate in
++// slot order so the probabilities round exactly as in the full scan.
+ #[cfg_attr(feature = "cuda", cube)]
+ #[inline]
+ pub(super) fn scan(
++    priors: &[f64],
++    start: usize,
++    actions: usize,
++    chance: bool,
++) -> (bool, u32, f64, f64, usize) {
++    let mut dense = actions > 0;
++    let mut sum = 0.0_f64;
++    for i in 0..actions {
++        let w = priors[start + i];
++        if w < 0.0 {
++            dense = false;
++            break;
++        }
++        sum += w;
++    }
++    // A nonnegative sum bounds every addend. Even with upward rounding
++    // over at most 2^31 additions, subnormals alone cannot reach twice
++    // the width times MIN_POSITIVE. NaN and infinity fail the bounds.
++    let twice = 2.0 * actions as f64;
++    if dense && sum >= f64::MIN_POSITIVE * twice && sum <= f64::MAX / twice {
++        (true, actions as u32, 1.0_f64, sum, actions)
++    } else {
++        full_scan(priors, start, actions, chance)
++    }
++}
++
++// Validate the full row even when the caller will exclude some actions.
++// Discard the provisional sum if it could overflow or if all positive
++// weights are subnormal. Preserve the order when summing scaled terms.
++#[cfg_attr(feature = "cuda", cube)]
++fn full_scan(
+     priors: &[f64],
+     start: usize,

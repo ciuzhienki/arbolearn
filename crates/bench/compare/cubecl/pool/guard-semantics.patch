@@ -1,0 +1,239 @@
+--- a/src/memory_management/dynamic/adaptive.rs
++++ b/src/memory_management/dynamic/adaptive.rs
+@@ -378,6 +378,236 @@
+         bytes[0]
+     }
+
++    mod guarded_pages {
++        use super::super::{AdaptiveMemory, MIN_PAGE, PageMapping, SMALL_PAGE, SMALL_SLICE};
++        use super::*;
++        use crate::memory_management::Cleanup;
++        use crate::storage::{BytesResource, ComputeStorage, StorageHandle, StorageId};
++        use crate::stream::StreamCapture;
++        use cubecl_environment::{backtrace::BackTrace, stream::StreamId};
++        use cubecl_runtime::server::DeviceCaptures;
++
++        fn forbidden(
++            memory: &mut MemoryManagement<BytesStorage>,
++            size: u64,
++            failures: &mut ErrorGraph,
++        ) {
++            let before = memory.memory_report().usage().bytes_reserved;
++            assert!(matches!(
++                memory.reserve(size, PageUpdate::Forbidden, failures),
++                Err(IoError::PageUpdateForbidden { size: requested, .. }) if requested == size
++            ));
++            assert_eq!(memory.memory_report().usage().bytes_reserved, before);
++        }
++
++        #[test]
++        fn recording_waits_for_the_last_guard_while_a_neighbour_can_add() {
++            let streams = DeviceCaptures::default();
++            let mut capture = StreamCapture::new(&streams);
++            let other = StreamCapture::new(&streams);
++            let owner = StreamId { value: 7 };
++            let mut mem = adaptive();
++            let failures = &mut ErrorGraph::default();
++            let a = reserve(&mut mem, 32);
++            let b = reserve(&mut mem, 32);
++            let first = page_of(&a);
++            assert_eq!(first, page_of(&b));
++            let ga = mem.guard(a.descriptor().location()).unwrap();
++            let gb = mem.guard(b.descriptor().location()).unwrap();
++            drop((a, b));
++            mem.cleanup(Cleanup::Explicit, failures);
++            assert_eq!(mem.memory_report().usage().bytes_reserved, SMALL_PAGE);
++            capture.prepare(owner).unwrap();
++            capture.begin().unwrap();
++            assert_eq!(capture.page_update(), PageUpdate::Forbidden);
++            assert_eq!(other.page_update(), PageUpdate::AddOnly);
++            forbidden(&mut mem, 32, failures);
++            let warm = mem.reserve(32, other.page_update(), failures).unwrap();
++            assert_ne!(page_of(&warm), first);
++            fill(&mut mem, &warm, 17);
++            let scratch = mem.reserve(32, capture.page_update(), failures).unwrap();
++            assert_eq!(page_of(&scratch), page_of(&warm));
++            fill(&mut mem, &scratch, 23);
++            assert_eq!(contents(&mut mem, &warm), 17);
++            let second = mem.guard(warm.descriptor().location()).unwrap();
++            drop((scratch, ga));
++            forbidden(&mut mem, 32, failures);
++            drop(gb);
++            let reused = mem.reserve(32, capture.page_update(), failures).unwrap();
++            assert_eq!(page_of(&reused), first);
++            fill(&mut mem, &reused, 99);
++            assert_eq!(contents(&mut mem, &warm), 17);
++            capture.end(owner).unwrap();
++            assert_eq!(other.page_update(), PageUpdate::Allow);
++            drop((second, warm, reused));
++            mem.cleanup(Cleanup::Explicit, failures);
++            assert_eq!(mem.memory_report().usage().bytes_reserved, 0);
++        }
++
++        #[test]
++        fn full_two_mib_burst_fails_closed_then_reuses_the_tail() {
++            let mut mem = adaptive();
++            let failures = &mut ErrorGraph::default();
++            let first = reserve(&mut mem, SMALL_SLICE);
++            let guard = mem.guard(first.descriptor().location()).unwrap();
++            let count = MIN_PAGE / SMALL_SLICE;
++            let mut burst = (0..count)
++                .map(|_| reserve(&mut mem, SMALL_SLICE))
++                .collect::<alloc::vec::Vec<_>>();
++            let entry = page_of(burst.first().unwrap());
++            assert!(burst.iter().all(|h| page_of(h) == entry));
++            assert_ne!(entry, page_of(&first));
++            let full = mem.memory_report().usage().bytes_reserved;
++            let second = full - SMALL_PAGE;
++            assert!(second == MIN_PAGE || second == SMALL_PAGE);
++            if second == MIN_PAGE {
++                forbidden(&mut mem, 1, failures);
++                forbidden(&mut mem, SMALL_SLICE, failures);
++            } else {
++                let room = mem
++                    .reserve(SMALL_SLICE, PageUpdate::Forbidden, failures)
++                    .unwrap();
++                assert_eq!(page_of(&room), entry);
++                assert_eq!(mem.memory_report().usage().bytes_reserved, full);
++            }
++            let more = mem
++                .reserve(SMALL_SLICE, PageUpdate::AddOnly, failures)
++                .unwrap();
++            assert_eq!(page_of(&more) != entry, second == MIN_PAGE);
++            let after = mem.memory_report().usage().bytes_reserved;
++            assert_eq!(
++                after,
++                full + if second == MIN_PAGE { SMALL_PAGE } else { 0 }
++            );
++            fill(&mut mem, &more, 31);
++            assert_eq!(contents(&mut mem, &more), 31);
++            drop((more, burst.pop()));
++            mem.cleanup(Cleanup::Explicit, failures);
++            assert_eq!(mem.memory_report().usage().bytes_reserved, full);
++            let tail = mem
++                .reserve(SMALL_SLICE, PageUpdate::Forbidden, failures)
++                .unwrap();
++            assert_eq!(page_of(&tail), entry);
++            drop((burst, tail, first, guard));
++            mem.cleanup(Cleanup::Explicit, failures);
++            assert_eq!(mem.memory_report().usage().bytes_reserved, 0);
++        }
++
++        #[test]
++        fn stale_binding_does_not_resolve_a_renumbered_guarded_page() {
++            let mut mem = adaptive();
++            let failures = &mut ErrorGraph::default();
++            let first = reserve(&mut mem, 32);
++            let g1 = mem.guard(first.descriptor().location()).unwrap();
++            let skipped = reserve(&mut mem, 32);
++            let stale = skipped.clone().binding();
++            let second = page_of(&skipped);
++            let g2 = mem.guard(skipped.descriptor().location()).unwrap();
++            mem.bind(skipped, ManagedMemoryHandle::new(), 0, failures)
++                .unwrap();
++            let last = reserve(&mut mem, 32);
++            assert_ne!(page_of(&last), second);
++            fill(&mut mem, &last, 41);
++            let g3 = mem.guard(last.descriptor().location()).unwrap();
++            drop(g2);
++            mem.cleanup(Cleanup::Explicit, failures);
++            assert_eq!(page_of(&last), second);
++            assert!(matches!(
++                mem.get_cursor(stale),
++                Err(IoError::NotFound { .. })
++            ));
++            assert_eq!(contents(&mut mem, &last), 41);
++            forbidden(&mut mem, 32, failures);
++            drop(g3);
++            let reused = mem.reserve(32, PageUpdate::Forbidden, failures).unwrap();
++            assert_eq!(page_of(&reused), second);
++            drop((g1, first, last, reused));
++            mem.cleanup(Cleanup::Explicit, failures);
++        }
++
++        #[derive(Default)]
++        struct Failable {
++            storage: BytesStorage,
++            deny: bool,
++        }
++
++        impl ComputeStorage for Failable {
++            type Resource = BytesResource;
++            fn alignment(&self) -> usize {
++                self.storage.alignment()
++            }
++            fn get(&mut self, handle: &StorageHandle) -> Result<Self::Resource, IoError> {
++                self.storage.get(handle)
++            }
++            fn alloc(&mut self, size: u64) -> Result<StorageHandle, IoError> {
++                if self.deny {
++                    return Err(IoError::BufferTooBig {
++                        size,
++                        backtrace: BackTrace::capture(),
++                    });
++                }
++                self.storage.alloc(size)
++            }
++            fn dealloc(&mut self, id: StorageId) {
++                self.storage.dealloc(id)
++            }
++            fn flush(&mut self) {
++                self.storage.flush()
++            }
++            fn bytes_allocated(&self) -> u64 {
++                self.storage.bytes_allocated()
++            }
++        }
++
++        #[test]
++        fn failed_growth_and_failed_lazy_mapping_can_retry() {
++            let mut mem = AdaptiveMemory::new(
++                &PROPERTIES,
++                Arc::new(ServerLogger::default()),
++                "retry".into(),
++            );
++            let failures = &mut ErrorGraph::default();
++            let mut storage = Failable::default();
++            let primary = mem
++                .reserve(&mut storage, 32, PageMapping::Eager, failures)
++                .unwrap();
++            let loc = primary.descriptor().location();
++            let held = mem.pool_mut(loc.pool).unwrap().guard(loc).unwrap();
++            let pages = |pool: &AdaptiveMemory| pool.report().iter().map(|r| r.pages).sum::<u64>();
++            let lazy =
++                |pool: &AdaptiveMemory| pool.report().iter().map(|r| r.pages_unmapped).sum::<u64>();
++            storage.deny = true;
++            assert!(matches!(
++                mem.reserve(&mut storage, 32, PageMapping::Eager, failures),
++                Err(IoError::BufferTooBig { .. })
++            ));
++            assert_eq!(pages(&mem), 1);
++            assert!(mem.try_reserve(32, failures).is_none());
++            let next = mem
++                .reserve(&mut storage, 32, PageMapping::Lazy, failures)
++                .unwrap();
++            let handle = next.binding();
++            assert_eq!((pages(&mem), lazy(&mem)), (2, 1));
++            assert!(matches!(
++                mem.materialize(&mut storage, &handle),
++                Err(IoError::StorageMappingFailed { .. })
++            ));
++            assert_eq!((pages(&mem), lazy(&mem)), (2, 1));
++            assert_eq!(storage.bytes_allocated(), SMALL_PAGE);
++            storage.deny = false;
++            mem.materialize(&mut storage, &handle).unwrap();
++            assert_eq!((pages(&mem), lazy(&mem)), (2, 0));
++            let bytes = storage.bytes_allocated();
++            assert!(bytes == SMALL_PAGE + MIN_PAGE || bytes == 2 * SMALL_PAGE);
++            mem.materialize(&mut storage, &handle).unwrap();
++            assert_eq!(storage.bytes_allocated(), bytes);
++            drop((handle, held, primary));
++            mem.cleanup(&mut storage, 0, Cleanup::Explicit, failures);
++            assert_eq!(storage.bytes_allocated(), 0);
++            assert_eq!(pages(&mem), 0);
++        }
++    }
++
+     /// Run a relocation the way a command does, with a host copy standing in
+     /// for the device one. Answers how many allocations moved.
+     fn relocate(memory: &mut MemoryManagement<BytesStorage>) -> usize {

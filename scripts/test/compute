@@ -1,0 +1,467 @@
+#!/usr/bin/env bash
+# Rebuild the compute comparisons, with one isolated reviewer per study.
+#
+# usage: test/compute [STUDY|--list]
+set -euo pipefail
+cd -P "$(dirname "$0")/../.."
+# Start expensive readers early so the last worker has fewer panels to finish.
+studies=(
+  stream menu support missing choice width execution history risk phase coverage budget blend
+  drift continuation alias units sweep forward verify slice evidence quotes veto alarm respond frontier defaults controls contest thirds pooling recommend opening coupling agreement divisor prediction barriers rejects constant axis redraw sweeps rivals sums backups siblings promises cut refit paths wait flip deadline twins sites retarget memory retention intake lag instant deploy backward triangle normalize clip duel additive lspi first design coordinates stitch heads braking fit slope tangent shock booking eligibility distill arena fronts waves neural tracking crossover prefix warp requests quadratic storage coalesce rejoin endplay hostgraph sessions tailbatch resident affinity transport menus compact scoped brackets horizons blocks bitwise overlap boards gradients conditioning endpoints centering projection discoveries spread propagation runs labels portable twisting amortized incumbent reuse batches pricing changes routing forecast gapnet minto challenge scale residual
+  switch precision regions endgame schedule holdout proofs dependence occupancy latent increment recycle stop
+  readout minimum clock suffix commitment ties interpolation generalize priors
+  transfer layout matched factorial initial system repetition churn window guarded single public margins repair average trace deployment repeated
+)
+jobs=${ARBOLEARN_REVIEW_JOBS:-2}
+if (($# > 1)) || [[ ! $jobs =~ ^[1-9][0-9]*$ ]]; then
+  echo "Supply at most one study and a positive ARBOLEARN_REVIEW_JOBS" >&2
+  exit 2
+fi
+if [[ ${1-} == --list ]]; then
+  printf '%s\n' "${studies[@]}"
+  exit 0
+fi
+if (($#)); then
+  if [[ " ${studies[*]} " != *" $1 "* || ! $1 =~ ^[a-z]+$ ]]; then
+    echo "Choose a compute study from ${studies[*]}" >&2
+    exit 2
+  fi
+  studies=("$1")
+fi
+if [[ ${ARBOLEARN_REVIEW_TREE-} != "$PWD" ]]; then
+  groups=()
+  for name in "${studies[@]}"; do
+    groups+=(--group "compute-$name")
+  done
+  exec python3 -BS scripts/measurements.py run "${groups[@]}" -- scripts/test/compute "$@"
+fi
+if (($# == 0)); then
+  # The outer queue already spends the worker budget.
+  printf '%s\n' "${studies[@]}" | ARBOLEARN_REVIEW_JOBS=1 xargs -n 1 -P "$jobs" scripts/test/compute
+  echo "Rebuilt all compute studies and their follow-up comparisons"
+  exit 0
+fi
+
+base=bench/compare/compute
+sha256sum --strict --quiet -c bench/measurements/compute.sha256
+case $1 in
+clock | priors | generalize | ties | switch | precision | endgame | schedule | proofs | dependence | occupancy | latent | increment | recycle | stop | verify | slice | evidence | quotes | veto | alarm | respond | frontier | defaults | controls | contest | thirds | pooling | recommend | opening | coupling | agreement | divisor | prediction | barriers | rejects | constant | axis | redraw | sweeps | rivals | sums | backups | siblings | promises | cut) d=$base/width/$1 ;;
+matched | layout | factorial | initial | drift | continuation | alias | units | sweep | forward) d=$base/transfer/$1 ;;
+distill | arena | fronts | waves | neural | tracking | crossover | prefix | warp | requests | quadratic | storage | coalesce | rejoin | endplay | hostgraph | sessions | tailbatch | resident | affinity | transport | menus | compact | scoped | brackets | horizons | blocks | bitwise | overlap | boards | gradients | conditioning | endpoints | centering | projection | discoveries | spread | propagation | runs | labels | portable | twisting | amortized | incumbent | reuse | batches | pricing | changes | routing | forecast | gapnet) d=$base/parallel/$1 ;;
+readout) d=$base/history/transfer ;;
+interpolation | regions | holdout | phase | missing | coverage | blend | twins | sites | retarget | memory | retention | intake | lag | instant | deploy | backward | triangle | normalize | clip | duel | additive | lspi | first | design | coordinates | stitch | heads | braking | slope | tangent | shock | booking | eligibility | challenge | scale | residual) d=$base/history/$1 ;;
+fit) d=$base/history/holding/fit ;;
+minto) d=$base/history/minimum ;;
+minimum | suffix | commitment | execution | budget | refit | paths | wait | flip | deadline) d=$base/risk/$1 ;;
+choice | support | menu) d=$base/stream/$1 ;;
+repetition | churn | window | guarded | single | public | margins | repair | average | trace | deployment | repeated) d=$base/system/$1 ;;
+*) d=$base/$1 ;;
+esac
+if [[ $d != "$base/$1" ]]; then
+  sha256sum --strict --quiet -c "bench/measurements/$1.sha256"
+fi
+r=$d/records
+printf 'Checking %s\n' "$d"
+case $1 in
+braking | waves | neural | quadratic | storage | coalesce | rejoin | endplay | reuse | arena | sweeps | stitch | rivals | siblings | tangent | shock | booking | coordinates | axis | residual | deadline | alias | contest | thirds | units | opening | backward | coupling | agreement | sweep | forward | divisor)
+  python3 -BS -m scripts.measurement.snapshot "$d/review.py"
+  ;;
+overlap)
+  work=$(mktemp -d)
+  trap 'rm -rf -- "$work"' EXIT
+  python3 -BS "$d/results/report.py" --records "$r" --output "$work"
+  for table in methods comparisons slices centers timing; do cmp "$work/$table.tsv" "$d/results/$table.tsv"; done
+  ;;
+labels)
+  work=$(mktemp -d)
+  trap 'rm -rf -- "$work"' EXIT
+  python3 -BS "$d/build.py" "$work/example" --stage-only
+  python3 -BS "$d/review.py" "$r"
+  ;;
+runs)
+  python3 -BS "$d/development/screen.py" --records "$r/development"
+  python3 -BS "$d/review.py" --records "$r/paired"
+  python3 -BS "$d/audit/check.py" --records "$r/paired"
+  ;;
+endpoints) python3 -BS -m scripts.measurement.snapshot --also "$d/portable.py" "$d/review.py" --check --replay ;;
+centering) python3 -BS -m scripts.measurement.snapshot "$d/review.py" --check --replay ;;
+projection | discoveries)
+  extra=()
+  if [[ $1 == discoveries ]]; then extra=(--also "$d/release.py"); fi
+  python3 -BS -m scripts.measurement.snapshot "${extra[@]}" "$d/trial.py" --check --replay \
+    --boards "$PWD/$base/parallel/conditioning/records" \
+    --weights "$PWD/$base/parallel/neural/records/stations.f32"
+  ;;
+propagation | spread) python3 -BS -m scripts.measurement.snapshot "$d/review.py" --check ;;
+conditioning)
+  work=$(mktemp -d)
+  trap 'rm -rf -- "$work"' EXIT
+  python3 -BS "$d/review.py" --records "$r" --work "$work/discovery" --jobs "$jobs" --check
+  python3 -BS "$d/exceptions.py" --records "$r" | diff -u "$d/tables/exceptions.tsv" -
+  ;;
+gradients)
+  python3 -BS -m scripts.measurement.rounded gradients --records "$r" --jobs "$jobs"
+  python3 -BS "$d/bounded/floor.py" --records "$r" --check
+  for check in exploration order_screen; do
+    python3 -BS "$base/parallel/conditioning/$check.py" --records "$r" --jobs "$jobs" --check
+  done
+  ;;
+boards)
+  python3 -BS -m scripts.measurement.rounded boards --records "$r"
+  for supplement in move costfloor; do
+    (cd "$base/parallel/$supplement" && sha256sum --quiet --strict -c source.sha256)
+  done
+  python3 -BS "$base/parallel/move/review.py" --records "$r" --check
+  python3 -BS "$base/parallel/costfloor/contrast.py" --records "$r" | diff -u "$base/parallel/costfloor/matrix.tsv" -
+  python3 -BS "$base/parallel/costfloor/verify.py" --records "$r"
+  ;;
+brackets | horizons | blocks | bitwise | routing)
+  python3 -BS "$d/review.py" --records "$r"
+  if [[ $1 == blocks || $1 == bitwise ]]; then python3 -BS "$base/parallel/blocks/evidence.py" "$1" "$r"; fi
+  ;;
+changes) python3 -BS "$d/review.py" --records "$r" --check ;;
+tailbatch)
+  python3 -BS -m scripts.measurement.snapshot "$d/verify.py" --input "$PWD/$base/parallel/endplay/records/input"
+  ;;
+sessions)
+  python3 -BS -m scripts.measurement.snapshot "$d/check.py" --input "$PWD/$base/parallel/endplay/records/input"
+  ;;
+scoped) python3 -BS -m scripts.measurement.snapshot "$d/screen.py" ;;
+hostgraph)
+  python3 -BS -m scripts.measurement.snapshot "$d/review.py" --input "$PWD/$base/parallel/endplay/records/input"
+  ;;
+compact) python3 -BS -m scripts.measurement.snapshot "$d/study.py" ;;
+batches | pricing)
+  python3 -BS "$d/brief.py" --records "$r"
+  ;;
+incumbent | amortized | refit | paths)
+  python3 -BS -m scripts.measurement.snapshot "$d/run.py"
+  ;;
+heads)
+  python3 -BS "$d/panel.py" --records "$r" | diff -u "$d/summary.tsv" -
+  python3 -BS "$d/audit.py" --records "$r" | diff -u "$d/phases.tsv" -
+  ;;
+transport)
+  python3 -BS -m scripts.measurement.snapshot "$d/recheck.py"
+  python3 -BS "$base/parallel/endings/report.py" --records "$r" --check
+  ;;
+twisting | pooling)
+  python3 -BS -m scripts.measurement.snapshot "$d/audit.py"
+  ;;
+prefix)
+  python3 -BS -m scripts.measurement.snapshot --subdir paired --also "$d/sensors.py" "$d/review.py"
+  ;;
+requests)
+  python3 -BS -m scripts.measurement.snapshot --also "$d/diagnosis/diagnose.py" "$d/review.py"
+  ;;
+crossover)
+  python3 -BS -m scripts.measurement.snapshot --subdir paired --also "$d/tails.py" "$d/review.py"
+  (cd "$r" && sha256sum --strict --quiet -c ../probe.sha256)
+  ;;
+eligibility)
+  python3 -BS -m scripts.measurement.snapshot --also "$d/checks/cases.py" "$d/review.py"
+  ;;
+promises | cut)
+  python3 -BS -m scripts.measurement.snapshot "$d/review.py" --source
+  if [[ $1 == cut ]]; then
+    sha256sum --strict --quiet -c bench/measurements/response.sha256
+    python3 -BS "$base/parallel/cut/review.py" --records "$r"
+  fi
+  ;;
+warp)
+  python3 -BS -m scripts.measurement.snapshot --also "$d/diagnose.py" "$d/review.py"
+  ;;
+resident | affinity | tracking | menus | portable)
+  reader=review.py
+  if [[ $1 == portable ]]; then reader=export.py; fi
+  work=$(mktemp -d)
+  trap 'rm -rf -- "$work"' EXIT
+  python3 -BS -m scripts.measurement.snapshot "$d/$reader" --out "$work/tables"
+  python3 -BS "$base/parallel/startup.py" "$d" "$work/tables"
+  ;;
+slope)
+  python3 -BS -m scripts.measurement.snapshot --also "$d/readout.py" "$d/review.py"
+  ;;
+backups)
+  python3 -BS -m scripts.measurement.snapshot --also "$d/strong.py" --also "$d/cuts.py" "$d/review.py"
+  ;;
+distill | fronts | forecast | gapnet)
+  python3 -BS -m scripts.measurement.snapshot "$d/report.py"
+  ;;
+fit)
+  python3 -BS -m scripts.measurement.snapshot "$d/review.py" | diff -u "$d/decision.tsv" -
+  ;;
+redraw)
+  python3 -BS -m scripts.measurement.snapshot "$d/assess.py"
+  ;;
+minto)
+  python3 -BS -m scripts.measurement.snapshot "$d/measure.py"
+  ;;
+design)
+  (cd "$d" && sha256sum --strict --quiet -c checksums.sha256)
+  python3 -BS "$d/review_design.py" --records "$r" | diff -u "$d/summary.tsv" -
+  ;;
+constant | readout | ties | endgame | schedule)
+  python3 -BS "$d/review.py" --records "$r"
+  ;;
+first)
+  (cd "$d" && sha256sum --strict --quiet -c checksums.sha256)
+  python3 -BS "$d/review_first.py" --records "$r" | diff -u "$d/summary.tsv" -
+  sha256sum --strict --quiet -c bench/measurements/attribution.sha256
+  g=$base/history/attribution
+  python3 -BS "$g/diagnose.py" --records "$r" | diff -u "$g/bounds.tsv" -
+  ;;
+rejects)
+  python3 -BS -m scripts.measurement.snapshot "$d/observe.py"
+  ;;
+barriers)
+  python3 -BS -m scripts.measurement.snapshot "$d/failure.py"
+  ;;
+additive)
+  python3 -BS -m scripts.measurement.snapshot "$d/study_additive.py" | diff -u "$d/summary.tsv" -
+  ;;
+deployment | average | guarded | single | public | margins | repair | trace)
+  python3 -BS -m scripts.measurement.snapshot "$d/review.py" --sources
+  ;;
+lspi)
+  (cd "$d" && sha256sum --strict --quiet -c checksums.sha256)
+  (cd "$r" && sha256sum --strict --quiet -c ../records.sha256)
+  python3 -BS "$d/review.py" "$r"
+  python3 -BS "$d/summarize.py" "$r" "$d"
+  python3 -BS "$d/followup.py" "$r" "$d"
+  ;;
+prediction)
+  python3 -BS -m scripts.measurement.snapshot "$d/replay.py"
+  python3 -BS "$d/captures.py" "$r" | diff -u "$d/captures.tsv" -
+  ;;
+duel)
+  python3 -BS -m scripts.measurement.snapshot "$d/study_duel.py" | diff -u "$d/summary.tsv" -
+  ;;
+clip)
+  python3 -BS -m scripts.measurement.snapshot "$d/study_clip.py" | diff -u "$d/summary.tsv" -
+  ;;
+sums)
+  python3 -BS -m scripts.measurement.snapshot "$d/review.py" --source .
+  ;;
+repeated)
+  python3 -BS -m scripts.measurement.snapshot "$d/review.py" | diff -u "$d/summary.tsv" -
+  ;;
+normalize)
+  python3 -BS -m scripts.measurement.snapshot "$d/study_normalize.py" | diff -u "$d/summary.tsv" -
+  ;;
+triangle)
+  python3 -BS -m scripts.measurement.snapshot "$d/study_triangle.py" | diff -u "$d/summary.tsv" -
+  g=$base/history/fitted
+  sha256sum --strict --quiet -c bench/measurements/fitted.sha256
+  python3 -BS "$g/review_fitted.py" --records "$r" | diff -u "$g/summary.tsv" -
+  python3 -BS "$g/tails.py" --records "$r"
+  ;;
+deploy)
+  python3 -BS -m scripts.measurement.snapshot "$d/review.py" | diff -u "$d/gates.tsv" -
+  ;;
+instant)
+  python3 -BS -m scripts.measurement.snapshot "$d/study_instant.py" | diff -u "$d/summary.tsv" -
+  ;;
+lag)
+  python3 -BS -m scripts.measurement.snapshot --also "$d/post/follow.py" "$d/recheck.py"
+  ;;
+intake)
+  python3 -BS -m scripts.measurement.snapshot "$d/review_intake.py"
+  ;;
+recommend)
+  python3 -BS -m scripts.measurement.snapshot "$d/review.py" --source
+  ;;
+controls)
+  python3 -BS -m scripts.measurement.snapshot "$d/review.py"
+  python3 -BS -m scripts.measurement.snapshot "$d/diagnose.py" --other "$base/width/defaults/selection.tsv"
+  ;;
+defaults)
+  python3 -BS -m scripts.measurement.snapshot "$d/review.py" --source
+  python3 -BS -m scripts.measurement.snapshot "$d/explain.py" --source
+  ;;
+frontier)
+  python3 -BS -m scripts.measurement.snapshot "$d/review.py" --source
+  work=$(mktemp -d)
+  trap 'rm -rf -- "$work"' EXIT
+  python3 -BS "$d/audit.py" --records "$r" --work "$work"
+  ;;
+alarm)
+  python3 -BS -m scripts.measurement.snapshot --also "$d/cross.py" "$d/review.py"
+  ;;
+retention)
+  python3 -BS -m scripts.measurement.snapshot --also "$d/cross.py" --also "$d/usage.py" "$d/review.py"
+  ;;
+scale)
+  python3 -BS -m scripts.measurement.snapshot "$d/audit_scale.py"
+  ;;
+wait)
+  python3 -BS -m scripts.measurement.snapshot "$d/measure.py"
+  sha256sum --strict --quiet -c bench/measurements/ordercheck.sha256
+  python3 -BS "$base/risk/ordercheck/review.py" --records "$r"
+  ;;
+sites)
+  python3 -BS -m scripts.measurement.snapshot "$d/audit_sites.py"
+  ;;
+continuation)
+  python3 -BS -m scripts.measurement.snapshot --also "$base/transfer/response/review.py" "$d/review.py" --every-world
+  ;;
+window)
+  python3 -BS -m scripts.measurement.snapshot "$d/failure.py" --sources
+  ;;
+twins)
+  python3 -BS -m scripts.measurement.snapshot "$d/audit_twins.py"
+  ;;
+drift)
+  python3 -BS -m scripts.measurement.snapshot "$d/review.py"
+  python3 -BS -m scripts.measurement.snapshot "$d/account.py"
+  ;;
+coverage)
+  python3 -BS -m scripts.measurement.snapshot "$d/audit_coverage.py"
+  ;;
+budget)
+  python3 -BS -m scripts.measurement.snapshot "$d/review.py"
+  python3 -BS -m scripts.measurement.snapshot "$d/mechanism.py"
+  ;;
+phase | missing | blend)
+  python3 -BS -m scripts.measurement.snapshot "$d/check.py"
+  if [[ $1 == phase ]]; then
+    sha256sum --strict --quiet -c bench/measurements/ceiling.sha256
+    python3 -BS "$base/history/ceiling/review.py" --records "$r"
+  fi
+  ;;
+churn)
+  python3 -BS -m scripts.measurement.snapshot "$d/review.py" --sources | diff -u "$d/summary.tsv" -
+  ;;
+support | menu)
+  python3 -BS -m scripts.measurement.snapshot "$d/review.py" | diff -u "$d/summary.tsv" -
+  if [[ $1 == menu ]]; then
+    sha256sum --strict --quiet -c bench/measurements/paired.sha256
+    paired=$base/stream/paired
+    python3 -BS "$paired/review.py" --records "$r" | diff -u "$paired/summary.tsv" -
+  fi
+  ;;
+dependence)
+  python3 -BS -m scripts.measurement.snapshot --subdir arm "$d/review.py" | diff -u "$d/summary.tsv" -
+  python3 -BS -m scripts.measurement.snapshot --subdir arm "$d/explain.py" | diff -u "$d/attribution.tsv" -
+  python3 -BS -m scripts.measurement.snapshot --subdir x86 "$d/replay.py" | diff -u "$d/replay.tsv" -
+  ;;
+latent)
+  python3 -BS -m scripts.measurement.snapshot --subdir arm "$d/review.py" | diff -u "$d/summary.tsv" -
+  python3 -BS -m scripts.measurement.snapshot --subdir x86 "$d/replay.py" | diff -u "$d/replay.tsv" -
+  ;;
+execution | increment | proofs | recycle | stop | verify | occupancy | slice | retarget | memory | evidence | quotes | flip | challenge | veto | respond)
+  python3 -BS -m scripts.measurement.snapshot "$d/review.py"
+  case $1 in
+  flip)
+    sha256sum --strict --quiet -c bench/measurements/returns.sha256
+    python3 -BS "$base/risk/returns/review.py" --records "$r"
+    ;;
+  evidence)
+    sha256sum --strict --quiet -c bench/measurements/disclosure.sha256
+    python3 -BS "$base/width/disclosure/review.py" --records "$r"
+    ;;
+  veto)
+    sha256sum --strict --quiet -c bench/measurements/{preference,evidence}.sha256
+    python3 -BS "$base/width/preference/review.py" --evidence "$base/width/evidence/records" --veto "$r"
+    ;;
+  esac
+  ;;
+repetition)
+  python3 -BS "$d/review.py" --records "$r" --sources | diff -u "$d/summary.tsv" -
+  ;;
+choice)
+  python3 -BS "$d/review.py" --records "$base/stream/records/choice" --every-draw | diff -u "$d/summary.tsv" -
+  ;;
+priors)
+  python3 -BS -m scripts.measurement.priors
+  ;;
+generalize)
+  python3 -BS "$d/repeat.py" --records "$r"
+  ;;
+commitment)
+  python3 -BS "$d/verify.py" --records "$r"
+  python3 -BS "$d/dispatch/dispatch.py" --records "$r" | diff -u "$d/dispatch/lookups.tsv" -
+  ;;
+suffix)
+  python3 -BS "$d/confirm.py" --records "$r"
+  python3 -BS "$d/residual.py" --records "$r" | diff -u "$d/residual.tsv" -
+  python3 -BS "$d/residual.py" --records "$r" --primitive | diff -u "$d/primitive.tsv" -
+  ;;
+minimum)
+  python3 -BS "$d/check.py" --records "$r"
+  ;;
+holdout)
+  python3 -BS "$d/confirm.py" --records "$r"
+  ;;
+regions)
+  python3 -BS "$d/results.py" --records "$r"
+  ;;
+interpolation)
+  python3 -BS "$d/screen.py" --history "$base/history/records"
+  python3 -BS "$d/verify.py" --records "$r"
+  ;;
+precision)
+  python3 -BS "$d/review.py" --records "$r"
+  python3 -BS "$d/power.py" --check
+  ;;
+switch)
+  python3 -BS "$d/review.py" --source "$base/width/ties/records" --records "$r"
+  python3 -BS "$d/calibrate.py" --check
+  ;;
+initial)
+  python3 -BS "$d/review_initial.py" --records "$r"
+  ;;
+factorial)
+  python3 -BS "$d/diagnose.py" --base "$base/transfer/layout/records" --records "$r"
+  ;;
+matched | layout)
+  python3 -BS "$d/audit.py" --records "$r"
+  ;;
+clock)
+  python3 -BS "$d/review.py" --records "$r"
+  python3 -BS "$d/diagnose.py" --records "$r"
+  ;;
+width)
+  python3 -BS "$d/review.py" --records "$r"
+  python3 -BS "$d/benefit/anchors.py" --records "$r" | diff -u "$d/benefit/anchors.tsv" -
+  python3 -BS "$d/benefit/review.py" --records "$r/benefit"
+  python3 -BS "$d/floor/review.py" --records "$r/floor"
+  ;;
+history)
+  python3 -BS -m scripts.measurement.rounded history --records "$r"
+  python3 -BS "$d/sensitivity.py" --records "$r"
+  python3 -BS -m scripts.measurement.rounded shrink --records "$r/shrink"
+  python3 -BS -m scripts.measurement.rounded intervals --records "$r/shrink"
+  python3 -BS -m scripts.measurement.rounded intervals --records "$r/shrink" --boundary
+  ;;
+stream)
+  python3 -BS "$d/review.py" --records "$r/main" | diff -u "$d/summary.tsv" -
+  python3 -BS "$d/ties.py" --records "$r" | diff -u "$d/checks/ties.tsv" -
+  python3 -BS "$d/replay.py" --records "$r/main" | diff -u "$d/checks/replay.sha256" -
+  python3 -BS -m scripts.measurement.rounded stream --records "$r" | diff -u "$d/checks/gates.tsv" -
+  python3 -BS "$d/guard/review.py" --records "$r/guard" | diff -u "$d/guard/summary.tsv" -
+  python3 -BS "$d/guard/ledger.py" --records "$r/guard" | diff -u "$d/guard/ledger.tsv" -
+  ;;
+risk)
+  work=$(mktemp -d)
+  trap 'rm -rf -- "$work"' EXIT
+  base=docs/performance/generalization/transfer-budget/slippery/adaptive
+  filters=$base/shift/refit/confirm/tail/escape/filters
+  python3 -BS "$d/prior.py" --records "$filters" | diff -u "$d/prior.tsv" -
+  python3 -BS "$d/review.py" --records "$r" --forward
+  python3 -BS "$d/reuse/audit.py" --records "$r/reuse" --forward --details "$work/details"
+  python3 -BS "$d/reuse/hazards.py" --states "$work/details/states.tsv" | diff -u "$d/reuse/hazards.tsv" -
+  ;;
+transfer)
+  python3 -BS "$d/review.py" --records "$r"
+  python3 -BS "$d/trust/audit.py" --records "$r/trust"
+  ;;
+system)
+  python3 -BS "$d/review.py" --records "$r" --sources | diff -u "$d/summary.tsv" -
+  python3 -BS "$d/timing.py" --records "$r" | diff -u "$d/timing.tsv" -
+  ;;
+*)
+  echo "Missing reader for compute study $1" >&2
+  exit 2
+  ;;
+esac

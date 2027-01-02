@@ -1,0 +1,411 @@
+diff --git a/burn/src/_capture/predict.rs b/burn/src/_capture/predict.rs
+index a6aa490..9115143 100644
+--- a/burn/src/_capture/predict.rs
++++ b/burn/src/_capture/predict.rs
+@@ -1,6 +1,6 @@
+ //! Reuse CubeCL input storage for fixed-size Burn predictions.
+ 
+-use super::Recording;
++use super::{Readback, Recording};
+ use crate::{_cube::Import, Device, Error, Mlp, Network};
+ #[cfg(any(feature = "profile-graph", all(test, not(feature = "cpu"))))]
+ use crate::{MlpWeights, ResidualConfig, ResidualNet};
+@@ -97,17 +97,29 @@ impl<M: Network> Predictor<M> {
+     }
+ 
+     pub fn predict(&mut self, refresh: Option<TensorData>) -> Result<Vec<f32>, Error> {
++        self.predict_with(refresh, Readback::Prefix)
++    }
++
++    pub(super) fn predict_with(
++        &mut self,
++        refresh: Option<TensorData>,
++        mode: Readback,
++    ) -> Result<Vec<f32>, Error> {
+         let rows = self.inputs.dims()[0];
+         if let Some(graph) = &self.graph {
+             graph.check_stream()?;
+-            return graph.stream.executes(|| self.forward(refresh, rows));
++            return graph.stream.executes(|| self.forward(refresh, rows, mode));
+         }
+-        self.forward(refresh, rows)
++        self.forward(refresh, rows, mode)
+     }
+ 
+     // Only Captured uses this route, on a graph whose full matrix was
+     // initialized before warmup. The public predictor still requires full data.
+-    pub(super) fn predict_prefix(&mut self, data: TensorData) -> Result<Vec<f32>, Error>
++    pub(super) fn predict_prefix(
++        &mut self,
++        data: TensorData,
++        mode: Readback,
++    ) -> Result<Vec<f32>, Error>
+     where
+         M: super::Snapshot,
+     {
+@@ -119,10 +131,17 @@ impl<M: Network> Predictor<M> {
+         if !M::INDEPENDENT_ROWS || !(1..self.inputs.dims()[0]).contains(&rows) {
+             return Err(Error::Dimensions);
+         }
+-        graph.stream.executes(|| self.forward(Some(data), rows))
++        graph
++            .stream
++            .executes(|| self.forward(Some(data), rows, mode))
+     }
+ 
+-    fn forward(&mut self, refresh: Option<TensorData>, rows: usize) -> Result<Vec<f32>, Error> {
++    fn forward(
++        &mut self,
++        refresh: Option<TensorData>,
++        rows: usize,
++        mode: Readback,
++    ) -> Result<Vec<f32>, Error> {
+         let [capacity, width] = self.inputs.dims();
+         if let Some(data) = refresh {
+             if data.dtype() != DType::F32 || data.shape().as_slice() != [rows, width] {
+@@ -140,10 +159,20 @@ impl<M: Network> Predictor<M> {
+         }
+         let download = |output: Tensor<2>| {
+             let read = |full: Tensor<2>| {
+-                full.try_into_data()
+-                    .map_err(|_| Error::Output)?
+-                    .try_into_vec::<f32>()
+-                    .map_err(|_| Error::Output)
++                let data = if mode == Readback::Transaction {
++                    // The public eager transaction requests exactly the same full
++                    // tensor as ordinary materialization, including on a short write.
++                    let [data]: [TensorData; 1] = burn::tensor::Transaction::default()
++                        .register(full)
++                        .try_execute()
++                        .map_err(|_| Error::Output)?
++                        .try_into()
++                        .map_err(|_| Error::Output)?;
++                    data
++                } else {
++                    full.try_into_data().map_err(|_| Error::Output)?
++                };
++                data.try_into_vec::<f32>().map_err(|_| Error::Output)
+             };
+             if rows == capacity {
+                 return read(output);
+@@ -152,7 +181,9 @@ impl<M: Network> Predictor<M> {
+             if n != capacity || cols == 0 {
+                 return Err(Error::Output);
+             }
+-            if let Some(copy) = prefix_copy(&self.client, &output, rows)? {
++            if mode == Readback::Prefix
++                && let Some(copy) = prefix_copy(&self.client, &output, rows)?
++            {
+                 let bytes = cubecl_environment::future::reader::read_sync(
+                     self.client.read_one_tensor_async(copy),
+                 )
+@@ -162,7 +193,7 @@ impl<M: Network> Predictor<M> {
+                     .try_into_vec::<f32>()
+                     .map_err(|_| Error::Output);
+             }
+-            // Use ordinary Burn materialization for an unsupported output layout.
++            // Discard the suffix before checking the live rows for finite values.
+             let mut values = read(output)?;
+             values.truncate(rows.checked_mul(cols).ok_or(Error::Output)?);
+             Ok(values)
+@@ -199,20 +230,26 @@ fn prefix_copy(
+     let Some(x) = crate::_cube::raw(output) else {
+         return Ok(None);
+     };
+-    let strides: &[usize] = x.meta.strides();
+-    let &[pitch, 1] = strides else {
+-        return Ok(None);
+-    };
+     let [capacity, width] = output.dims();
+     if rows == 0
+-        || rows > capacity
++        || rows >= capacity
+         || x.handle.service != client.service_id()
+         || x.handle.stream != cubecl_environment::stream::StreamId::current()
+     {
+         return Err(Error::Output);
+     }
++    let strides: &[usize] = x.meta.strides();
++    let &[pitch, 1] = strides else {
++        return Ok(None);
++    };
++    if pitch < width {
++        return Ok(None); // broadcast or overlapping rows need Burn materialization
++    }
++    // Validate the original matrix even for a single-row read. CubeCL
++    // computes pitch * sizeof(f32) regardless of the requested height.
++    // capacity >= 2 here, so the full extent bounds that product as well.
+     crate::_cube::f32_extent(
+-        rows,
++        capacity,
+         width,
+         pitch,
+         x.handle.size(),
+@@ -232,6 +269,50 @@ fn prefix_copy(
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn prefix_copy_preserves_pitch_offsets_and_row_order() -> Result<(), Error> {
++        let d = Device::cuda(0);
++        if !crate::_cube::eager_cuda(&d) {
++            return Ok(());
++        }
++        let client = cubecl::Device::Cuda(CudaDevice { index: 0 }).client();
++        // Keep both byte offsets aligned so the slice remains a view. No
++        // manually created tensor or alias is needed to exercise a padded pitch.
++        let align =
++            usize::try_from(client.properties().memory.alignment).map_err(|_| Error::Dimensions)?;
++        let gap = align / size_of::<f32>();
++        assert!(gap > 0 && align.is_multiple_of(size_of::<f32>()));
++        let width = 2 * gap + 3;
++        let mut values = vec![-1.; 4 * width];
++        let expected: Vec<_> = (1..=12).map(|i| i as f32).collect();
++        for (row, live) in values.chunks_exact_mut(width).zip(expected.chunks_exact(3)) {
++            row[gap..gap + 3].copy_from_slice(live);
++        }
++        let full = Tensor::<2>::from_data(TensorData::new(values, [4, width]), &d);
++        let view = full.slice([0..4, gap..gap + 3]);
++        let raw = crate::_cube::raw(&view).ok_or(Error::Output)?;
++        assert_eq!(raw.handle.offset_start, Some(align as u64));
++        assert_eq!(raw.handle.offset_end, Some(align as u64));
++        assert!(raw.meta.strides()[0] >= width);
++        for rows in [1, 3, 2] {
++            let descriptor = prefix_copy(&client, &view, rows)?.ok_or(Error::Output)?;
++            assert_eq!(&descriptor.strides, raw.meta.strides());
++            let bytes = cubecl_environment::future::reader::read_sync(
++                client.read_one_tensor_async(descriptor),
++            )
++            .map_err(|_| Error::Output)?;
++            let actual = TensorData::try_from_bytes(bytes, [rows, 3], DType::F32)
++                .map_err(|_| Error::Output)?
++                .try_into_vec::<f32>()
++                .map_err(|_| Error::Output)?;
++            assert_eq!(actual, expected[..rows * 3]);
++        }
++        assert!(prefix_copy(&client, &view, 0).is_err());
++        assert!(prefix_copy(&client, &view, 4).is_err());
++        assert!(prefix_copy(&client, &view.transpose(), 2)?.is_none());
++        Ok(())
++    }
++
+     #[test]
+     fn prefix_refresh_keeps_private_suffix_and_exact_public_shape() -> Result<(), Error> {
+         use cubecl_environment::stream::StreamId;
+@@ -250,11 +331,11 @@ mod tests {
+         assert!(prefix_copy(&runner.client, output, 4).is_err());
+         assert_eq!(runner.predict(Some(data(1, 2.))), Err(Error::Dimensions));
+         assert!(matches!(
+-            StreamId::allocate().executes(|| runner.predict_prefix(data(1, 3.))),
++            StreamId::allocate().executes(|| runner.predict_prefix(data(1, 3.), Readback::Prefix)),
+             Err(Error::Cuda(_))
+         ));
+         assert_eq!(runner.predict(None)?, original);
+-        let head = runner.predict_prefix(data(1, 2.))?;
++        let head = runner.predict_prefix(data(1, 2.), Readback::Prefix)?;
+         assert_eq!(head.len(), 7);
+         let full = runner.predict(None)?;
+         assert_eq!(full.get(..7), Some(head.as_slice()));
+@@ -317,6 +398,13 @@ mod tests {
+         let direct = Captured::new(&model, 0, 3)?;
+         assert_eq!(direct.score(vec![1., 2., f32::MAX], &d), Err(Error::Output));
+         assert_eq!(direct.score(vec![3.], &d)?, [6.]);
++        for mode in [Readback::Ordinary, Readback::Transaction] {
++            assert_eq!(
++                direct.score_with_download(vec![1., 2., f32::MAX], mode),
++                Err(Error::Output)
++            );
++            assert_eq!(direct.score_with_download(vec![3.], mode)?, [6.]);
++        }
+         let coupled = Inference::new(&Coupled { dense: model }, &d).capture(0, 3)?;
+         assert_eq!(
+             coupled.model.score(vec![2., 4.], &d),
+diff --git a/burn/src/_capture.rs b/burn/src/_capture.rs
+index d4c3c9b..6d310b4 100644
+--- a/burn/src/_capture.rs
++++ b/burn/src/_capture.rs
+@@ -311,6 +311,18 @@ impl<M: Network> Captured<M> {
+     }
+ 
+     pub(crate) fn score(&self, data: Vec<f32>, _: &Device) -> Result<Vec<f32>, Error>
++    where
++        M: Snapshot,
++    {
++        self.score_with_download(data, Readback::Prefix)
++    }
++
++    // This knob exists only in the experiment source tree.
++    pub(crate) fn score_with_download(
++        &self,
++        data: Vec<f32>,
++        mode: Readback,
++    ) -> Result<Vec<f32>, Error>
+     where
+         M: Snapshot,
+     {
+@@ -327,9 +339,9 @@ impl<M: Network> Captured<M> {
+             .try_borrow_mut()
+             .map_err(|_| Error::Cuda("re-entering a captured predictor"))?;
+         let output = if rows == self.rows {
+-            runner.predict(Some(data))?
++            runner.predict_with(Some(data), mode)?
+         } else {
+-            runner.predict_prefix(data)?
++            runner.predict_prefix(data, mode)?
+         };
+         if !output.iter().all(|v| v.is_finite()) {
+             return Err(Error::Output);
+@@ -338,6 +350,13 @@ impl<M: Network> Captured<M> {
+     }
+ }
+ 
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub(crate) enum Readback {
++    Ordinary,
++    Prefix,
++    Transaction,
++}
++
+ mod predict;
+ pub use predict::Predictor;
+ 
+diff --git a/burn/src/_inference.rs b/burn/src/_inference.rs
+index afa43cb..8abd24d 100644
+--- a/burn/src/_inference.rs
++++ b/burn/src/_inference.rs
+@@ -231,7 +231,10 @@ mod tests {
+ ))]
+ mod prefix_probe {
+     use super::*;
+-    use crate::{_capture::Snapshot, Mlp, ResidualConfig, ResidualNet};
++    use crate::{
++        _capture::{Readback, Snapshot},
++        Mlp, ResidualConfig, ResidualNet,
++    };
+     use std::time::{Instant, SystemTime, UNIX_EPOCH};
+ 
+     fn compare<M: Snapshot>(model: &str, net: M, d: &Device, n: usize) -> Result<(), Error> {
+@@ -244,13 +247,17 @@ mod prefix_probe {
+         let (inputs, outputs) = (net.inputs(), net.outputs());
+         let start = Instant::now();
+         let prefix = Inference::new(&net, d).capture(0, n)?;
++        // All four paths share a recording, weights and graph capacity.
+         let mut dense = prefix.clone();
+-        // Same weights, same CUDA graph, identical full-matrix transfer path.
+-        // Change only whether the host repeats the tail before submission.
+         dense.batching = Batching::Captured {
+             rows: n,
+             independent: false,
+         };
++        let mut write = prefix.clone();
++        write.infer = |runner, data, _| runner.score_with_download(data, Readback::Ordinary);
++        let mut transaction = prefix.clone();
++        transaction.infer =
++            |runner, data, _| runner.score_with_download(data, Readback::Transaction);
+         let setup_ns = start.elapsed().as_nanos();
+         let mut cases = Vec::new();
+         assert!(prefix.scores(Vec::new())?.is_empty());
+@@ -262,6 +269,8 @@ mod prefix_probe {
+                     .collect();
+                 let y = dense.scores(x.clone())?;
+                 assert_eq!(y.len(), rows * outputs);
++                assert_eq!(write.scores(x.clone())?, y);
++                assert_eq!(transaction.scores(x.clone())?, y);
+                 assert_eq!(prefix.scores(x.clone())?, y);
+                 samples.push((x, y));
+             }
+@@ -270,6 +279,8 @@ mod prefix_probe {
+         if let Ok(arm) = std::env::var("MCTS_PREFIX_TRACE") {
+             let side = match arm.as_str() {
+                 "dense" => &dense,
++                "write" => &write,
++                "transaction" => &transaction,
+                 "prefix" => &prefix,
+                 _ => return Err(Error::Dimensions),
+             };
+@@ -292,37 +303,58 @@ mod prefix_probe {
+             cudarc::driver::profiler_stop().map_err(|_| gpu())?;
+             return result;
+         }
+-        let first = std::env::var_os("MCTS_PREFIX_FIRST").is_some();
++        // Each arm occupies each position once. Every directed pair
++        // of different arms occurs once inside the four rounds.
++        let arms = [
++            ("dense", &dense),
++            ("write", &write),
++            ("prefix", &prefix),
++            ("transaction", &transaction),
++        ];
++        const ORDER: [[usize; 4]; 4] = [[0, 1, 3, 2], [1, 2, 0, 3], [2, 3, 1, 0], [3, 0, 2, 1]];
++        let shift = std::env::var("MCTS_PREFIX_ROTATE")
++            .unwrap_or_else(|_| "0".to_string())
++            .parse::<usize>()
++            .map_err(|_| Error::Dimensions)?;
++        if shift >= ORDER.len() {
++            return Err(Error::Dimensions);
++        }
+         for (i, (rows, samples)) in cases.into_iter().enumerate() {
+-            let reverse = first ^ (i % 2 == 1);
+-            for packed in [reverse, !reverse] {
+-                let source = if packed { &prefix } else { &dense };
+-                let prime = Instant::now();
+-                let mut warm = 0;
+-                for (x, y) in samples.iter().cycle() {
+-                    assert_eq!(&source.scores(x.clone())?, y);
+-                    warm += 1;
+-                    if warm >= 3 && prime.elapsed().as_millis() >= 250 {
+-                        break;
++            for round in 0..ORDER.len() {
++                let mut records = Vec::with_capacity(arms.len());
++                for index in ORDER[(shift + i + round) % ORDER.len()] {
++                    let (arm, source) = arms[index];
++                    let prime = Instant::now();
++                    let mut warm = 0;
++                    for (x, y) in samples.iter().cycle() {
++                        assert_eq!(&source.scores(x.clone())?, y);
++                        warm += 1;
++                        if warm >= 3 && prime.elapsed().as_millis() >= 75 {
++                            break;
++                        }
++                    }
++                    let warm_ns = prime.elapsed().as_nanos();
++                    let mut times = Vec::with_capacity(301);
++                    let begin = clock()?;
++                    for (x, y) in samples.iter().cycle().take(301) {
++                        let features = x.clone();
++                        let start = Instant::now();
++                        let result = source.scores(features)?;
++                        times.push(start.elapsed().as_nanos());
++                        assert_eq!(&result, y);
+                     }
++                    let end = clock()?;
++                    records.push((arm, warm, warm_ns, begin, end, times));
+                 }
+-                let warm_ns = prime.elapsed().as_nanos();
+-                let mut times = Vec::with_capacity(301);
+-                let begin = clock()?;
+-                for (x, y) in samples.iter().cycle().take(301) {
+-                    let features = x.clone();
+-                    let start = Instant::now();
+-                    let result = source.scores(features)?;
+-                    times.push(start.elapsed().as_nanos());
+-                    assert_eq!(&result, y);
++                // Serialization stays outside the four-arm round.
++                for (arm, warm, warm_ns, begin, end, times) in records {
++                    let row = serde_json::json!({
++                        "model":model,"capacity":n,"inputs":inputs,"outputs":outputs,"rows":rows,
++                        "round":round,"arm":arm,"setup_ns":setup_ns,"warm_count":warm,"warm_ns":warm_ns,
++                        "start_unix_ns":begin,"end_unix_ns":end,"times_ns":times,
++                    });
++                    println!("prefix_timing {row}");
+                 }
+-                let end = clock()?;
+-                let row = serde_json::json!({
+-                    "model":model,"capacity":n,"inputs":inputs,"outputs":outputs,"rows":rows,
+-                    "prefix":packed,"setup_ns":setup_ns,"warm_count":warm,"warm_ns":warm_ns,
+-                    "start_unix_ns":begin,"end_unix_ns":end,"times_ns":times,
+-                });
+-                println!("prefix_timing {row}");
+             }
+         }
+         Ok(())

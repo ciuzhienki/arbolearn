@@ -1,0 +1,343 @@
+--- a/src/root/_tree/evaluation.rs
++++ b/src/root/_tree/evaluation.rs
+@@ -39,7 +39,7 @@
+             return Err(Error::Dimensions);
+         }
+         let mut policy = priors.unwrap_or_else(|| vec![1.; branches.len()]);
+-        if let Self::Prior(_) = self {
++        if self.uses_priors() {
+             self.validate_for::<U>(branches.len())?;
+             if policy.iter().any(|p| *p < 0. || !p.is_finite()) {
+                 return Err(Error::InvalidRule);
+--- a/src/root/_tree/sweep.rs
++++ b/src/root/_tree/sweep.rs
+@@ -111,7 +111,7 @@
+             Ok(read(policy, estimate, cost))
+         };
+         let n = slots.len();
+-        if let Self::Weighted(_) = self {
++        if !self.uses_priors() {
+             return root::with_policy_in(n, scratch, |policy| price(policy, None));
+         }
+         // Match evaluate_root's order for an empty decision, invalid
+@@ -179,6 +179,20 @@
+     use crate::utility::GeneralSum;
+ 
+     #[test]
++    fn selector_scores_and_priors_are_independent_inputs() {
++        for (rule, scores, priors) in [
++            (BranchRule::from(Rule::Visits), false, false),
++            (Rule::EpsilonGreedy(1.).into(), false, false),
++            (Rule::Argmax.into(), true, false),
++            (PriorUpdate::new(0.).into(), false, true),
++            (PriorUpdate::new(1.).with_max_kl(0.).into(), false, true),
++            (PriorUpdate::new(1.).into(), true, true),
++        ] {
++            assert_eq!((rule.uses_scores(), rule.uses_priors()), (scores, priors));
++        }
++    }
++
++    #[test]
+     fn a_sweep_is_a_ranked_branch_for_each_legal_action() {
+         let scores = [
+             GeneralSum([4., 2.]),
+--- a/src/root/_tree.rs
++++ b/src/root/_tree.rs
+@@ -51,6 +51,11 @@
+         }
+     }
+ 
++    // A fixed prior still needs its weights even when it ignores selector scores.
++    pub(crate) const fn uses_priors(self) -> bool {
++        matches!(self, Self::Prior(_))
++    }
++
+     /// Check the rule before inspecting the visited support.
+     ///
+     /// # Errors
+--- a/src/sampled/_target.rs
++++ b/src/sampled/_target.rs
+@@ -88,8 +88,10 @@
+         }
+         if let Some(rule) = target.branch_rule() {
+             let branches = self.policy.iter().map(branch).collect();
+-            let priors = self.policy.iter().map(|m| m.probability).collect();
+-            return rule.evaluate_root(0, branches, Some(priors));
++            let priors = rule
++                .uses_priors()
++                .then(|| self.policy.iter().map(|m| m.probability).collect());
++            return rule.evaluate_root(0, branches, priors);
+         }
+         let mut branches = Vec::with_capacity(self.policy.len());
+         let mut policy = Vec::with_capacity(self.policy.len());
+@@ -209,6 +211,45 @@
+         }
+     }
+ 
++    #[test]
++    fn weighted_reports_ignore_invalid_priors_and_keep_repeated_slots_in_order() {
++        for n in [3, 65, 257] {
++            let out = Outcome {
++                policy: (0..n)
++                    .map(|i| Move {
++                        action: i % 3,
++                        visits: 1 + (i % 5) as u32,
++                        mean: match i % 4 {
++                            0 => -0.,
++                            1 => 0.,
++                            _ => -1.,
++                        },
++                        probability: f64::NAN,
++                    })
++                    .collect(),
++                information_sets: 1,
++                edges: n,
++            };
++            for rule in [Rule::Argmax, Rule::GREEDY, Rule::Elite(2), Rule::Visits] {
++                let row = out.evaluate_target(rule).unwrap();
++                let mut policy = vec![0.; n];
++                let value = out.write_targets(rule, &mut policy).unwrap();
++                assert_eq!(row.value().to_bits(), value.to_bits());
++                assert_eq!(row.slots().len(), n);
++                for ((branch, p), (m, q)) in row.slots().zip(out.policy.iter().zip(policy)) {
++                    assert!(std::ptr::eq(branch.action, &m.action));
++                    assert_eq!(branch.visits, u64::from(m.visits));
++                    assert_eq!(branch.value.to_bits(), m.mean.to_bits());
++                    assert_eq!(p.to_bits(), q.to_bits());
++                }
++            }
++            assert_eq!(
++                out.evaluate_target(PriorUpdate::new(1.)),
++                Err(Error::InvalidRule)
++            );
++        }
++    }
++
+     #[test]
+     fn sampled_readers_match_root_error_order_before_publishing() {
+         let mut out = Outcome {
+--- a/src/sampled.rs
++++ b/src/sampled.rs
+@@ -251,7 +251,7 @@
+         policy: &mut [f64],
+     ) -> Result<(f64, crate::root::PolicyCost), crate::root::Error> {
+         let rule = rule.into();
+-        if matches!(rule, crate::root::BranchRule::Weighted(_)) {
++        if !rule.uses_priors() {
+             return self.price(rule, policy, None);
+         }
+         if policy.len() != self.policy.len() {
+--- a/src/search/_outcome/_revalue/_reader.rs
++++ b/src/search/_outcome/_revalue/_reader.rs
+@@ -325,7 +325,7 @@
+             pending: Vec::new(),
+             branches: Vec::new(),
+             scores: Vec::new(),
+-            priors: matches!(selector.root, BranchRule::Prior(_)).then(Vec::new),
++            priors: selector.root.uses_priors().then(Vec::new),
+         }
+     }
+ 
+--- a/src/search/_outcome/_target/_valued.rs
++++ b/src/search/_outcome/_target/_valued.rs
+@@ -195,7 +195,7 @@
+             .min(self.search.root_support_len())
+             .min(edges.size_hint().1.unwrap_or(usize::MAX));
+         let mut branches = Vec::with_capacity(capacity);
+-        let priors = if let root::BranchRule::Weighted(_) = rule {
++        let priors = if !rule.uses_priors() {
+             // Only prior updates need the model weights. Let evaluate_root
+             // allocate the output policy at its final length.
+             for (branch, _) in edges {
+--- a/src/rl/control/_values.rs
++++ b/src/rl/control/_values.rs
+@@ -59,7 +59,7 @@
+     ) -> Result<(U, root::PolicyCost), root::Error> {
+         let branch = rule.branch_rule();
+         let critic = self.payoffs(critic);
+-        if matches!(branch, root::BranchRule::Weighted(_)) {
++        if !branch.uses_priors() {
+             return branch.write_sweep(self.player, &self.values, critic, None, policy);
+         }
+         root::with_policy_in(self.values.len(), weights, |priors| {
+--- a/src/rl/mdp/_lookahead.rs
++++ b/src/rl/mdp/_lookahead.rs
+@@ -328,7 +328,7 @@
+         // One compact pass in state and legal-action order. A sweep never asks the prior function to rescore the same observation.
+         let mut observation = View::new(0, []);
+         for (state, row) in model.rows.iter().enumerate() {
+-            if matches!(rule, BranchRule::Prior(_)) {
++            if rule.uses_priors() {
+                 offsets.push(priors.len());
+             }
+             if row.legal.is_empty() {
+@@ -337,7 +337,7 @@
+             let invalid = Error::Policy { state };
+             rule.validate_for::<f64>(row.legal.len())
+                 .map_err(|_| invalid)?;
+-            if matches!(rule, BranchRule::Prior(_)) {
++            if rule.uses_priors() {
+                 observation.state = state;
+                 observation.actions.clone_from(&row.legal);
+                 let mut live = false;
+@@ -395,7 +395,7 @@
+                 self.scores.push(branch?.1);
+             }
+             self.weights.resize(self.scores.len(), 0.);
+-            let prior = if matches!(self.rule, BranchRule::Prior(_)) {
++            let prior = if self.rule.uses_priors() {
+                 let &start = self.offsets.get(state).ok_or(Error::Shape)?;
+                 Some(
+                     self.priors
+--- a/src/root/_prior.rs
++++ b/src/root/_prior.rs
+@@ -34,6 +34,7 @@
+ #[derive(Clone, Copy)]
+ pub(crate) struct PriorPeak {
+     value: f64,
++    tail: f64,
+     lift: bool,
+ }
+ 
+@@ -43,7 +44,7 @@
+     let (value, tail) = if scale < 0. { (lo, hi) } else { (hi, lo) };
+     // A model prior can be as small as 2^-149. Until the smallest factor falls below 2^-873 even that product is normal.
+     let lift = scaled_difference(tail, value, scale) < -873. * std::f64::consts::LN_2;
+-    Some(PriorPeak { value, lift })
++    Some(PriorPeak { value, tail, lift })
+ }
+ 
+ impl PriorPeak {
+--- a/src/root/_prior/reverse.rs
++++ b/src/root/_prior/reverse.rs
+@@ -67,19 +67,25 @@
+     right
+ }
+ 
++#[cfg(feature = "search")]
+ pub(crate) fn project(
+     rows: impl Iterator<Item = (f64, f64)> + Clone,
+     beta: f64,
+     out: &mut [f64],
+ ) -> bool {
++    let scores = rows.clone().filter_map(|(p, q)| (p > 0.).then_some(q));
++    scores
++        .reduce(f64::max)
++        .is_some_and(|top| project_from(top, rows, beta, out))
++}
++
++pub(super) fn project_from(
++    top: f64,
++    rows: impl Iterator<Item = (f64, f64)> + Clone,
++    beta: f64,
++    out: &mut [f64],
++) -> bool {
+     let Some(prior) = WeightScale::new(rows.clone().map(|(p, _)| p)) else {
+-        return false;
+-    };
+-    let Some(top) = rows
+-        .clone()
+-        .filter_map(|(p, q)| (p > 0.).then_some(q))
+-        .reduce(f64::max)
+-    else {
+         return false;
+     };
+     with_policy(out.len(), |gaps| {
+--- a/src/root/_prior/limit.rs
++++ b/src/root/_prior/limit.rs
+@@ -138,23 +138,29 @@
+         Ok(())
+     }
+ 
++    pub(super) fn coefficient(self) -> f64 {
++        if self.max_kl == Some(0.) {
++            0.
++        } else {
++            self.inverse_temperature
++        }
++    }
++
+     pub(super) fn write(
+         self,
+         priors: &[f64],
+         out: &mut [f64],
+         rows: impl Iterator<Item = (f64, f64)> + Clone,
++        top: super::PriorPeak,
+     ) -> Result<Option<f64>, Error> {
+-        let project = |beta, out: &mut [f64]| match self.direction {
+-            KlDirection::PolicyToPrior => super::improve(rows.clone(), beta, out),
+-            KlDirection::PriorToPolicy => super::reverse::project(rows.clone(), beta, out),
+-        };
+-        let beta = if self.max_kl == Some(0.) {
+-            0.
+-        } else {
+-            self.inverse_temperature
+-        };
+-        if !project(beta, out) {
+-            return Err(Error::NoDecision);
++        let beta = self.coefficient();
++        match self.direction {
++            KlDirection::PolicyToPrior => super::improve_at(rows.clone(), top, beta, out),
++            KlDirection::PriorToPolicy => {
++                if !super::reverse::project_from(top.value, rows.clone(), beta, out) {
++                    return Err(Error::NoDecision);
++                }
++            }
+         }
+         let Some(limit) = self.max_kl else {
+             return Ok(None);
+@@ -168,13 +174,6 @@
+         if initial <= limit {
+             return Ok(Some(initial));
+         }
+-        // Every remaining probe sees exactly the same support. Reuse
+-        // the maximum and the prior scale, even with masked branches.
+-        let top = super::prior_peak(
+-            rows.clone().filter_map(|(p, q)| (p > 0.).then_some(q)),
+-            beta,
+-        )
+-        .ok_or(Error::NoDecision)?;
+         // A normalized row plus reciprocal offsets when needed. Both
+         // share one allocation, with space for 64 actions on the stack.
+         // A valid f64 slice is short enough that doubling its length fits.
+--- a/src/root/_prior/value.rs
++++ b/src/root/_prior/value.rs
+@@ -241,19 +241,16 @@
+         weights: &mut [f64],
+         rows: impl Iterator<Item = (f64, f64)> + Clone,
+     ) -> Result<Cost, Error> {
+-        let measured = self.write(priors, weights, rows.clone())?;
+-        if !self.charges() {
+-            return Ok(Cost::default());
+-        }
+-        let mut lo = f64::MAX;
+-        let mut hi = -f64::MAX;
+-        for (prior, q) in rows {
+-            if prior > 0. {
+-                lo = lo.min(q);
+-                hi = hi.max(q);
+-            }
+-        }
+-        if lo == hi {
++        // The projection, any capped trials and the price all use the
++        // same positive support. Zero-mass padding cannot widen the range.
++        let values = rows.clone().filter_map(|(p, q)| (p > 0.).then_some(q));
++        let Some(top) = super::prior_peak(values, self.coefficient()) else {
++            weights.fill(0.);
++            return Err(Error::NoDecision);
++        };
++        let measured = self.write(priors, weights, rows, top)?;
++        let (lo, hi) = (top.tail, top.value);
++        if !self.charges() || lo == hi {
+             return Ok(Cost::default());
+         }
+         let kl = match measured {
+--- a/src/search/_outcome/_revalue/_many.rs
++++ b/src/search/_outcome/_revalue/_many.rs
+@@ -166,5 +166,5 @@
+         // Every profile sees the same visited root. Keep one immutable
+         // prior column only when at least one root rule consults it.
+-        let mut priors = indices.iter().any(|(r, _)| matches!(r, BranchRule::Prior(_))).then(Vec::new);
++        let mut priors = indices.iter().any(|(r, _)| r.uses_priors()).then(Vec::new);
+         self.read_many(
+             &rules,

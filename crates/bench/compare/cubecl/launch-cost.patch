@@ -1,0 +1,128 @@
+diff --git a/stock/tests/integration_test.rs b/stock/tests/integration_test.rs
+--- a/stock/tests/integration_test.rs
++++ b/stock/tests/integration_test.rs
+@@ -30,6 +30,95 @@
+     assert_eq!(resource, obtained_resource)
+ }
+
++/// Time Client::launch with the real channel, no GPU, and profiling off.
++/// Use a release build and set process affinity before starting the test.
++#[test]
++#[ignore = "manual channel timing, run alone"]
++#[serial_test::serial]
++fn unprofiled_launch_cost() {
++    use cubecl_common::device_handle::DeviceHandle;
++    use cubecl_server::server::ServerUtilities;
++    use std::time::Instant;
++
++    let id = DeviceId::new(0, 48);
++    let client = Client::load::<DummyServer>(id);
++    let u = DeviceHandle::<DummyServer>::new(id)
++        .utilities()
++        .downcast::<ServerUtilities>()
++        .unwrap();
++    assert!(u.logger.profile_level().is_none());
++    let left = client.empty(1);
++    let right = client.empty(1);
++    let one = client.create_from_slice(&[1]);
++    let mut jobs = Vec::with_capacity(255);
++    let cpus = std::thread::available_parallelism().unwrap().get();
++
++    // The blocking read takes one slot too. At 31 only the read can
++    // release the work, at 32 it may wait for room, at 33 a launch may.
++    for n in [31, 32, 33, 255] {
++        let samples = if n == 31 { 1025 } else { 129 };
++        let mut measurements = [Vec::new(), Vec::new()];
++        for round in 0..(16 + samples) {
++            for turn in 0..2 {
++                let exclusive = (turn + round) % 2 == 1;
++                client.write(&left, Bytes::from_bytes_vec(vec![0]));
++                client.write(&right, Bytes::from_bytes_vec(vec![0]));
++                // Every launch consumes the previous result. Prepare all
++                // bindings and kernel objects before starting either timer.
++                let (mut src, mut dst) = (&left, &right);
++                for _ in 0..n {
++                    let args = KernelArguments::new().with_buffers(vec![
++                        src.clone().binding(),
++                        one.clone().binding(),
++                        dst.clone().binding(),
++                    ]);
++                    jobs.push((Box::new(KernelTask::new(DummyElementwiseAddition)), args));
++                    std::mem::swap(&mut src, &mut dst);
++                }
++                let last = src.clone();
++                client.flush().unwrap();
++                let run = || {
++                    let start = Instant::now();
++                    for (kernel, args) in jobs.drain(..) {
++                        client.launch(kernel, CubeCount::Static(1, 1, 1), args);
++                    }
++                    let issue = start.elapsed().as_nanos();
++                    let answer = client.read_one(last).unwrap()[0];
++                    (issue, answer)
++                };
++                // Exclusive issue includes execution on the server. Only
++                // the outer time includes the handoff to and from that thread.
++                let start = Instant::now();
++                let (issue, answer) = if exclusive {
++                    client.exclusive(run).unwrap()
++                } else {
++                    run()
++                };
++                let elapsed = start.elapsed().as_nanos();
++                assert_eq!(answer, n as u8);
++                if round >= 16 {
++                    measurements[usize::from(exclusive)].push((issue, elapsed));
++                }
++            }
++        }
++        for (exclusive, mut rows) in measurements.into_iter().enumerate() {
++            let k = rows.len();
++            let p95 = (95 * k).div_ceil(100) - 1;
++            rows.sort_unstable_by_key(|r| r.0);
++            let (issue, issue95) = (rows[k / 2].0, rows[p95].0);
++            rows.sort_unstable_by_key(|r| r.1);
++            let (end, end95) = (rows[k / 2].1, rows[p95].1);
++            let total: u128 = rows.iter().map(|r| r.1).sum();
++            println!(
++                "launch_cost cpus={cpus} n={n} exclusive={exclusive} samples={k} \
++                 issue_ns={issue} issue_p95_ns={issue95} end_ns={end} end_p95_ns={end95} total_ns={total}"
++            );
++        }
++    }
++    drop((left, right, one, u, client));
++    DeviceHandle::<DummyServer>::shutdown(id);
++}
++
+ #[test_log::test]
+ fn empty_allocates_memory() {
+     let client = test_client(&DummyDevice);
+diff --git a/runtime/src/client.rs b/runtime/src/client.rs
+--- a/runtime/src/client.rs
++++ b/runtime/src/client.rs
+@@ -1154,18 +1154,17 @@
+
+         match level {
+             None | Some(ProfileLevel::ExecutionOnly) if !observed_timing => {
+-                let utilities = self.utilities.clone();
++                // Only ExecutionOnly needs the logger. Avoid passing another shared
++                // reference across threads on every unprofiled kernel launch.
++                let logger = level.map(|_| self.utilities.logger.clone());
+                 self.device.submit(move |state| {
+-                    let execution_info = if matches!(level, Some(ProfileLevel::ExecutionOnly)) {
+-                        Some(profile_label(kernel.name(), &kernel.id()))
+-                    } else {
+-                        None
+-                    };
++                    let execution =
++                        logger.map(|logger| (logger, profile_label(kernel.name(), &kernel.id())));
+
+                     unsafe { state.launch(kernel, count, bindings, stream_id, launch_mode) };
+
+-                    if let Some(info) = execution_info {
+-                        utilities.logger.register_execution(info);
++                    if let Some((logger, info)) = execution {
++                        logger.register_execution(info);
+                     }
+                 });
+             }

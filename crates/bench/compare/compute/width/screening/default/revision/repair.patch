@@ -1,0 +1,234 @@
+--- a/src/rl/mdp/_lookahead.rs
++++ b/src/rl/mdp/_lookahead.rs
+@@ -276,9 +276,9 @@
+ 
+     /// Synchronous maximizing updates from zero. Ties use the lower index. Check [`Solution::residual`] for convergence, particularly at a discount of one.
+     ///
+-    /// Long solves can skip provably losing scores. The check starts after ten complete sweeps and falls back to full scans when two consecutive checks together save fewer than one action per state on average. Results include the same final residual check as [`Self::dense_value_iteration`].
++    /// Long solves with several multi-outcome actions can skip provably losing scores. After ten full sweeps the solver may try screening. It returns to full scans if savings on successive checks fail to cover a work threshold. The stopping test and tie rule are the same as for [`Self::dense_value_iteration`].
+     ///
+-    /// The optional cache costs four indices and two `f64` numbers per state. Its payload is limited to one eighth of the transition table. Use [`Self::dense_value_iteration`] to rule out that allocation or [`Self::screened_value_iteration`] to try screening earlier and on narrower tables.
++    /// The optional cache costs four indices and two `f64` numbers per state. Its payload is limited to one eighth of the transition table. Use [`Self::dense_value_iteration`] to avoid that allocation or [`Self::screened_value_iteration`] to force the attempt on smaller or deterministic models.
+     ///
+     /// # Errors
+     ///
+@@ -539,19 +539,21 @@
+                 // The first pass establishes the bounds. Count actual omissions over the next two checks and every overlapping pair thereafter.
+                 let saved = cache.saved.saturating_add(previous);
+                 previous = cache.saved;
+-                if scans == Scans::Automatic && sweeps > warmup + 1 && saved < values.len() {
++                if sweeps > warmup + 1 && saved < cache.minimum {
+                     rivals = None;
+                 } else {
+                     cache.propagate(&values, gamma, &next)?;
+                 }
+             }
+-            // The discounted residual is only a cost hint. It never stops iteration or changes the tolerance.
+-            if sweeps + 1 == warmup
+-                && gamma > 0.
+-                && (scans == Scans::Screened
+-                    || (gamma * residual > tolerance && _rivals::fits(self.model)))
+-            {
+-                rivals = _rivals::Rivals::new(self.model, &next);
++            if sweeps + 1 == warmup && gamma > 0. {
++                // The discounted residual is only a cost hint. It never stops iteration or changes the tolerance.
++                rivals = match scans {
++                    Scans::Screened => _rivals::Rivals::new(self.model, &next),
++                    Scans::Automatic if gamma * residual > tolerance => {
++                        _rivals::Rivals::automatic(self.model, &next)
++                    }
++                    _ => None,
++                };
+             }
+             std::mem::swap(&mut values, &mut next);
+             sweeps += 1;
+--- a/src/rl/mdp/_lookahead/_rivals.rs
++++ b/src/rl/mdp/_lookahead/_rivals.rs
+@@ -17,7 +17,7 @@
+ }
+ 
+ // Do not let the bounds occupy more than one eighth of this model. Count only the action slots, legal indices and actual outcomes, even when a clone shares them. The slot storage alone often suffices.
+-pub(super) fn fits(model: &Mdp) -> bool {
++fn fits(model: &Mdp) -> bool {
+     let per_state =
+         (8 * size_of::<Bound>()).saturating_sub(model.actions() * size_of::<Vec<Branch>>());
+     if per_state == 0 {
+@@ -40,6 +40,7 @@
+ 
+ pub(super) struct Rivals {
+     pub(super) saved: usize,
++    pub(super) minimum: usize,
+     high: f64,
+     bounds: Vec<Bound>,
+     radius: f64,
+@@ -48,6 +49,40 @@
+ }
+ 
+ impl Rivals {
++    pub(super) fn automatic(model: &Mdp, values: &[f64]) -> Option<Self> {
++        if !fits(model) {
++            return None;
++        }
++        // Compare the omissions with multi-outcome scores. A deterministic score can cost less than maintaining its bound.
++        let mut single = 0;
++        let mut several = 0;
++        for row in &*model.rows {
++            for &a in &row.legal {
++                if row.actions.get(a)?.len() == 1 {
++                    single += 1;
++                } else {
++                    several += 1;
++                }
++            }
++        }
++        if several <= model.states() {
++            return None;
++        }
++
++        let mut cache = Self::new(model, values)?;
++        // Over two checks at most twice the number of deterministic scores could be omitted for free. Beyond that, require one multi-outcome saving per state per check and one per pair of local successor differences. Bound the latter by counting runs of equal nonempty intervals, just as in propagate.
++        let mut minimum = 2 * (model.states() + single);
++        let mut last = 0..0;
++        for bound in &cache.bounds {
++            if !bound.successors.is_empty() && bound.successors != last {
++                last = bound.successors.clone();
++                minimum += last.len();
++            }
++        }
++        cache.minimum = minimum;
++        Some(cache)
++    }
++
+     pub(super) fn new(model: &Mdp, values: &[f64]) -> Option<Self> {
+         // The saved action scores must repay both the winner scan and the update of the bound. In narrow or mostly forced models prefer the ordinary sweep.
+         if model.actions() <= 3
+@@ -113,6 +148,7 @@
+         // Two evaluations cost at most (16b + 6e)R. Round the larger 32bR outward. With varying discounts zero must also be a candidate for the largest change, even when every continuation decreases.
+         Some(Self {
+             saved: 0,
++            minimum: 0,
+             high: 0.,
+             bounds,
+             radius,
+@@ -175,7 +211,8 @@
+                 bound.ceiling = f64::INFINITY;
+                 continue;
+             }
+-            let upper = if bound.successors.is_empty() {
++            // When the global change already equals the floor, every local maximum equals it too.
++            let upper = if high == self.floor || bound.successors.is_empty() {
+                 high
+             } else {
+                 if previous != bound.successors {
+--- a/src/rl/mdp/_lookahead/_rivals/_tests.rs
++++ b/src/rl/mdp/_lookahead/_rivals/_tests.rs
+@@ -272,3 +272,109 @@
+     assert_eq!(result.values, vec![-100.; 9]);
+     assert_eq!(result.actions, vec![Some(0); 9]);
+ }
++
++#[test]
++fn charge_each_run_of_shared_intervals_and_both_single_visits() {
++    let mut rows = vec![];
++    // A global row in the middle does not invalidate the previous interval.
++    for (s, start) in [0, 0, 0, 0, 1, 1, 0].into_iter().enumerate() {
++        let mut row = vec![];
++        for a in 0..6 {
++            let end = if s == 2 { 6 } else { start + 1 };
++            row.push(if a == 0 {
++                edge(start, 0., 1.)
++            } else {
++                vec![Branch::new(0.5, start, 1.), Branch::new(0.5, end, 2.)]
++            });
++        }
++        rows.push(row);
++    }
++    let model = Mdp::new(0, rows).unwrap();
++    let tracker = Rivals::automatic(&model, &[0.; 7]).unwrap();
++    assert_eq!(tracker.minimum, 14 + 14 + 6);
++    assert_eq!(Rivals::new(&model, &[0.; 7]).unwrap().minimum, 0);
++    let full = check(&model, 40);
++    let result = model.value_iteration(1., 0., 40).unwrap();
++    assert_eq!(full.actions, result.actions);
++    assert_eq!(full.values, result.values);
++}
++
++#[test]
++fn one_omission_on_alternating_rows_cannot_pay_for_local_scans() {
++    let mut rows = vec![];
++    for s in 0..12 {
++        let mut row = vec![];
++        for a in 0..6 {
++            let reward = match a {
++                0 | 4 => -1.,
++                5 => -1024.,
++                _ if s % 2 == 0 => -256.,
++                _ => -1.5,
++            };
++            row.push(edge(s % 7 + a, reward, if a == 5 { 0. } else { 1. }));
++        }
++        rows.push(row);
++    }
++    let model = Mdp::new(0, rows.clone()).unwrap();
++    assert!(Rivals::automatic(&model, &[0.; 12]).is_none());
++    assert_eq!(
++        model.value_iteration(1., 0., 128).unwrap().values,
++        [-128.; 12]
++    );
++    for row in &mut rows {
++        for law in row {
++            law[0].probability = 0.5;
++            law.push(law[0]);
++        }
++    }
++    let model = Mdp::new(0, rows).unwrap();
++    let mut tracker = Rivals::automatic(&model, &[0.; 12]).unwrap();
++    assert_eq!(tracker.minimum, 24 + 6 * 12);
++    let mut old = [-10.; 12];
++    let mut next = [0.; 12];
++    for saved in [0, 6, 6] {
++        tracker
++            .apply(&model, &mut [None; 12], &old, 1., &mut next)
++            .unwrap();
++        assert_eq!(tracker.saved, saved);
++        assert_eq!(tracker.high, 0.);
++        tracker.propagate(&old, 1., &next).unwrap();
++        std::mem::swap(&mut old, &mut next);
++    }
++    let dense = check(&model, 128);
++    let result = model.value_iteration(1., 0., 128).unwrap();
++    assert_eq!(result.values, [-128.; 12]);
++    assert_eq!(dense.actions, result.actions);
++    assert_eq!(dense.residual.to_bits(), result.residual.to_bits());
++}
++
++#[test]
++fn a_skipped_chance_action_must_reopen_before_overflow() {
++    let mut row = vec![vec![Branch::new(0.5, 0, -f64::MAX / 16.); 2]; 8];
++    row[0] = vec![Branch::new(0.5, 0, -f64::MAX / 256.); 2];
++    let model = Mdp::new(0, vec![row]).unwrap();
++    let mut tracker = Rivals::automatic(&model, &[0.]).unwrap();
++    let mut old = [0.];
++    let mut new = [0.];
++    let mut choices = [None];
++    for step in 0..20 {
++        tracker
++            .apply(&model, &mut choices, &old, 1., &mut new)
++            .unwrap();
++        if step == 1 {
++            assert_eq!(tracker.saved, 7);
++        }
++        if step == 19 {
++            assert_eq!(tracker.saved, 0);
++        }
++        tracker.propagate(&old, 1., &new).unwrap();
++        std::mem::swap(&mut old, &mut new);
++    }
++    for solve in [
++        Mdp::value_iteration,
++        Mdp::dense_value_iteration,
++        Mdp::screened_value_iteration,
++    ] {
++        assert_eq!(solve(&model, 1., 0., 241).unwrap_err(), Error::NonFinite);
++    }
++}

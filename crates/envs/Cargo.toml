@@ -1,0 +1,12 @@
+[package]
+name = "arbolearn-envs"
+version = "0.1.0"
+edition = "2024"
+description = "Standard reinforcement learning environments and worker adapters for Arbolearn"
+publish = false
+
+[dependencies]
+arbolearn = { path = "../..", default-features = false, features = ["rl"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,46 @@
+--- a/src/tensor/api/extension.rs
++++ b/src/tensor/api/extension.rs
+@@ -61,6 +61,15 @@
+             (dtype, Kind::Bool) if dtype.is_bool() => Self::new(BridgeTensor::bool(tensor)),
+             (dtype, kind) => panic!("Expected kind {kind:?}, got dtype {dtype:?}"),
+         }
++    }
++
++    /// Borrows the dispatch tensor for backend extensions.
++    ///
++    /// The reference keeps the backend and automatic differentiation context of this tensor.
++    /// Use [`Tensor::into_dispatch`] when the extension needs ownership.
++    #[inline]
++    pub fn as_dispatch(&self) -> &DispatchTensor {
++        self.primitive.as_dispatch()
+     }
+
+     /// Converts the tensor into a dispatch tensor.
+@@ -231,6 +240,27 @@
+     type TestBackend = burn_dispatch::backends::Flex;
+     type TestAutodiffBackend = burn_dispatch::backends::Autodiff<burn_dispatch::backends::Flex>;
+
++    #[test]
++    fn dispatch_borrow_preserves_tensor_and_kind() {
++        let tensor = Tensor::<2>::zeros([2, 3], &Default::default());
++        let raw = tensor.as_dispatch();
++        assert!(core::ptr::eq(raw, tensor.as_dispatch()));
++        assert_eq!(raw.dtype(), tensor.dtype());
++        assert_eq!(raw.shape(), tensor.shape());
++        let shape = raw.shape();
++        assert_eq!(tensor.into_dispatch().shape(), shape);
++    }
++
++    #[cfg(feature = "autodiff")]
++    #[test]
++    fn dispatch_borrow_preserves_int_context() {
++        let device = crate::Device::default().autodiff();
++        let tensor = Tensor::<2, Int>::zeros([2, 3], &device);
++        let context = tensor.as_dispatch().autodiff;
++        assert_ne!(context, burn_dispatch::DispatchAutodiffContext::Disabled);
++        assert_eq!(tensor.into_dispatch().autodiff, context);
++    }
++
+     // -- into_bridge / from_bridge roundtrip --
+
+     #[test]

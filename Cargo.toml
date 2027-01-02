@@ -1,0 +1,181 @@
+[package]
+name = "arbolearn"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+license = "MIT"
+description = "A Rust framework combining machine learning and generalized Monte Carlo tree search to make decisions on CPUs and GPUs."
+
+[features]
+default = ["rl", "search"]
+learning = ["dep:arbolearn-numerics"]
+rl = ["learning", "dep:arbolearn-mdp"]
+search = ["dep:arbolearn-numerics"]
+
+[dependencies]
+arbolearn-sampling = { path = "crates/sampling" }
+arbolearn-numerics = { path = "crates/numerics", optional = true }
+arbolearn-mdp = { path = "crates/mdp", optional = true }
+
+[dev-dependencies]
+arbolearn-validation = { path = "crates/validation" }
+arbolearn-envs = { path = "crates/envs" }
+
+[[example]]
+name = "aggregation"
+path = "crates/bench/compare/representation/aggregation/aggregation.rs"
+required-features = ["rl", "search"]
+
+[[example]]
+name = "bandit"
+path = "examples/bandit.rs"
+required-features = ["rl"]
+
+[[example]]
+name = "budget"
+path = "examples/budget.rs"
+required-features = ["rl", "search"]
+
+[[example]]
+name = "cart_pole"
+path = "examples/cart_pole.rs"
+required-features = ["rl"]
+
+[[example]]
+name = "cart_pole_model"
+path = "examples/cart_pole_model.rs"
+required-features = ["rl", "search"]
+
+[[example]]
+name = "classification"
+path = "examples/classification.rs"
+required-features = ["learning"]
+
+[[example]]
+name = "clustering"
+path = "examples/clustering.rs"
+required-features = ["learning"]
+
+[[example]]
+name = "continuous"
+path = "examples/continuous.rs"
+required-features = ["rl", "search"]
+
+[[example]]
+name = "critical_tree"
+path = "examples/critical_tree.rs"
+required-features = ["search"]
+
+[[example]]
+name = "delayed_cue"
+path = "examples/delayed_cue.rs"
+required-features = ["rl"]
+
+[[example]]
+name = "delivery"
+path = "examples/delivery.rs"
+required-features = ["rl", "search"]
+
+[[example]]
+name = "generalization"
+path = "examples/generalization.rs"
+required-features = ["rl", "search"]
+
+[[example]]
+name = "key_grid"
+path = "examples/key_grid.rs"
+required-features = ["rl"]
+
+[[example]]
+name = "learned"
+path = "examples/learned.rs"
+required-features = ["search"]
+
+[[example]]
+name = "model_based"
+path = "examples/model_based.rs"
+required-features = ["rl", "search"]
+
+[[example]]
+name = "mountain_world"
+path = "crates/bench/compare/representation/mountain/world.rs"
+required-features = ["rl"]
+
+[[example]]
+name = "offline"
+path = "examples/offline.rs"
+required-features = ["rl", "search"]
+
+[[example]]
+name = "options"
+path = "examples/options.rs"
+required-features = ["rl", "search"]
+
+[[example]]
+name = "regression"
+path = "examples/regression.rs"
+required-features = ["learning"]
+
+[[example]]
+name = "repeated"
+path = "examples/repeated.rs"
+required-features = ["rl", "search"]
+
+[[example]]
+name = "return_targets"
+path = "examples/return_targets.rs"
+required-features = ["rl", "search"]
+
+[[example]]
+name = "requests"
+path = "examples/requests.rs"
+required-features = ["search"]
+
+[[example]]
+name = "self_play"
+path = "examples/self_play.rs"
+required-features = ["rl", "search"]
+
+[[example]]
+name = "stochastic"
+path = "examples/stochastic.rs"
+required-features = ["rl", "search"]
+
+[[example]]
+name = "strategies"
+path = "examples/strategies.rs"
+required-features = ["search"]
+
+[[example]]
+name = "tabular"
+path = "crates/bench/compare/representation/tabular/main.rs"
+required-features = ["learning"]
+
+[[example]]
+name = "take_away"
+path = "examples/take_away.rs"
+required-features = ["search"]
+
+[lints]
+workspace = true
+
+[workspace]
+members = [
+  "crates/bench/runner",
+  "crates/envs",
+  "crates/mdp",
+  "crates/numerics",
+  "crates/sampling",
+  "crates/validation",
+]
+
+[workspace.lints.clippy]
+expect_used = "deny"
+indexing_slicing = "deny"
+let_underscore_must_use = "deny"
+panic = "deny"
+string_slice = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+unwrap_used = "deny"

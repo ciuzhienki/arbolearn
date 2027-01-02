@@ -1,0 +1,59 @@
+--- a/burn/bench/graph/groups.rs
++++ b/burn/bench/graph/groups.rs
+@@ -16,6 +16,8 @@
+ use burn_cubecl::tensor::CubeTensor;
+ #[path = "groups/banks.rs"]
+ mod banks;
++#[path = "groups/live.rs"]
++mod live;
+
+ type Training<M> = (M, State, Tensor<1>);
+
+@@ -60,14 +62,27 @@
+
+ impl<T> Group<T> {
+     fn stage(&self, schedule: &CubeTensor, slots: &[CubeTensor]) -> Result<Inputs, Error> {
++        if self.inputs.is_some() {
++            return self.stage_from(schedule, slots, self.schedule.clone());
++        }
++        // Only an immutable sequence may keep its previously bound inputs.
+         let mut refresh = Inputs::default();
+         refresh.push(schedule, self.schedule.clone())?;
+-        let Some(inputs) = &self.inputs else {
+-            return Ok(refresh);
+-        };
+-        if inputs.len() != slots.len() {
++        Ok(refresh)
++    }
++
++    fn stage_from(
++        &self,
++        schedule: &CubeTensor,
++        slots: &[CubeTensor],
++        source: CubeTensor,
++    ) -> Result<Inputs, Error> {
++        let inputs = self.inputs.as_ref().ok_or(Error::Dimensions)?;
++        if inputs.is_empty() || inputs.len() != slots.len() {
+             return Err(Error::Dimensions);
+         }
++        let mut refresh = Inputs::default();
++        refresh.push(schedule, source)?;
+         for (dst, src) in slots.iter().zip(inputs) {
+             refresh.push(dst, src.clone())?;
+         }
+@@ -89,6 +104,7 @@
+     // group already returns every loss with a single host read.
+     reports: Vec<CubeTensor>,
+     complete: bool,
++    pending_roots: super::gradient::PendingRoots,
+ }
+
+ fn controls(values: Vec<f32>, width: usize, device: &Device) -> Result<CubeTensor, Error> {
+@@ -214,6 +230,7 @@
+             groups,
+             reports: Vec::new(),
+             complete: false,
++            pending_roots: Default::default(),
+         })
+     }
+

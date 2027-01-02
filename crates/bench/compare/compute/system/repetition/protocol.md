@@ -1,0 +1,52 @@
+# When Does a Repeated Input Pay for Its Index?
+
+The [earlier fit](../README.md) used all four FrozenLake actions at every live state. Test a single fresh fit with progressively fewer actions per state. The primary hypothesis is that the ratio of cursor time to cached time exceeds 1.05 at four actions per state but may lose this advantage at one. A second hypothesis is that target reuse still gives a ratio above 1.05 at one action per state, with the largest proportional effect there. Compare the sizes of those effects descriptively. Compare against the [original CPU cursor](../../../../../burn/bench/q_control/plan/cpu/decision.rs). Leave all library defaults unchanged.
+
+## Matched Replay
+
+Use the original [generator](../../../../../burn/bench/q_control/problem.rs), Double DQN, Huber loss, a discount of 0.95, 127 hidden units, Adam at 0.004 and 384 updates. Copy online weights to the target immediately after each multiple of 28. Initialize once per workload with the replay seed plus one billion. Use the same initial model in all four arms.
+
+Each update starts from one independent shuffle of all 44 legal state and action pairs, with a sampled transition for each. Draw all outcomes before filtering. Keep the first one, two or four rows encountered per state, preserving shuffle order, observed rewards, successors and legal menus. This gives batches of 11, 22 or 44. For the fourth workload keep one row per state except for the state at position `t mod 11` in the ordered live list, starting at update zero. This gives batches of 10 with a changing set of current states. All four workloads share the same underlying sweeps.
+
+The [index](../cache.rs) visits current features and then live successor features at each update. It caps distinct features at the largest batch size. Across the plan there are 11 distinct live features. At 10 this implementation stops on the first lookup of the eleventh feature, during the first or second update. Reconstruct and record that one-based lookup position outside the timer. This case measures early abandonment only. A late miss could cost much more. This capacity limit is local to the experiment. A different index could store more features. At 11 there are no duplicated current rows. Live successors still share their features with current rows. Changing the number of samples changes the training problem. Compare only arms within each batch size. This study cannot measure an online cache, feature drift, continuous observations, arbitrary hit rates or learning quality.
+
+## Arms and Timers
+
+Use the same executable for the four paths in the order below.
+
+1. `cursor` calls the existing cursor on the original rows.
+2. `cache` uses the existing index with bitwise target change detection.
+3. `fresh` uses that index but computes target projections every update. Derive this control in the temporary crate by replacing only the test, target evaluation and shadow copy with unconditional target evaluation. Reserve the same scratch capacity. At 10 it also falls back.
+4. `repeat` runs the cursor again as a timing control.
+
+Charge each path for packing the sampled transitions, planning, building or abandoning the index, allocating scratch, initialization, updating, target copies, export to memory and destruction of the plan. Record cumulative nanoseconds at those boundaries. Keep the returned state and trace alive until all four paths finish. Exclude data and initial weight generation, subset selection, post-fit comparisons and file operations. Report their available timing counters separately. This is a single training pass without the previous averaging or restart exercise.
+
+For every measured fit require identical loss bytes at each update, final online and target weights, Adam moments, optimizer and replay positions, both exported models and greedy actions in original legal order. Check finiteness, nonnegative second moments and target refresh counts. Each archive retains the arm identities and digests. Independently reconstruct the packed replay digest from every committed seed. The verifier checks the dense state features, sampled actions, rewards, successor features, per-row discounts, offsets and shuffled legal slots. Terminal identities with identical rewards leave the same packed candidate row. Stop if a branch draw lies within 1e-12 of a sampling boundary. Local tests on unrelated data check activations, targets, gradients and state at each step including an early copy.
+
+## Work Model
+
+Let `T = 384`, `N = T × B` and `S` be the number of live successor rows. The cursor projects `N + 2S` hidden rows and `N + 8S` scalar outputs. The indexed arms project `11(T + R)` hidden rows and four outputs each, where `R = T` for fresh and `R = ceil(T/28) = 14` for cache. Count 16 input coordinates per hidden unit and 127 units for each scalar output. This yields `127(17N + 40S)` forward multiplies for the cursor and `127 × 220(T + R)` for each active indexed path. Indexing reduces that count when
+
+```text
+S / T > (220 × (1 + R/T) − 17B) / 40.
+```
+
+At 11 the fresh path needs more than 6.325 live successors per update to reduce the count. Target reuse lowers that to about 1.026. At 10 both indexed arms do the cursor work plus an attempted index. These are operation counts. Gradients, memory traffic, index construction, target comparison, and changes in numerical kernel efficiency affect wall time. A cursor versus fresh comparison includes indexing and computing all dense heads. Fresh versus cache isolates the net effect of the reuse policy including bit checking and shadow copies.
+
+## Commitment and Stopping
+
+Draw 38 distinct uniform seeds from `10000000..1000000000` without replacement. The [local commitment](seeds.sha256) covers their decimal lines with a final newline. Reserve the first two for development and next four for validation. Split the remaining seeds in order into two blind panels A and B of 16. This is local masking without independent custody. Freeze this protocol, code and analysis before collection. Use synthetic checks first. Start the registered panels only after two independent reviews. Use a separate process per seed on one pinned 64-bit AArch64 CPU with one training thread. Before each measured seed, warm its process with all four workloads and all four paths using the first development seed. The index accounting assumes 8-byte indices. Require distinct child process identifiers across the run. Keep the same executable, CPU and governor. Check for other user workloads before starting. Report build metadata and pressure. Require a one-minute system load at most 1.75 and Linux CPU pressure (some, 10-second average) at most 10% at each panel boundary and each child boundary. Stop if a check fails. These are coarse interference guards and cannot prove an absence of competing work.
+
+Measure the minimum and upper median positive increment across 10,000 successive Rust Instant reads before warming each process. Require a positive reading and no observed backward step. Stage timestamps may tie. Record CPU process wall time separately from panel wall time. Panel time includes per-seed checks. It excludes checking past panels and writing the compressed archive.
+
+For trial `i` within a panel, apply the order `0 1 3 2` shifted modulo four by `i` to the batches `10 11 22 44`. Within batch index `j` in this fixed list, shift the same order by `i + floor(i/4) + j` for the arms. Each blind panel covers every combination of batch position and arm order once per workload.
+
+Register each attempt before execution. Collect development, validation, A and B in that order. Check the exact set of earlier attempts, the identities of their archives and each earlier panel against the committed seed positions before registering the next. Link each archive to the digest of its predecessor. Automated checks expose only pass or failure. Open both blind panels together after completion. Retain failed attempts, interruptions, slowdowns and mismatches. Stop on any missing registration, build or protocol change, failed attempt or numerical discrepancy. After collection starts, any correction requires a new commitment and fresh blind seeds. The two pre-collection reviews led to stronger process, replay and timing checks. The original seed commitment was retained before any registered run. No early success, replacement seeds, filtering, optimization on blind results, extra hosts or GPU runs.
+
+## Paired Inference
+
+Use the 32 blind seed processes as paired units. Condition inference on this single binary, host and replay design. At every batch compare cursor time divided by cache time. At 11, 22 and 44 also compare cursor divided by fresh and fresh divided by cache. Include four cursor versus repeat controls in the same family of 14. Compute each ratio before taking the median. Retain panel and order splits and every slowdown in the archived data.
+
+Use the eighth and twenty-fifth ordered ratios as simultaneous two-sided sign limits. The Bonferroni bound is `14 × 2 × sum(C(32,k), k=0..7) / 2^32 = 0.029434` rounded. Moving in one rank gives 0.098005. At least 25 of 32 ratios must pass a threshold to move the corresponding bound strictly beyond it. The bound assumes independent signs at a common median. The seeds are sampled without replacement from 990 million candidates. The probability that 32 independent draws would have a collision is below 0.000000502 by a union bound. Shared host disturbances, systematic ordering effects or code layout can invalidate inference. These limits cannot quantify between-host variation.
+
+At each batch require both control bounds and both control panel medians within `[20/21, 21/20]`. Apply the same band to the ratio of the control medians with cursor before and after repeat. Require every blind fit at that batch to span at least 1 ms and 10,000 clock increments. Use the larger of the nominal monotonic resolution and the largest observed per-process median Rust increment on the blind panels. A failed noise check limits that batch to descriptive results. Declare a gain only if the lower limit and both panel medians exceed 1.05. Declare a slowdown only if the upper limit and both medians are below `20/21`. Label results inside the band only when both limits and both medians lie inside. Otherwise report unresolved. Report the smallest measured batch meeting the gain rule. No interpolation or universal threshold is planned.

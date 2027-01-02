@@ -1,0 +1,49 @@
+# Can a Minimum Number of Skill Probes Reduce Falls?
+
+The [previous study](../reuse/README.md) found that reusing sampled primitives left an allocation deficit, especially with delayed falls. Test one change to the original uncertainty rule. At every eligible root, spend at least one quarter of the online calls on complete skill probes before handing the remaining calls to that rule. A minimum of 24 calls at the smaller budget covers the longest skill. No parameter is fitted to outcomes.
+
+## Paired Allocation
+
+Keep the [tasks](../protocol.md), sampled UCT, calibration, depth, and [Reuse with Joint](../reuse/protocol.md) unchanged. Draw one continuous law per case. The primary bands are noisy CliffWalking with intended motion in [0.35, 0.74] and delayed Bridge with fall probability in [0.12, 0.45] at each exposed fast step. Transfer the same settings to intermediate CliffWalking and rare Bridge as checks. The allocator receives only the public menu, duration bounds, and its own observations. It never receives the true law or band.
+
+- Compare the original Uncertain (`u`) with a protected version (`g`). Where a skill is available, start each probe at that root and execute to release, fall, or goal. Stop the prefix immediately after the first complete probe that takes total probe calls to at least a quarter of the cap. Charge the entire last probe. Even at 96 calls, the last start is at most 23 calls in. At most 18 more calls are needed, leaving room for a depth-24 simulation. Begin Uncertain with a simulation and include the prefix in its local counts. At other roots run unchanged Uncertain.
+- Give a matched fixed control (`p`) the identical prefix followed only by UCT. At ineligible roots use only UCT. Compare five more fixed rules that cycle through all commands, starting with the first primitive. Stop at 0%, 25%, 50%, 75%, or the maximum possible share (`max`). Stop earlier if the next command could leave fewer than 24 calls. The maximum may coincide with 75%. Report actual shares. Match total calls across all methods. Additional probes under Uncertain can change both probe volume and command choice.
+- Charge eight calibration calls per primitive per live state, then 96 or 768 online calls per state. Each policy pays for the entire calibration even when shared. A fall resets play. A goal ends a simulation early and frees unused depth. With fewer than 24 calls left, run and charge fragments until the cap is exhausted. Exclude the entire suffix from both decisions and estimates, including early goals. Audit all calls, censored outcomes, and prefix executions. Report actual online probe and discarded fractions. Time sampling, its protected prefix, and fitting separately. Time the prefix from immediately before the allocation loop through the last protected probe. Include it in total sampling time.
+
+Use the same calibration, simulation seeds, and command streams within each paired draw. Pool actual accepted primitive observations from all sources once at their state of origin. Only direct complete probes and first simulation commands contribute whole skills. Use 64-step backups with the previous smoothed penalty and empirical successors. This heuristic can underestimate the cost of resets. The goal preference of 64 affects planning alone. Score the fixed policy from reset and uniform starts with a cost of one per step and another 99 per fall until goal or 64 steps. Resolve tied scores by menu order.
+
+## Fixed Selection
+
+Freeze the protocol, code, and [four seed commitments](../../../../measurements/samples.md) (`commitments.tsv`) before development. Hash each tab-separated label and unsigned seed line with its newline. No external custodian holds the seeds. Use fresh IDs starting at 12000, 13000, 14000, and 15000 for 96 development draws, 96 validation draws, and two blind panels of 384 draws each per band.
+
+For each task and cap evaluate every fixed rule on the primary band. Use development and validation equally for selection. Keep the means separate in the report. Select the highest pooled reset return. Independently select the least likely to fall among all six rules within one return unit and one percentage point of completion of that winner, allowing at most one extra reset step and one extra percentage point of never leaving reset. Apply these limits to deterioration alone. Break ties in the order 0, 25, 50, 75, max, and p. Record every score, eligibility flag, and choice and seal the table before either blind panel. Use both choices unchanged on the transfer bands.
+
+## Checks for a Useful Reduction
+
+Compare g separately against u, p, the return winner, and the risk winner. Retain all fixed cells, even coincident ones. Use reset starts for every selection, comparison, and veto. Report uniform starts separately. For each primary band and cap use paired differences over the 768 independent draw IDs, equally weighted.
+
+Each claim requires meeting all five endpoint limits together. Test this intersection with one-sided bounds at 0.05 divided by the total number of distinct primary comparisons. Count each distinct reference rule once per task and cap using the sealed selection, even if two different rules happen to give identical results. This gives 8 to 16 comparisons. Within each comparison reject the union of endpoint nulls only when each fails its own one-sided test. Make no simultaneous claim for individual endpoints.
+
+Use paired normal bounds and check stability with matching percentile bounds over 100,000 paired bootstrap samples within panels. Draw IDs with replacement and keep both policies together. Report both directions, using only the upper bounds for harms and lower bounds for benefits. Require both procedures to meet these limits on g minus the reference.
+
+- Reduce the probability of at least one fall by more than 0.001. This would avert at least one fall event in a thousand episodes. Also require reductions in both blind panel means. Treat fewer than ten paired changes larger than 1e-8 in absolute fall probability as insufficient for a primary claim.
+- Lose less than one unit of expected return and less than one percentage point of completion. Add less than one expected reset step and less than one percentage point of never leaving reset. These tolerances correspond to one step or one extra event per hundred episodes.
+
+Use one-sided 95% bounds on the transfer bands as additional checks with 4,096 bootstrap samples. Require the same four limits on return, completion, occupancy, and stalling. Allow less than 0.005 extra fall probability, equivalent to fewer than one extra episode with a fall per 200. Report each panel separately.
+
+For every band and budget veto an increase of 0.01 or more expected repeat falls, one additional fall per hundred episodes. Count new severe crossings below −1,000 expected reset return on CliffWalking and −200 on Bridge. Require the exact one-sided 95% binomial upper bound on new crossings to be below 1%. Require the paired one-sided 95% bootstrap lower bound on the change in the worst 5% mean to exceed −5, about one extra fall penalty in twenty tail cases. Recompute both tails with fractional boundary weight on every bootstrap sample. These unadjusted vetoes can be underpowered and cannot establish safety.
+
+An allocation recommendation requires passing all references and caps on both tasks and the transfer checks. Gains over u isolate the prefix under Uncertain. Comparing g with p tests the subsequent allocation. Report negative results, worst losses, severe crossings, and per-state ledgers. Refit each frozen policy rule separately using the paid suffix primitives as a sensitivity check with no additional sampling. Never treat later or censored skills as complete commands. Keep fixed controls unchanged. Verify decisions independently from archived histograms, propagate probability mass forward for every policy, and check every fixed choice. Restrict claims to these menus, controls, and bands.
+
+## Design Review
+
+Before opening development, two independent reviews of draft `74bcd870566795ec38e9aa9904e229daffad62d37406dbf723713a069e29674d` raised concerns about screening out strong fixed controls, correlated tests, noisy zero-tolerance vetoes, and discarded steps. Include all six fixed rules in selection, use directional joint tests, define acceptable margins before sampling, and retain suffix sensitivity, prefix timing, and separate reset outcomes.
+
+## Implementation Review
+
+Two further independent reviews examined draft `3f9407144cdca435f9ea5f65299c92b977fa79176618ba3e0d3cd28ca6459451` before collection. Keep the commitments unchanged. Make the following safeguards part of the protocol.
+
+- Reconstruct the development and validation selection from the actual records and compare it with the sealed table before collecting either blind panel. Apply this gate even when repeating the whole experiment.
+- Record the sequence of every accepted probe and simulation for u and g. Keep the command index, direct duration and fall, paid length, and total falls in that sample. Check the ordering, the protected prefix, and each probe versus simulation allocation independently. Use the original search to choose actions within simulations. The allocation audit does not reconstruct internal tree choices.
+- The original probe counter charges each step before recording skill statistics. End timing just after those statistics and assert that no simulation has begun. Separate the cost of encoding traces within sampling. Retain raw state ledgers and export their blind totals on request.
+- Apply the ten-change requirement to transfer bands too. A zero-width bound from unchanged observations cannot establish a small enough cost for unseen cases. Mark these comparisons as insufficient. Count each distinct comparison once and recommend the allocation only when all pass. An insufficient comparison blocks a recommendation.

@@ -1,0 +1,41 @@
+--- a/device/src/kernel/tracking.rs
++++ b/device/src/kernel/tracking.rs
+@@ -100,9 +100,15 @@
+     }
+     let parent = count_as_real(seen.total + 1);
+     let unseen = completion.unwrap_or_else(zero);
++    let mut unseen_prior = lowest();
++    let mut unseen_leader = len;
+     for i in 0..len {
+         if counts[i] == 0 {
+             q[i] = unseen;
++            if priors[i] > unseen_prior {
++                unseen_prior = priors[i];
++                unseen_leader = i;
++            }
+         }
+         if priors[i] >= 0. {
+             lo = lo.min(q[i]);
+@@ -135,7 +141,8 @@
+             least = least.min(weights[i]);
+         }
+     }
+-    if tilt::mixed(least) {
++    let mixed = tilt::mixed(least);
++    if mixed {
+         tilt::normalize(&mut weights, 0, 1, len, &priors, 0, 1, false);
+         mass = one();
+     }
+@@ -144,6 +151,12 @@
+     let mut best = lowest();
+     let mut weight = lowest();
+     for i in 0..len {
++        // Unvisited edges share a multiplier and zero visits. Rounding
++        // can tie their deficits, in which case the largest prior wins,
++        // then the first slot. Compare all restored tails as before.
++        if !mixed && counts[i] == 0 && i != unseen_leader {
++            continue;
++        }
+         let probability = weights[i] / denominator;
+         let score = deficit(probability, parent, count_as_real(counts[i]));
+         if priors[i] >= 0. && better(score, priors[i], best, weight) {

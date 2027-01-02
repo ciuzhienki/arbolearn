@@ -1,0 +1,56 @@
+[package]
+name = "arbolearn-validation"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Paired validation of frozen controllers and search budgets"
+
+[features]
+tuning = ["arbolearn/search"]
+
+[dependencies]
+arbolearn = { path = "../..", default-features = false, features = ["rl"] }
+
+[dev-dependencies]
+arbolearn-envs = { path = "../envs" }
+
+[[example]]
+name = "tuning"
+required-features = ["tuning"]
+
+[[example]]
+name = "supervised"
+required-features = ["tuning"]
+
+[[example]]
+name = "acquisition"
+required-features = ["tuning"]
+
+[[example]]
+name = "capacity"
+required-features = ["tuning"]
+
+[[example]]
+name = "computation"
+required-features = ["tuning"]
+
+[[example]]
+name = "sampled_width"
+required-features = ["tuning"]
+
+[[example]]
+name = "paired_guard"
+required-features = ["tuning"]
+
+[[example]]
+name = "paired"
+path = "../bench/compare/paired/main.rs"
+required-features = ["tuning"]
+
+[[example]]
+name = "settled"
+path = "../bench/compare/settled/main.rs"
+required-features = ["tuning"]
+
+[lints]
+workspace = true

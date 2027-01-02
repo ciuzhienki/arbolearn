@@ -1,0 +1,194 @@
+--- a/burn/bench/q_control/rolling/timing.rs
++++ b/burn/bench/q_control/rolling/timing.rs
+@@ -17,14 +17,9 @@
+ const WARM: usize = 8;
+ const CALLS: usize = 64;
+ 
+-struct Stream {
+-    rows: Vec<Sample>,
+-    states: Vec<Discrete<Vec<f32>, usize>>,
+-    samples: Vec<(usize, usize, usize, f32, f32)>,
+-}
+-
+-// Sample two resident groups from legal state-action pairs. Preserve the shuffled legal order and use the task's transition probabilities.
+-fn samples(model: &Mdp, seed: u64, n: usize, gamma: f64) -> Result<Stream> {
++// Sample two resident groups from legal state-action pairs. Preserve the
++// shuffled legal order and use the task's transition probabilities.
++fn samples(model: &Mdp, seed: u64, n: usize) -> Result<Vec<Sample>> {
+     let mut rng = Rng::new(seed);
+     let mut pairs = Vec::new();
+     let mut observations = Vec::new();
+@@ -45,7 +40,6 @@
+     }
+     assert!(!pairs.is_empty());
+     let mut rows = Vec::with_capacity(n);
+-    let mut records = Vec::with_capacity(n);
+     while rows.len() < n {
+         rng.shuffle(&mut pairs);
+         for &(state, action) in pairs.iter().take(n - rows.len()) {
+@@ -63,14 +57,6 @@
+                     ..Step::new(child, edge.reward)
+                 }
+             };
+-            // Record the exact transition realized here. Consumers receive a single rounded continuation, including the terminal mask.
+-            records.push((
+-                state,
+-                action,
+-                edge.next,
+-                next.reward as f32,
+-                (gamma * next.continuation()) as f32,
+-            ));
+             rows.push(Row {
+                 observation: observations[state].clone(),
+                 action,
+@@ -79,11 +65,7 @@
+             });
+         }
+     }
+-    Ok(Stream {
+-        rows,
+-        states: observations,
+-        samples: records,
+-    })
++    Ok(rows)
+ }
+ 
+ fn timed(
+@@ -95,19 +77,14 @@
+     Ok((elapsed.try_into()?, reports))
+ }
+ 
+-fn snapshot(gradient: &Mlp, live: &Mlp) -> Result<[Vec<f64>; 2]> {
+-    let a = gradient.export()?.data;
+-    let b = live.export()?.data;
++fn gap(actual: &Mlp, expected: &Mlp) -> Result<f64> {
++    let a = actual.export()?.data;
++    let b = expected.export()?.data;
+     assert_eq!(a.len(), b.len());
+-    assert!(a.iter().chain(&b).all(|x| x.is_finite()));
+-    Ok([a, b])
+-}
+-
+-fn gap([a, b]: &[Vec<f64>; 2]) -> f64 {
+-    a.iter()
++    Ok(a.into_iter()
+         .zip(b)
+         .map(|(x, y)| (x - y).abs())
+-        .fold(0., f64::max)
++        .fold(0., f64::max))
+ }
+ 
+ fn measure(
+@@ -126,30 +103,21 @@
+         sync_every: sync,
+     };
+     let weights = Mlp::new(model.states(), hidden, model.actions(), &d, seed)?.export()?;
+-    let stream = samples(&model, seed, 2 * width * batch, cfg.gamma)?;
++    let rows = samples(&model, seed, 2 * width * batch)?;
+     let mut base = Dqn::new(Mlp::from_weights(&weights, &d)?, &d, cfg)?;
+     let mut live = Dqn::new(Mlp::from_weights(&weights, &d)?, &d, cfg)?;
+     let prepare = |agent: &Dqn<Mlp>| {
+-        stream
+-            .rows
+-            .chunks_exact(batch)
++        rows.chunks_exact(batch)
+             .map(|chunk| agent.prepare_with_rule(&chunk.iter().collect::<Vec<_>>(), Argmax))
+             .collect::<std::result::Result<Vec<PreparedBatch>, Error>>()
+     };
+     let inputs = prepare(&base)?;
+     let mut gradient = base.prepare_cuda_update(&inputs[0])?;
+     let mut rolling = RollingReplay::record(&weights, &d, cfg, prepare(&live)?, width)?;
+-    let mut losses = Vec::with_capacity(2 + (WARM + CALLS) * width + 1);
+     for input in inputs.iter().take(2) {
+-        let a = base.update_prepared(input)?;
+-        let b = live.update_prepared(input)?;
+-        assert_eq!(a, b);
+-        losses.push([a.loss, b.loss]);
+-    }
+-    let prefix_online = snapshot(base.model(), live.model())?;
+-    let prefix_target = snapshot(base.target(), live.target())?;
+-    assert_ne!(prefix_online[0], prefix_target[0]);
+-    assert!(gap(&prefix_online).max(gap(&prefix_target)) <= 2e-5);
++        assert_eq!(base.update_prepared(input)?, live.update_prepared(input)?);
++    }
++    assert_ne!(base.model().export()?, base.target().export()?);
+     let rates = (0..2 * width)
+         .map(|i| if i % 3 == 0 { 0.002 } else { 0.004 })
+         .collect::<Vec<_>>();
+@@ -157,13 +125,15 @@
+     let mut samples_ns = Vec::with_capacity(CALLS);
+     let mut max_loss = 0f32;
+     let mut max_relative = 0f32;
+-    // Each publication contributes four parameter roots. Call 64 crosses the cleanup threshold, with eight more groups before ordinary Adam.
++    // Each publication contributes four parameter roots. Call 64 crosses
++    // the cleanup threshold, with eight more groups before ordinary Adam.
+     for i in 0..WARM + CALLS {
+         let group = i % 2;
+         let range = group * width..(group + 1) * width;
+         let first = || gradient.fit(&mut base, &updates[range.clone()]);
+         let second = || rolling.advance(&mut live, group, &rates[range.clone()]);
+-        // ABBA balances order for each group. Each timed call includes publication of independently owned state and its one loss barrier.
++        // ABBA balances order for each group. Each timed call includes
++        // publication of independently owned state and its one loss barrier.
+         let ((a, reference), (b, actual)) = if matches!(i % 4, 0 | 3) {
+             (timed(first)?, timed(second)?)
+         } else {
+@@ -175,7 +145,6 @@
+             assert_eq!((x.step, x.synced), (y.step, y.synced));
+             let diff = (x.loss - y.loss).abs();
+             assert!(diff.is_finite());
+-            losses.push([y.loss, x.loss]);
+             max_loss = max_loss.max(diff);
+             max_relative = max_relative.max(diff / (1. + y.loss.abs()));
+         }
+@@ -184,19 +153,13 @@
+         }
+     }
+     assert_eq!(live.updates(), (2 + (WARM + CALLS) * width) as u64);
+-    let final_online = snapshot(base.model(), live.model())?;
+-    let final_target = snapshot(base.target(), live.target())?;
+-    let online = gap(&final_online);
+-    let target = gap(&final_target);
++    let online = gap(live.model(), base.model())?;
++    let target = gap(live.target(), base.target())?;
+     let x = live.update_prepared(&inputs[0])?;
+     let y = base.update_prepared(&inputs[0])?;
+     assert_eq!((x.step, x.synced), (y.step, y.synced));
+-    losses.push([y.loss, x.loss]);
+-    assert_eq!(losses.len() as u64, x.step);
+-    let after_online = snapshot(base.model(), live.model())?;
+-    let after_target = snapshot(base.target(), live.target())?;
+-    let next_online = gap(&after_online);
+-    let next_target = gap(&after_target);
++    let next_online = gap(live.model(), base.model())?;
++    let next_target = gap(live.target(), base.target())?;
+     let next_loss = (x.loss - y.loss).abs();
+     let close = max_relative <= 2e-5
+         && next_loss <= 2e-5 * (1. + y.loss.abs())
+@@ -209,26 +172,6 @@
+         "next_online":next_online,"next_target":next_target,"next_loss":next_loss,"close":close,
+     });
+     println!("MCTS_LIVE_GROUP {report}");
+-
+-    // Emit every f32 value after both measurements. All pairs use the original [gradient, live] order. The last loss is ordinary Adam.
+-    let features = stream.states.iter().map(|s| &s.state).collect::<Vec<_>>();
+-    let legal = stream.states.iter().map(|s| &s.actions).collect::<Vec<_>>();
+-    let values = serde_json::json!({
+-        "task": name, "seed": seed, "method": format!("{rule:?}").to_lowercase(),
+-        "width": width, "batch": batch, "hidden": hidden, "sync": sync,
+-        "prefix": 2, "warmup_groups": WARM, "timed_groups": CALLS, "next_step": x.step,
+-        "gamma": cfg.gamma, "learning_rate": cfg.learning_rate, "rates": rates,
+-        "features": features, "legal": legal, "samples": stream.samples,
+-        "initial": weights.data, "losses": losses,
+-        "prefix_online": prefix_online, "prefix_target": prefix_target,
+-        "online": final_online, "target": final_target,
+-        "next_online": after_online, "next_target": after_target,
+-    });
+-    if let Some(path) = std::env::var_os("MCTS_LIVE_VALUES_PATH") {
+-        std::fs::write(path, serde_json::to_vec(&values)?)?;
+-    } else {
+-        println!("MCTS_LIVE_VALUES {values}");
+-    }
+     assert!(
+         close,
+         "trajectory drift, inspect numerical evidence before comparing speed"

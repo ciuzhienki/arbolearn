@@ -1,0 +1,180 @@
+diff --git a/crates/burn/examples/distill.rs b/crates/burn/examples/distill.rs
+index 0890069..6d45342 100644
+--- a/crates/burn/examples/distill.rs
++++ b/crates/burn/examples/distill.rs
+@@ -1,6 +1,6 @@
+ //! Distill a model-based teacher into a small policy and value network.
+ //! Eight environments play slippery FrozenLake. Pass `--local` to keep all of them in this process. The teacher searches, then we train and evaluate the network alone and with the known transition rules.
+-use arbolearn::rl::{Decision, Discrete, RunnerPool, collect_batch, evaluate};
++use arbolearn::rl::{Decision, Discrete, PerLane, RunnerPool, collect_batch, evaluate};
+ use arbolearn::rng::Rng;
+ use arbolearn::root::Selection;
+ use arbolearn_burn::{
+@@ -12,7 +12,7 @@ use arbolearn_envs::{
+     FrozenLake, Task, make,
+     remote::{Remote, serve},
+ };
+-use std::collections::BTreeMap;
++use std::collections::BTreeSet;
+ use std::process::Command;
+ use std::time::Duration;
+ 
+@@ -127,22 +127,6 @@ fn main() -> Result<()> {
+         max_depth: Some(1),
+         ..Default::default()
+     };
+-    let mut lanes = Vec::new();
+-    if local {
+-        let mut runners = SEEDS
+-            .map(|seed| FrozenLake::default().runner(seed))
+-            .collect::<Vec<_>>();
+-        collect_batch(
+-            &mut runners,
+-            &mut teacher.planner(config),
+-            STEPS,
+-            &mut lanes,
+-        )?;
+-    } else {
+-        let mut pool = RunnerPool::new(workers(&std::env::current_exe()?)?)?;
+-        pool.collect(&mut teacher.planner(config), STEPS, &mut lanes)?;
+-    }
+-
+     let features = (0..model.states())
+         .map(|i| {
+             (0..model.states())
+@@ -150,19 +134,6 @@ fn main() -> Result<()> {
+                 .collect::<Vec<_>>()
+         })
+         .collect::<Vec<_>>();
+-    // One deterministic target per observed state avoids over-weighting the start.
+-    let mut examples = BTreeMap::new();
+-    for row in lanes.iter().flatten() {
+-        let state = row.observation.state;
+-        examples.entry(state).or_insert(Target {
+-            position: Position {
+-                features: features.get(state).ok_or("missing features")?,
+-                legal: &row.observation.actions,
+-            },
+-            policy: &row.info.improved,
+-            value: &row.info.policy_value,
+-        });
+-    }
+     let mut positions = Vec::new();
+     let mut roots = Vec::new();
+     for (state, x) in features.iter().enumerate() {
+@@ -173,46 +144,73 @@ fn main() -> Result<()> {
+         }
+     }
+ 
+-    let missing = roots
++    // The teacher always executes the recommendation for the full legal list.
++    // For noisy or changing decisions use teacher.planner(config) and keep
++    // each row's info instead of reusing a label.
++    if config.gumbel_scale != 0. {
++        return Err("reusing labels requires deterministic search".into());
++    }
++    let labels = teacher.search(&roots, config)?;
++    let mut actions = vec![None; model.states()];
++    for (root, label) in roots.iter().zip(&labels) {
++        *actions.get_mut(root.state).ok_or("missing decision")? = label.action;
++    }
++    let choose = |obs: &View, _: &mut Rng| {
++        if model.legal(obs.state) != Some(obs.actions.as_slice()) {
++            return Err("teacher needs the full legal action list");
++        }
++        actions
++            .get(obs.state)
++            .copied()
++            .flatten()
++            .map(Decision::new)
++            .ok_or("missing teacher action")
++    };
++    let mut policy = PerLane::new(|_| choose);
++    let mut lanes = Vec::new();
++    if local {
++        let mut runners = SEEDS
++            .map(|seed| FrozenLake::default().runner(seed))
++            .collect::<Vec<_>>();
++        collect_batch(&mut runners, &mut policy, STEPS, &mut lanes)?;
++    } else {
++        let mut pool = RunnerPool::new(workers(&std::env::current_exe()?)?)?;
++        pool.collect(&mut policy, STEPS, &mut lanes)?;
++    }
++
++    // Collection measures coverage. Only the first audit fit uses that subset.
++    // Train once per state to avoid favoring the start. The final fit includes
++    // every live state because search can ask the student about any successor.
++    let seen: BTreeSet<_> = lanes
+         .iter()
+-        .filter(|r| !examples.contains_key(&r.state))
+-        .cloned()
++        .flatten()
++        .map(|row| row.observation.state)
++        .collect();
++    let examples = positions
++        .iter()
++        .zip(&labels)
++        .map(|(&position, label)| Target {
++            position,
++            policy: &label.improved,
++            value: &label.policy_value,
++        })
+         .collect::<Vec<_>>();
+     let device = default_device();
+     if inspect {
+-        let observed = fit(
+-            &model,
+-            &device,
+-            &examples.values().collect::<Vec<_>>(),
+-            &roots,
+-            &positions,
+-        )?;
+-        let gaps = missing.iter().map(|r| r.state).collect::<Vec<_>>();
++        let mut observed = Vec::new();
++        let mut gaps = Vec::new();
++        for (root, example) in roots.iter().zip(&examples) {
++            if seen.contains(&root.state) {
++                observed.push(example);
++            } else {
++                gaps.push(root.state);
++            }
++        }
++        let observed = fit(&model, &device, &observed, &roots, &positions)?;
+         println!("Observed states, missing {gaps:?}");
+         audit::compare(&model, &reference, &roots, &observed, config)?;
+     }
+-    // The teacher knows all transitions on this small map. Ask for any remaining labels before querying the student at simulated successors.
+-    let additional = if missing.is_empty() {
+-        Vec::new()
+-    } else {
+-        teacher.search(&missing, config)?
+-    };
+-    for (root, target) in missing.iter().zip(&additional) {
+-        let s = root.state;
+-        examples.insert(
+-            s,
+-            Target {
+-                position: Position {
+-                    features: features.get(s).ok_or("missing features")?,
+-                    legal: model.legal(s).ok_or("missing state")?,
+-                },
+-                policy: &target.improved,
+-                value: &target.policy_value,
+-            },
+-        );
+-    }
+-
+-    let targets = examples.values().collect::<Vec<_>>();
++    let targets = examples.iter().collect::<Vec<_>>();
+     let fitted = fit(&model, &device, &targets, &roots, &positions)?;
+     let direct = fitted.direct();
+     let Fit {
+@@ -234,7 +232,7 @@ fn main() -> Result<()> {
+     println!(
+         "{} decisions, additional labels {}, distinct targets {}, loss {initial:.4} to {loss:.4}",
+         lanes.iter().map(Vec::len).sum::<usize>(),
+-        additional.len(),
++        targets.len() - seen.len(),
+         targets.len()
+     );
+     println!(

@@ -1,0 +1,25 @@
+--- a/src/memory_management/memory_pool/sliced_pool.rs
++++ b/src/memory_management/memory_pool/sliced_pool.rs
+@@ -78,6 +78,22 @@
+ 
+     /// A structured snapshot of the pool: shape, usage, high-water marks.
+     pub(crate) fn report(&self) -> MemoryPoolReport {
++        // Scratch-only attribution. Print no addresses or contents.
++        #[cfg(feature = "std")]
++        if !self.near_page_size && std::env::var_os("CUBECL_TRACE_GUARDS").is_some() {
++            let guarded = self.pages().filter(|page| page.is_guarded()).count();
++            let usage = self.get_memory_usage();
++            std::eprintln!(
++                "sliced_pool={} page_size={} pages={} guarded={} live={} padding={} allocations={}",
++                self.location_base.pool,
++                self.page_size,
++                self.pages.len(),
++                guarded,
++                usage.bytes_in_use,
++                usage.bytes_padding,
++                usage.number_allocs
++            );
++        }
+         MemoryPoolReport {
+             kind: MemoryPoolKind::Sliced {
+                 page_size: self.page_size,

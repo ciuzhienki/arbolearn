@@ -1,0 +1,4 @@
+85b949c0a3f14373b7b8a63b73ba976b85ce61559a6ac8d79d68b0f09ba15bbf  crates/burn/examples/average.rs
+e740460f527690ea0560fdb8ea70578f3f5c13208c9dbbd3f76cb2bd546aa00f  crates/burn/examples/average/tests.rs
+3d3f02a6a97d578c40afa4fa40cf6a10282c8d21b59a222756b88b7667da952c  crates/burn/src/_inference/policy.rs
+950652d0513a08855c56b4cd597c16da95bb90cc4a2806b0eb19f371575e4029  crates/burn/src/dqn/_tests/_custom.rs

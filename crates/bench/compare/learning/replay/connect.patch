@@ -1,0 +1,121 @@
+--- a/burn/examples/braking/offline/budget.rs
++++ b/burn/examples/braking/offline/budget.rs
+@@ -430,3 +430,7 @@
+     }
+     Ok(())
+ }
++
++#[cfg(test)]
++#[path = "../../../../bench/compare/learning/replay/reachability.rs"]
++pub(crate) mod reachability;
+--- a/burn/examples/braking/offline.rs
++++ b/burn/examples/braking/offline.rs
+@@ -16,7 +16,7 @@
+ use arbolearn::root::{Rule, TrainingTargets};
+ use arbolearn::search::Noise;
+ #[path = "offline/budget.rs"]
+-mod budget;
++pub(super) mod budget;
+ #[path = "offline/planning.rs"]
+ mod planning;
+ #[path = "offline/priority.rs"]
+@@ -54,7 +54,7 @@
+ }
+
+ // Each simulator sees the rounded observations available to the learner.
+-fn motion(
++pub(super) fn motion(
+     &[position, velocity]: &[f32; 2],
+     action: usize,
+ ) -> std::result::Result<Step<View>, &'static str> {
+--- a/burn/examples/braking.rs
++++ b/burn/examples/braking.rs
+@@ -211,3 +211,57 @@
+     }
+     Ok(())
+ }
++
++#[cfg(test)]
++#[path = "../../bench/compare/learning/replay/quality.rs"]
++mod quality;
++
++#[test]
++fn quality_brake() -> Result<()> {
++    quality::run::<Cart, 2>(quality::Task {
++        name: "braking",
++        actions: 3,
++        limit: LIMIT,
++        gamma: 0.95,
++        success: |cart, ep| ep.end == End::Terminated && cart.stopped(),
++        inspect: offline::budget::reachability::late_diagnosis,
++        motion: offline::motion,
++        review: None,
++        boundary: None,
++    })
++}
++
++#[cfg(test)]
++#[path = "../../bench/compare/learning/replay/feedback.rs"]
++mod feedback;
++
++#[test]
++fn quality_cartpole() -> Result<()> {
++    use arbolearn_envs::CartPole;
++    quality::run::<CartPole, 4>(quality::Task {
++        name: "cartpole",
++        actions: 2,
++        limit: CartPole::LIMIT,
++        gamma: 0.95,
++        success: |_, ep| ep.end == End::Truncated && ep.steps == CartPole::LIMIT,
++        inspect: |_| Ok(serde_json::Value::Null),
++        motion: feedback::motion,
++        review: Some(feedback::review),
++        boundary: Some(|ep, obs| {
++            if ep.end == End::Truncated {
++                return 0;
++            }
++            let [x, _, angle, _] = obs.state.map(f32::abs);
++            let limit = 12.0_f64.to_radians() as f32;
++            if x == 2.4 || angle == limit {
++                return 4;
++            }
++            match (x > 2.4, angle > limit) {
++                (true, false) => 1,
++                (false, true) => 2,
++                (true, true) => 3,
++                (false, false) => 4,
++            }
++        }),
++    })
++}
+--- a/burn/examples/dispatch.rs
++++ b/burn/examples/dispatch.rs
+@@ -211,3 +211,28 @@
+     }
+     Ok(())
+ }
++
++#[cfg(test)]
++#[path = "../../bench/compare/learning/replay/quality.rs"]
++mod quality;
++
++#[test]
++fn quality_dispatch() -> Result<()> {
++    quality::run::<Queue, JOBS>(quality::Task {
++        name: "dispatch",
++        actions: JOBS,
++        limit: JOBS,
++        gamma: 1.,
++        success: |queue, ep| -ep.reward == queue.optimum(),
++        inspect: |_| Ok(serde_json::Value::Null),
++        motion: |state, a| {
++            Queue {
++                durations: *state,
++                ..Default::default()
++            }
++            .serve(a)
++        },
++        review: None,
++        boundary: None,
++    })
++}

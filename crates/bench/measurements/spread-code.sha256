@@ -1,0 +1,10 @@
+77a747c41682feb7cdc452b9dd3759673c7b7ce76101e5b00a84f77a37b81e52  crates/device/src/cuda.rs
+a0adc7572d1c2231ecf25ce9a177e64db4a481d50697088b778ee6869fff2c9b  crates/device/src/cuda/targets/search.rs
+3f04ec2514abfe87b0b53e02d43a01850a8b10bd8e626864d789f96f97ef1c06  crates/device/src/cuda/targets/search/project.rs
+9f68c4ec187b1d2f8648319c17a24042c5c61e3ddd8b8b9dcfd876344a0cd8eb  crates/device/src/cuda/targets/search/ranked.rs
+70604daa9286a73e83d7a11401f11b0b878bbdd40f7389ac70cffa0ac03c3ec4  crates/device/src/cuda/targets/search/snapshot.rs
+6a294dc75b3dc7e6a362c4da77b692e394db2499a0c27356d67b8a5bf5406439  crates/device/src/kernel.rs
+c3e18ed25b4d00f46cb9fc730914f98c19dabf9406834402bb286de8405680c5  crates/device/src/kernel/revalue.rs
+b7839b1f426ca2e32586f3c603fc355e468175124da4d982db835a8450c4a911  crates/device/src/kernel/revalue/pass.rs
+7afb59ddb48710ab5b2aeaa8ef6f3a06cd006352f2c43668ede467cb2ae7aab0  crates/device/src/kernel/rows.rs
+0173196e1e1cda0129263f9f10955805a128d99e2b6adcf4b4422fef3b6d853c  crates/device/src/kernel/steps.rs

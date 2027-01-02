@@ -1,0 +1,27 @@
+--- a/src/kernel/matmul/tune/base.rs
++++ b/src/kernel/matmul/tune/base.rs
+@@ -119,11 +119,15 @@
+ 
+-        let unit = TuneGroup::<MatmulAutotuneKey>::new("unit", |key| {
+-            if !matches!(key.analysis.kind, MatmulKind::General)
+-                || matches!(key.analysis.scale_global, MatmulGlobalScale::Small)
+-            {
+-                PRIORITY_HIGH
+-            } else {
+-                PRIORITY_MEDIUM
+-            }
+-        });
++        let unit = TuneGroup::<MatmulAutotuneKey>::ordered(
++            "unit",
++            |key| {
++                if !matches!(key.analysis.kind, MatmulKind::General)
++                    || matches!(key.analysis.scale_global, MatmulGlobalScale::Small)
++                {
++                    PRIORITY_HIGH
++                } else {
++                    PRIORITY_MEDIUM
++                }
++            },
++            Default::default(),
++        );
+ 

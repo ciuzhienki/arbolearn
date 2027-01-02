@@ -1,0 +1,34 @@
+--- a/src/server/handle.rs
++++ b/src/server/handle.rs
+@@ -83,8 +83,13 @@
+         }
+     }
+     /// Checks whether the handle can be mutated in-place without affecting other computation.
++    ///
++    /// An in-place operation returns the original handle. A later consumer
++    /// waits on that handle's allocation stream, so the operation must run
++    /// on the same stream. Call this on the thread issuing the operation.
++    #[inline]
+     pub fn can_mut(&self) -> bool {
+-        self.memory.can_mut()
++        self.memory.can_mut() && self.stream == StreamId::current()
+     }
+
+     /// Returns the [`BufferBinding`] corresponding to the current handle.
+@@ -249,3 +254,16 @@
+         self.size
+     }
+ }
++
++#[cfg(test)]
++#[test]
++fn unique_handles_only_permit_in_place_writes_on_their_own_stream() {
++    let owner = StreamId::allocate();
++    let writer = StreamId::allocate();
++    let service = ServiceId::of::<()>(cubecl_common::device::DeviceId::new(0, 0));
++    let handle = Handle::new(service, owner, 4);
++    assert!(owner.executes(|| handle.can_mut()));
++    // A no-std runtime may have just one logical stream.
++    assert_eq!(writer.executes(|| handle.can_mut()), owner == writer);
++    assert!(owner.executes(|| handle.can_mut()));
++}

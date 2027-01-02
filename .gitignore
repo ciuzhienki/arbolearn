@@ -1,0 +1,51 @@
+# region TEMPLATE MANAGED
+# Only what the scripts of the project generate, local tool overrides, private project notes, and secrets. The files of the system, an IDE, or a tool for large language models, such as .claude/, go in .git/info/exclude.
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets/
+
+mise.local.toml
+mise.*.local.toml
+/.rumdl_cache/
+/.agent-memory/
+
+/archives/lab/
+/build/
+/checkpoints/
+/dist/
+/logs/
+/.cargo/config.toml
+/target/
+*.snap.new
+*.pending-snap
+*.profraw
+*.profdata
+# endregion
+
+/crates/burn/target/
+/.burn-probe.*/
+/crates/device/target/
+/crates/device/python/target/
+/crates/device/python/.venv/
+/crates/bench/compare/snapshot/
+/crates/bench/compare/target/
+/crates/bench/go/target/
+/crates/bench/compare/.venv/
+/crates/bench/compare/out/
+
+# Python bytecode
+__pycache__/
+
+# Keep dependency resolution reproducible for the Rust library, bindings and comparisons.
+!/Cargo.lock
+!/crates/bench/compare/Cargo.lock
+!/crates/bench/go/Cargo.lock
+!/crates/burn/Cargo.lock
+!/crates/device/Cargo.lock
+!/crates/device/python/Cargo.lock
+
+# Local experiment material, kept outside target/ so that `cargo clean` cannot remove it.
+/archives/lab/

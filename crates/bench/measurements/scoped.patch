@@ -1,0 +1,104 @@
+--- a/crates/device/src/planner/decisions.rs
++++ b/crates/device/src/planner/decisions.rs
+@@ -14,7 +14,7 @@
+     fn append_prior(&self, root: &Root, dst: &mut Vec<f64>);
+     fn actor(&self, state: usize) -> Option<usize>;
+     fn accepts(&self, state: usize, slots: &[usize]) -> bool;
+-    fn needs_mask(&self, state: usize, count: usize, budget: u32) -> bool;
++    fn needs_mask(&self, state: usize, count: usize, config: &Config) -> bool;
+ }
+ 
+ impl<F: Precision> Topology for PackedTable<F> {
+@@ -40,11 +40,20 @@
+         }
+         Some(*self.index.get(start)? as usize)
+     }
+-    fn needs_mask(&self, state: usize, count: usize, budget: u32) -> bool {
+-        // Removing the last mask can combine repeated roots on the CPU. Keep
+-        // the original layout when a full block might exceed the index limit.
+-        // A dense tree needs at most one node per visit plus its root. Split
+-        // layouts independently check their sizes before replacing it.
++    fn needs_mask(&self, state: usize, count: usize, config: &Config) -> bool {
++        // Dropping the last mask can put distinct roots in one CPU block.
++        // Preserve the layout for hidden states and unequal capacities.
++        // Singletons can skip search. A depth limit can make storage depend
++        // on the number of candidates even with equal visit budgets.
++        let budget = config.budget;
++        if self.state_bytes != 0
++            || count == 1
++            || config.max_depth.is_some_and(|depth| depth < budget)
++        {
++            return true;
++        }
++        // Every remaining row reserves its root and one node per visit.
++        // Preserve the index checks even when the new batch is smaller.
+         let rows = crate::plan::CPU_ROWS.max(crate::kernel::model::batch::BLOCK);
+         let nodes = rows.saturating_mul((budget as usize).saturating_add(1));
+         let fields = self.actions + 6.max(1 + 4 * self.players);
+@@ -144,7 +153,7 @@
+         // slot (including zero priors), the table supplies the exact mask.
+         let width = table.actions();
+         let count = observation.actions.len();
+-        if count < width && table.needs_mask(state, count, self.config.budget) {
++        if count < width && table.needs_mask(state, count, &self.config) {
+             let mut blocked = vec![true; width];
+             for &a in &observation.actions {
+                 *blocked.get_mut(a).ok_or(Error::Root { row })? = false;
+@@ -316,7 +325,6 @@
+         for gumbel_scale in [0., f64::EPSILON, 0.875] {
+             let config = Config {
+                 budget: 37,
+-                max_depth: Some(3),
+                 gumbel_scale,
+                 ..Config::default()
+             };
+@@ -427,13 +435,13 @@
+             prior: 1.,
+         })
+     };
+-    let table = Table::new(&[State {
++    let state = |right| State {
+         player: 0,
+         chance: false,
+         value: vec![0.],
+-        actions: vec![edge(), None, edge()],
+-    }])
+-    .unwrap();
++        actions: vec![edge(), None, right],
++    };
++    let mut table = Table::new(&[state(edge()), state(None)]).unwrap();
+     let options = Decisions {
+         config: Config {
+             budget: 150_000_000,
+@@ -461,6 +469,31 @@
+             .exclude
+             .is_empty()
+     );
++    // A single exclusion keeps the whole batch out of compaction.
++    let single = Discrete::new(1, vec![0]);
++    let rng = Rng::new(0);
++    let one = small.root(&table, 1, 1, &single, &rng).unwrap();
++    assert_eq!(one.exclude, [1, 2]);
++    let shallow = Decisions {
++        config: Config {
++            max_depth: Some(1),
++            budget: 2,
++            ..small.config
++        },
++        ..small
++    };
++    assert_eq!(shallow.root(&table, 0, 0, &obs, &rng).unwrap().exclude, [1]);
++    // Eight active rows of 65,536 parents each would exceed the hidden
++    // state index range at this width. Only build roots here.
++    table.state_bytes = 4096 * size_of::<f64>();
++    let hidden = Decisions {
++        config: Config {
++            budget: 65_535,
++            ..small.config
++        },
++        ..small
++    };
++    assert_eq!(hidden.root(&table, 0, 0, &obs, &rng).unwrap().exclude, [1]);
+     for slots in [vec![0, 0], vec![1], vec![3], vec![]] {
+         let invalid = Discrete::new(0, slots);
+         assert!(matches!(

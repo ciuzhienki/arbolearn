@@ -1,0 +1,432 @@
+--- /dev/null
++++ b/examples/halving_k.rs
+@@ -0,0 +1,220 @@
++//! Fixed-work depth selection on the same tasks and forecasts as budget/plan.rs.
++//! Each method sees only the trials and depth scores it requests.
++
++#[allow(dead_code)]
++#[path = "budget/audit.rs"]
++mod audit;
++#[allow(dead_code)]
++#[path = "budget/tasks.rs"]
++mod tasks;
++
++use audit::Intervention;
++use arbolearn::{
++    root::{Branch, masked_argmax},
++    sampled::{HalvingBudget, HalvingRoot},
++};
++use std::num::NonZeroU32;
++use tasks::{Task, Trial};
++
++type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
++const CAP: u32 = 128;
++const READS: [u32; 5] = [8, 16, 32, 64, CAP];
++const TASKS: [Task; 3] = [Task::Lake, Task::Cliff, Task::Contracts];
++const WIDTH: usize = 1 + CAP.ilog2() as usize;
++const HELD: usize = 64;
++
++fn winner(values: &[f64]) -> Result<(usize, f64)> {
++    Ok(masked_argmax(values, None, None)?)
++}
++
++#[derive(Clone, Copy)]
++struct Observation {
++    verifier: f64,
++    truth: f64,
++    calls: usize,
++}
++
++struct Case {
++    trial: Trial,
++    readings: [Option<Observation>; WIDTH],
++}
++
++// Cases are shared by draw number, independent of the phase boundaries.
++// Reuse identical computations, but charge calls to each method in full.
++struct Panel {
++    task: Task,
++    first: u64,
++    trust: f64,
++    cases: Vec<Case>,
++}
++
++impl Panel {
++    fn new(task: Task, first: u64, trust: f64) -> Self {
++        Self {
++            task,
++            first,
++            trust,
++            cases: Vec::new(),
++        }
++    }
++
++    fn read(&mut self, i: usize, slot: usize) -> Result<Observation> {
++        if i >= 256 {
++            return Err("case number would enter another seed range".into());
++        }
++        while self.cases.len() <= i {
++            self.cases.push(Case {
++                trial: self.task.trial(self.first + self.cases.len() as u64)?,
++                readings: [None; WIDTH],
++            });
++        }
++        let case = self.cases.get_mut(i).ok_or("missing case")?;
++        let reading = case.readings.get_mut(slot).ok_or("invalid depth")?;
++        if let Some(known) = *reading {
++            return Ok(known);
++        }
++        let mut run = case.trial.start(
++            self.trust,
++            CAP,
++            Intervention {
++                depth: NonZeroU32::new(1 << slot),
++                ..Default::default()
++            },
++        )?;
++        run.advance(CAP)?;
++        let action = run.action()?;
++        let result = Observation {
++            verifier: *case
++                .trial
++                .verifier
++                .get(action)
++                .ok_or("missing verification")?,
++            truth: *case.trial.truth.get(action).ok_or("missing oracle")?,
++            calls: run.evaluations(),
++        };
++        *reading = Some(result);
++        Ok(result)
++    }
++}
++
++struct Selection {
++    slot: usize,
++    calls: usize,
++    solo: usize,
++    visits: usize,
++    estimate: f64,
++    prefix: f64,
++}
++
++fn select(panel: &mut Panel, seed: u64, budget: HalvingBudget) -> Result<Selection> {
++    let mut root = HalvingRoot::new((0..WIDTH).collect(), seed, budget)?;
++    let mut scores: [Vec<f64>; WIDTH] = std::array::from_fn(|_| Vec::new());
++    let mut calls = 0;
++    let mut solo = 0;
++    while root.next_request().is_some() {
++        let phase = root.requests().collect::<Vec<_>>();
++        // Only count uncontested rounds. A partial last round can also
++        // issue just one request when more than one slot is still alive.
++        let uncontested = phase.len() == 1 && budget.finalists == 1;
++        for request in phase {
++            let row = scores.get_mut(request.slot).ok_or("missing slot")?;
++            let begin = row.len();
++            if request.first as usize != begin {
++                return Err("unpaired draw numbers".into());
++            }
++            for i in begin..begin + request.episodes {
++                let obs = panel.read(i, request.slot)?;
++                row.push(obs.verifier);
++                calls += obs.calls;
++            }
++            if uncontested {
++                solo += request.episodes;
++            }
++            root.submit(request, row.get(begin..).ok_or("empty reply")?)?;
++        }
++    }
++    let result = root.finish().ok_or("unfinished search")?;
++    let choices = result.paired_estimates()?;
++    let best = choices
++        .policy
++        .get(choices.best_mean_slot().ok_or("empty outcome")?)
++        .ok_or("missing winner")?;
++    if solo > 0 && choices.policy.len() != 1 {
++        return Err("partial round counted as uncontested".into());
++    }
++    let row = scores.get(best.action).ok_or("missing winner scores")?;
++    let visits = row.len();
++    let before = visits.checked_sub(solo).ok_or("invalid prefix")?;
++    let prefix = Branch::from_returns((), row.get(..before).ok_or("missing prefix")?)?.value;
++    let estimate = Branch::from_returns((), row)?.value;
++    if estimate != best.mean
++        || scores.iter().map(Vec::len).sum::<usize>() != budget.episodes as usize
++    {
++        return Err("expected complete rounds and exact empirical means".into());
++    }
++    Ok(Selection {
++        slot: best.action,
++        calls,
++        solo,
++        visits,
++        estimate,
++        prefix,
++    })
++}
++
++fn experiment(task: Task, trust: f64, fit: u64) -> Result<()> {
++    let first = fit.checked_mul(512).ok_or("overflowing fit seed")?;
++    let mut screen = Panel::new(task, first, trust);
++    let mut held = Panel::new(task, first + 256, trust);
++    for episodes in [64, 256] {
++        for finalists in [1, 2, WIDTH as u32] {
++            let budget = HalvingBudget {
++                episodes,
++                initial_rounds: 1,
++                finalists,
++            };
++            let choice = select(&mut screen, fit, budget)?;
++            let mut check = Vec::new();
++            let mut exact = Vec::new();
++            let mut test_calls = 0;
++            for i in 0..HELD {
++                let obs = held.read(i, choice.slot)?;
++                check.push(obs.verifier);
++                exact.push(obs.truth);
++                test_calls += obs.calls;
++            }
++            let value = Branch::from_returns((), &exact)?.value;
++            let label = Branch::from_returns((), &check)?.value;
++            println!(
++                "{task:?},{fit},{episodes},{finalists},{},{},{},{},{test_calls},{},{},{label},{value}",
++                1_u32 << choice.slot,
++                choice.visits,
++                choice.solo,
++                choice.calls,
++                choice.prefix,
++                choice.estimate
++            );
++        }
++    }
++    Ok(())
++}
++
++fn main() -> Result<()> {
++    let mut args = std::env::args().skip(1);
++    let start: u64 = args.next().ok_or("first fit seed required")?.parse()?;
++    let count: u64 = args.next().ok_or("number of fits required")?.parse()?;
++    if args.next().is_some() || count == 0 || start == 0 {
++        return Err("usage: halving_k FIRST_FIT COUNT".into());
++    }
++    let end = start.checked_add(count).ok_or("fit range overflow")?;
++    println!(
++        "task,fit,episodes,finalists,depth,visits,solo,calls,test_calls,prefix,estimate,held_verifier,truth"
++    );
++    for task in TASKS {
++        let trust = task.trust(510000..510064)?;
++        for fit in start..end {
++            experiment(task, trust, fit)?;
++        }
++    }
++    Ok(())
++}
+--- a/examples/budget/plan.rs
++++ b/examples/budget/plan.rs
+@@ -43,27 +43,47 @@
+ // A sampled MCTS root chooses a depth for a discrete MCTS controller.
+ // Each draw is a whole validation problem, shared by the surviving depths.
+ fn select_depth(task: Task, trust: f64, gaps: bool) -> Result<(NonZeroU32, usize)> {
++    let (depth, calls, _) = measured_depth(
++        task,
++        trust,
++        gaps,
++        256,
++        (511000, 511000),
++        true,
++        &mut Vec::new(),
++    )?;
++    Ok((depth, calls))
++}
++
++fn measured_depth(
++    task: Task,
++    trust: f64,
++    gaps: bool,
++    episodes: u32,
++    (seed, first_seed): (u64, u64),
++    stop: bool,
++    problems: &mut Vec<Trial>,
++) -> Result<(NonZeroU32, usize, u32)> {
+     let limits = (0..=CAP.ilog2())
+         .filter_map(|e| NonZeroU32::new(1 << e))
+         .collect();
+     let budget = HalvingBudget {
+-        episodes: 256,
++        episodes,
+         initial_rounds: 1,
+         finalists: 1,
+     };
+-    let mut root = HalvingRoot::new(limits, 511000, budget)?;
+-    let mut problems = Vec::new();
++    let mut root = HalvingRoot::new(limits, seed, budget)?;
+     let mut calls = 0;
+     while let Some(request) = root.next_request() {
+         let &depth = root.actions().get(request.slot).ok_or("unknown limit")?;
+         // We only use the selected depth. Each trial has its own seed.
+-        if root.sole_survivor_slot() == Some(request.slot) {
+-            return Ok((depth, calls));
++        if stop && root.sole_survivor_slot() == Some(request.slot) {
++            return Ok((depth, calls, root.completed()));
+         }
+         let first = request.first as usize;
+         let returns = (first..first + request.episodes).map(|i| -> Result<_> {
+             if i == problems.len() {
+-                problems.push(task.trial(511000 + i as u64)?);
++                problems.push(task.trial(first_seed + i as u64)?);
+             }
+             let t = problems.get(i).ok_or("skipped validation root")?;
+             let mut run = t.start(
+@@ -84,6 +104,7 @@
+         });
+         root.try_submit(request, returns)?;
+     }
++    let work = root.completed();
+     let result = root.finish().ok_or("incomplete selection")?;
+     let best = result.best_paired_slot()?;
+     Ok((
+@@ -94,7 +115,53 @@
+             .ok_or("invalid depth")?
+             .action,
+         calls,
++        work,
+     ))
++}
++
++#[test]
++#[ignore = "compare complete searches with early exits on identical trials"]
++fn tail_panel() -> Result<()> {
++    let first = std::env::var("HALVING_FIRST")?.parse::<u64>()?;
++    let count = std::env::var("HALVING_FITS")?.parse::<u64>()?;
++    for task in super::TASKS {
++        let trust = task.trust(510000..510064)?;
++        let fits = first..first.checked_add(count).ok_or("fit range overflow")?;
++        for seed in std::iter::once(511000).chain(fits) {
++            let start = if seed == 511000 {
++                seed
++            } else {
++                seed.checked_mul(512).ok_or("scenario range overflow")?
++            };
++            let mut problems = Vec::new();
++            for episodes in [64, 256] {
++                for gaps in [false, true] {
++                    let mut run = |stop| {
++                        measured_depth(
++                            task,
++                            trust,
++                            gaps,
++                            episodes,
++                            (seed, start),
++                            stop,
++                            &mut problems,
++                        )
++                    };
++                    let (depth, calls, visits) = run(true)?;
++                    let (full, total, budget) = run(false)?;
++                    assert_eq!(depth, full);
++                    assert_eq!(budget, episodes);
++                    assert_eq!(visits, episodes / 4 * 3);
++                    assert!(calls < total);
++                    let kind = if gaps { "gap" } else { "action" };
++                    println!(
++                        "tail,{task:?},{seed},{episodes},{kind},{depth},{visits},{calls},{total}"
++                    );
++                }
++            }
++        }
++    }
++    Ok(())
+ }
+
+ impl Plan {
+--- a/examples/continuous/population/generations.rs
++++ b/examples/continuous/population/generations.rs
+@@ -27,10 +27,18 @@
+ }
+
+ fn train(seed: u64, budget: HalvingBudget, rounds: usize) -> Result<CrossEntropy> {
++    train_with(seed, budget, rounds, Starts::Phase)
++}
++
++fn train_with(
++    seed: u64,
++    budget: HalvingBudget,
++    rounds: usize,
++    starts: Starts,
++) -> Result<CrossEntropy> {
+     let mut optimizer = CrossEntropy::new([0.; 5], 1., POPULATION, seed)?;
+     for _ in 0..rounds {
+-        let evidence =
+-            optimizer.step_halving(budget, |w, request| Starts::Phase.returns(w, request))?;
++        let evidence = optimizer.step_halving(budget, |w, request| starts.returns(w, request))?;
+         let counts = evidence.root().policy.iter().map(|m| m.visits);
+         if counts.sum::<u32>() != budget.episodes {
+             return Err("unmatched rollout budget".into());
+@@ -250,3 +258,67 @@
+     }
+     Ok(())
+ }
++
++#[cfg(test)]
++fn selection_budgets() -> Result<[HalvingBudget; 3]> {
++    let population = u32::try_from(POPULATION.population)?;
++    let elite = u32::try_from(POPULATION.elite)?;
++    Ok(
++        [elite, 2 * elite, population].map(|finalists| HalvingBudget {
++            episodes: population * REPEATS,
++            initial_rounds: 1,
++            finalists,
++        }),
++    )
++}
++
++#[test]
++fn scoring_only_the_six_elites_changes_the_report_after_an_informative_cut() -> Result<()> {
++    let [early, compare, _] = selection_budgets()?;
++    assert_eq!((early.finalists, compare.finalists), (6, 12));
++    let mut original = CrossEntropy::new([0.; 5], 1., POPULATION, 71)?;
++    let mut modified = original.clone();
++    let mut count = 0;
++    let a = original.step_halving(early, |w, r| Starts::Phase.returns(w, r))?;
++    let b = modified.step_halving(early, |w, r| {
++        if r.first == 7 {
++            count += r.episodes;
++            Ok(vec![0.; r.episodes])
++        } else {
++            Starts::Phase.returns(w, r)
++        }
++    })?;
++    assert_eq!(count, 48);
++    assert_eq!(a.ranked_before_final(), Some(true));
++    assert_ne!(a.root(), b.root());
++    assert_eq!(a.slots(), b.slots());
++    assert_eq!(original.state(), modified.state());
++    Ok(())
++}
++
++#[test]
++#[ignore = "paired Pendulum fits at a fixed training budget"]
++fn selection_budget_panel() -> Result<()> {
++    let first: u64 = std::env::var("HALVING_FIRST")?.parse()?;
++    let fits: u64 = std::env::var("HALVING_FITS")?.parse()?;
++    let starts = match std::env::var("HALVING_STARTS") {
++        Ok(arg) if arg == "indexed" => Starts::Indexed,
++        Ok(arg) if arg == "phase" => Starts::Phase,
++        Err(std::env::VarError::NotPresent) => Starts::Phase,
++        _ => return Err("expected HALVING_STARTS=indexed or phase".into()),
++    };
++    println!("halving_starts={starts:?}");
++    let budgets = selection_budgets()?;
++    for seed in first..first.checked_add(fits).ok_or("fit seeds overflow")? {
++        let test = Rng::new(seed ^ 0x8e44_161f_fcaf_8f1c).next_u64();
++        for budget in budgets {
++            let model = train_with(seed, budget, GENERATIONS, starts)?;
++            let reward = score(model.center(), test, HOLDOUT)?.mean_reward();
++            println!(
++                "pendulum,{seed},{},{},{reward}",
++                budget.episodes, budget.finalists
++            );
++        }
++    }
++    Ok(())
++}

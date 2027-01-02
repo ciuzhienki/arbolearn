@@ -1,0 +1,347 @@
+diff --git a/src/rl/mdp/_lookahead.rs b/src/rl/mdp/_lookahead.rs
+--- a/src/rl/mdp/_lookahead.rs
++++ b/src/rl/mdp/_lookahead.rs
+@@ -7,6 +7,7 @@
+ mod _components;
+ mod _plan;
+ mod _priority;
++mod _rivals;
+ pub use _components::TopologicalIteration;
+ pub use _priority::PrioritizedIteration;
+ #[cfg(test)]
+@@ -274,6 +275,8 @@
+     }
+ 
+     /// Synchronous maximizing updates from zero. Ties use the lower index. Check [`Solution::residual`] for convergence, particularly at a discount of one.
++    ///
++    /// On repeated updates, a bound on the change in a rival score can save work while preserving the full sweep's values and choices. This can use one extra `usize` and one `f64` per state. A close contest still evaluates the entire row.
+     ///
+     /// # Errors
+     ///
+@@ -454,9 +457,26 @@
+         let mut values = vec![0.; self.model.states()];
+         let mut next = values.clone();
+         let mut sweeps = 0;
++        let mut rivals = None;
+         loop {
+-            let residual = self.apply(&values, gamma, &mut next)?;
++            // Only `value_iteration` records winning actions. Wait for one accepted update, then require room for a complete scan and at least one later check.
++            if sweeps == 1 && limit > 2 && gamma > 0. && !self.choices.is_empty() {
++                rivals = _rivals::Rivals::new(self.model, &values);
++            }
++            let residual = if let Some(cache) = &mut rivals {
++                cache.apply(self.model, &mut self.choices, &values, gamma, &mut next)?
++            } else {
++                self.apply(&values, gamma, &mut next)?
++            };
+             if sweeps == limit || residual <= tolerance {
++                if rivals.is_some() {
++                    // Cached winners are legal positions, including on a restricted model.
++                    for (choice, row) in self.choices.iter_mut().zip(&*self.model.rows) {
++                        if let Some(slot) = choice {
++                            *slot = *row.legal.get(*slot).ok_or(Error::Shape)?;
++                        }
++                    }
++                }
+                 return Ok(Iteration {
+                     policy: self.model.policy(gamma, self.readout.clone(), values),
+                     sweeps,
+diff --git a/src/rl/mdp/_lookahead/_rivals.rs b/src/rl/mdp/_lookahead/_rivals.rs
+new file mode 100644
+--- /dev/null
++++ b/src/rl/mdp/_lookahead/_rivals.rs
+@@ -0,0 +1,175 @@
++//! Bound the change of each action score over a single accepted greedy sweep.
++//!
++//! Recompute every previous maximum. A rival can gain at most the largest discounted change in the continuation, plus rounding error. On a strict win, carry its ceiling forward for the next test. Otherwise complete the row. This also works at a discount of one.
++
++use super::{Error, Mdp, Row};
++
++// Keep all equal winners, including any legal slots between them. The first slot lives in the existing choice buffer.
++#[derive(Clone, Copy)]
++struct Bound {
++    last: usize,
++    outside: f64,
++}
++
++pub(super) struct Rivals {
++    bounds: Vec<Bound>,
++    radius: f64,
++    margin: f64,
++    variable: bool,
++    change: f64,
++}
++
++impl Rivals {
++    pub(super) fn new(model: &Mdp, values: &[f64]) -> Option<Self> {
++        if !model.rows.iter().any(|row| row.legal.len() > 1) {
++            return None;
++        }
++        let mut radius = values.iter().fold(f64::MIN_POSITIVE, |r, x| r.max(x.abs()));
++        let mut variable = false;
++        let mut error = f64::EPSILON;
++        for row in &*model.rows {
++            for &a in &row.legal {
++                let law = row.actions.get(a)?;
++                let mut mass = 0.;
++                for edge in law {
++                    mass += edge.probability;
++                    radius = radius.max(edge.reward.abs());
++                    variable |= edge.discount != 1.;
++                }
++                if law.len() > 1 {
++                    // The probability sum and all its prefixes are near or below one. Each addition loses at most one epsilon.
++                    error = error
++                        .max((mass - 1.).abs())
++                        .max(law.len() as f64 * f64::EPSILON);
++                }
++            }
++        }
++        if error >= 1. / 64. || radius > f64::MAX / 16. {
++            return None;
++        }
++        // For a real reference normalize the stored weights by their exact sum P and use the same rounded discount as the scorer. With b = error, e = EPSILON, and R = radius, the prefix bound gives |P - 1| <= 2b and n*e <= b. Normalizing the sum of returns costs at most 4bR.
++        //
++        // All affine returns and weighted prefixes have magnitude below 4R. Each rounding costs at most 2eR, including gradual underflow. Return errors contribute at most 2eRP < 3eR. Products and additions cost at most 4neR, keeping even the absolute prefix below (2P + 3e + 4ne)R < 3R. Equal returns or exact recovery also fit. Both signs of the exact sum fit separately, so the final overflow rescue is unreachable.
++        //
++        // Comparing consecutive scores costs at most (16b + 6e)R. Round the more generous 32bR outward. If the additional scratch is unavailable, continue the ordinary dense solve.
++        let mut bounds = Vec::new();
++        bounds.try_reserve_exact(model.states()).ok()?;
++        bounds.resize(
++            model.states(),
++            Bound {
++                last: 0,
++                outside: f64::INFINITY,
++            },
++        );
++        Some(Self {
++            bounds,
++            radius,
++            margin: 32. * error,
++            variable,
++            change: f64::INFINITY,
++        })
++    }
++
++    // The solver allocates all four arrays with one entry per state before the first call. Their lengths stay fixed across swaps.
++    #[allow(clippy::indexing_slicing)]
++    pub(super) fn apply(
++        &mut self,
++        model: &Mdp,
++        choices: &mut [Option<usize>],
++        values: &[f64],
++        gamma: f64,
++        next: &mut [f64],
++    ) -> Result<f64, Error> {
++        let mut high = if self.variable { 0. } else { f64::NEG_INFINITY };
++        let mut residual = 0_f64;
++        for (s, row) in model.rows.iter().enumerate() {
++            let q = if row.legal.is_empty() {
++                0.
++            } else {
++                self.bounds[s].best(row, &mut choices[s], gamma, values, self.change)?
++            };
++            next[s] = q;
++            self.radius = self.radius.max(q.abs());
++            let delta = q - values[s];
++            residual = residual.max(delta.abs());
++            high = high.max(delta);
++        }
++        // A fixed discount preserves a signed upper bound, even when every value decreases. Otherwise include zero. Round the displacement, affine bound, and rival ceiling outward.
++        self.change = if self.radius <= f64::MAX / 16. {
++            gamma
++                .mul_add(high.next_up(), (self.margin * self.radius).next_up())
++                .next_up()
++        } else {
++            f64::INFINITY
++        };
++        Ok(residual)
++    }
++}
++
++impl Bound {
++    // Each retained range comes from this row's legal slots on the last sweep. The model and its validated action indices stay fixed.
++    #[allow(clippy::indexing_slicing)]
++    #[inline]
++    fn best(
++        &mut self,
++        row: &Row,
++        choice: &mut Option<usize>,
++        gamma: f64,
++        values: &[f64],
++        change: f64,
++    ) -> Result<f64, Error> {
++        let n = row.legal.len();
++        let (start, end) = if change.is_finite() {
++            (choice.ok_or(Error::Shape)?, self.last + 1)
++        } else {
++            // Start with a complete sweep. Also preserve all error checks if any value crosses the magnitude limit.
++            (0, n)
++        };
++        let mut first = start;
++        let mut best = f64::NEG_INFINITY;
++        let mut outside = f64::NEG_INFINITY;
++        let mut last = start;
++        let score = |i: usize| Mdp::score(&row.actions[row.legal[i]], gamma, values);
++        for i in start..end {
++            let q = score(i)?;
++            if q > best {
++                outside = best;
++                first = i;
++                last = i;
++                best = q;
++            } else if q == best {
++                last = i;
++            } else {
++                outside = outside.max(q);
++            }
++        }
++        if start != 0 || end != n {
++            let ceiling = (self.outside + change).next_up();
++            if best > ceiling {
++                outside = outside.max(ceiling);
++            } else {
++                for i in (0..start).chain(end..n) {
++                    let q = score(i)?;
++                    if q > best {
++                        outside = best;
++                        first = i;
++                        last = i;
++                        best = q;
++                    } else if q == best {
++                        // The earlier score also supplies the sign of zero.
++                        if i < first {
++                            first = i;
++                            best = q;
++                        }
++                        last = last.max(i);
++                    } else {
++                        outside = outside.max(q);
++                    }
++                }
++            }
++        }
++        *choice = Some(first);
++        *self = Self { last, outside };
++        Ok(best)
++    }
++}
+diff --git a/src/rl/mdp/_lookahead/_tests.rs b/src/rl/mdp/_lookahead/_tests.rs
+--- a/src/rl/mdp/_lookahead/_tests.rs
++++ b/src/rl/mdp/_lookahead/_tests.rs
+@@ -3,6 +3,7 @@
+ mod _iteration;
+ mod _plan;
+ mod _priority;
++mod _rivals;
+ use super::*;
+ use crate::rl::control::ActionPrior;
+ use crate::rl::{Env, Policy, mdp::Branch};
+diff --git a/src/rl/mdp/_lookahead/_tests/_rivals.rs b/src/rl/mdp/_lookahead/_tests/_rivals.rs
+new file mode 100644
+--- /dev/null
++++ b/src/rl/mdp/_lookahead/_tests/_rivals.rs
+@@ -0,0 +1,103 @@
++//! Check the full greedy result after a rival is temporarily left out.
++
++use super::*;
++
++fn edge(next: usize, reward: f64, discount: f64) -> Vec<Branch> {
++    vec![Branch {
++        discount,
++        ..Branch::new(1., next, reward)
++    }]
++}
++
++#[test]
++fn a_constant_action_can_catch_a_falling_continuation() {
++    let model = Mdp::new(0, vec![vec![edge(0, -1., 1.), edge(0, -2.5, 0.)]]).unwrap();
++    let result = model.value_iteration(1., 0., 3).unwrap();
++    assert_eq!(result.values, [-2.5]);
++    assert_eq!(result.actions, [Some(1)]);
++}
++
++#[test]
++fn a_later_tie_restores_the_earlier_zero_bits() {
++    let model = Mdp::new(
++        0,
++        vec![
++            vec![vec![], edge(0, -0., 0.), vec![], edge(1, 1., 1.)],
++            vec![vec![], vec![], edge(2, 0., 1.), vec![]],
++            vec![edge(2, -1., 0.), vec![], vec![], vec![]],
++        ],
++    )
++    .unwrap();
++    let result = model.value_iteration(1., 0., 3).unwrap();
++    assert_eq!(result.values[0].to_bits(), (-0_f64).to_bits());
++    assert_eq!(result.actions, [Some(1), Some(2), Some(0)]);
++}
++
++#[test]
++fn repeated_skips_still_allow_a_masked_menu_to_change_its_mind() {
++    let model = Mdp::new(
++        0,
++        vec![
++            vec![
++                edge(0, 20., 1.),
++                edge(1, 0., 1.),
++                edge(1, 9., 1.),
++                edge(2, 5., 1.),
++            ],
++            vec![edge(1, 1., 1.), vec![], vec![], vec![]],
++            vec![vec![]; 4],
++        ],
++    )
++    .unwrap();
++    let kept = model
++        .policy_union(&[[Some(3), Some(0), None], [Some(1), Some(0), None]])
++        .unwrap();
++    for limit in 1..=8 {
++        let result = kept.value_iteration(1., 0., limit).unwrap();
++        let dense = kept.iterate(1., 0., limit, Rule::Argmax).unwrap();
++        assert_eq!(result.values, dense.policy.source.continuation());
++        assert_eq!(result.sweeps, limit);
++        assert_eq!(result.residual, 1.);
++        assert_eq!(
++            result.actions,
++            [Some(if limit < 5 { 3 } else { 1 }), Some(0), None]
++        );
++    }
++}
++
++#[test]
++fn rounding_a_chance_score_can_exceed_the_change_in_its_continuation() {
++    let e = f64::EPSILON;
++    let law = vec![Branch::new(0.5, 1, 1.), Branch::new(0.5, 1, -1. + 128. * e)];
++    let model = Mdp::new(
++        0,
++        vec![
++            vec![law, edge(0, 64.75 * e, 0.)],
++            vec![edge(1, 0.375 * e, 1.), vec![]],
++        ],
++    )
++    .unwrap();
++    // In units of epsilon the continuation changes by 0.375, but the rounded score jumps from 64.25 to 65. A bound using just the observed change would skip the new winner.
++    let result = model.value_iteration(1., 0., 3).unwrap();
++    assert_eq!(result.values[0], 65. * e);
++    assert_eq!(result.actions[0], Some(0));
++}
++
++#[test]
++fn even_a_losing_action_must_report_late_overflow() {
++    let model = Mdp::new(
++        0,
++        vec![vec![
++            edge(0, -f64::MAX / 32., 1.),
++            edge(0, -f64::MAX / 16., 1.),
++        ]],
++    )
++    .unwrap();
++    // The first action still reaches a finite -MAX on this check. A later check would fail even without the second action.
++    let winner = model.policy_union(&[[Some(0)]]).unwrap();
++    assert!(winner.value_iteration(1., 0., 31).is_ok());
++    assert_eq!(
++        model.value_iteration(1., 0., 31).unwrap_err(),
++        Error::NonFinite
++    );
++}

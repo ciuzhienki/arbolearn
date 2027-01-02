@@ -1,0 +1,273 @@
+#!/usr/bin/env bash
+# Run an independent check from the repository. The default uses only the Rust workspace.
+#
+# usage: check/learning [--low-memory] [native|examples|runtime|crates|coverage|gym|cpu|fast|cuda|cudnn|pair|bindings|jax]
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+
+# Two independent Cargo processes can each start a full build even with a single job. Use a short-lived file to run them in sequence on smaller hosts.
+check_example_output() (
+  local producer=()
+  while [[ $1 != -- ]]; do
+    producer+=("$1")
+    shift
+  done
+  shift
+  if ((low_memory)); then
+    local directory=${CARGO_TARGET_DIR:-target} output
+    mkdir -p -- "$directory"
+    output=$(mktemp "$directory/check-learning.XXXXXXXX")
+    trap 'rm -f -- "$output"' EXIT
+    "${producer[@]}" >"$output"
+    "$@" <"$output"
+  else
+    "${producer[@]}" | "$@"
+  fi
+)
+
+# Inspect the active normal and build dependencies. Dev crates, optional
+# backends and the Python extension can resolve different feature sets.
+check_rust_runtime() {
+  local label=$1 found
+  shift
+  found=$(cargo tree --locked --edges normal,build --prefix none --format '{p}' "$@" |
+    awk '$1 ~ /^(pyo3(-.*)?|cpython|python[23]?(-[0-9]+)?-sys|numpy|rustpython(-.*)?)$/ {print $1, $2}' |
+    sort -u)
+  if [[ -n $found ]]; then
+    printf 'Python dependency in %s\n%s\n' "$label" "$found" >&2
+    return 1
+  fi
+  printf 'Checked %s for Python dependencies\n' "$label"
+}
+
+# Dev dependencies enable rl in the core tests and search in the Burn tests.
+# Verify the feature set that a normal library consumer would resolve.
+check_arbolearn_features() {
+  local label=$1 expected=$2 actual
+  shift 2
+  actual=$(cargo tree --locked "$@" --edges normal --invert arbolearn --depth 0 --format '{f}')
+  if [[ $actual != "$expected" ]]; then
+    printf 'Expected arbolearn features [%s] for %s, got [%s]\n' "$expected" "$label" "$actual" >&2
+    return 1
+  fi
+}
+
+check_core_features() (
+  local mode=$1 feature expected
+  local core=()
+  for feature in '' learning learning,search rl search; do
+    core=(-p arbolearn --no-default-features --features "$feature")
+    expected=$feature
+    if [[ $feature == rl ]]; then
+      expected=learning,rl
+    fi
+    check_arbolearn_features "arbolearn/${feature:-none}" "$expected" "${core[@]}"
+    if [[ $mode == crates ]]; then
+      cargo clippy --lib "${core[@]}" -- -D warnings
+      RUSTDOCFLAGS="${RUSTDOCFLAGS:-} -D warnings" cargo doc --lib --no-deps "${core[@]}"
+      # Ask Cargo for the normal library graph. Only the final rustc invocation
+      # sees --test, so development dependencies cannot silently enable features.
+      cargo rustc --locked --lib --profile check "${core[@]}" -- --test
+    else
+      check_rust_runtime "arbolearn/${feature:-none}" "${core[@]}"
+      if [[ $mode == native ]]; then
+        cargo check --lib "${core[@]}"
+      fi
+    fi
+  done
+)
+
+check_native_runtime() {
+  check_rust_runtime workspace --workspace
+  check_rust_runtime validation/tuning -p arbolearn-validation --features tuning
+  check_core_features "$1"
+}
+
+check_burn_runtime() {
+  local backend=$1
+  local learner=(--manifest-path crates/burn/Cargo.toml --no-default-features --features "$backend")
+  check_rust_runtime "burn/$backend" "${learner[@]}"
+  check_arbolearn_features "burn/$backend" learning,rl "${learner[@]}"
+}
+
+check_backends() {
+  local backend=$1
+  shift
+  check_burn_runtime "$backend"
+  check_rust_runtime "device/$backend" --manifest-path crates/device/Cargo.toml "$@"
+  cargo check --lib --manifest-path crates/burn/Cargo.toml --no-default-features --features "$backend"
+  cargo test --manifest-path crates/device/Cargo.toml "$@" -- --test-threads=1
+  cargo test --manifest-path crates/device/Cargo.toml "$@" --example othello -- --test-threads=1
+  check_example_output cargo run --quiet --manifest-path crates/bench/compare/Cargo.toml --example device_oracle -- \
+    cargo run --quiet --manifest-path crates/device/Cargo.toml "$@" --example oracle
+  cargo run --manifest-path crates/device/Cargo.toml "$@" --example lake
+  cargo run --manifest-path crates/device/Cargo.toml "$@" --example iteration
+  cargo run --manifest-path crates/device/Cargo.toml "$@" --example replay
+  cargo test --manifest-path crates/burn/Cargo.toml "$@" --features search -- --test-threads=1
+  cargo test --manifest-path crates/burn/Cargo.toml "$@" --features search --example average --example board --example othello --example latent --example latent_turns --example latent_cart -- --test-threads=1
+  cargo test --manifest-path crates/burn/Cargo.toml "$@" --features search --example reach --example dispatch -- search:: --test-threads=1
+  cargo run --manifest-path crates/burn/Cargo.toml "$@" --example distill
+  check_example_output cargo run --quiet --manifest-path crates/burn/Cargo.toml "$@" --example train_take_away -- \
+    env ARBOLEARN_DEVICE_WEIGHTS=- cargo run --quiet --manifest-path crates/device/Cargo.toml "$@" --example take_away -- 32 128 3
+}
+
+usage() {
+  echo "usage: $0 [--low-memory] [native|examples|runtime|crates|coverage|gym|cpu|fast|cuda|cudnn|pair|bindings|jax]" >&2
+  exit 2
+}
+
+low_memory=0
+if [[ ${1-} == --low-memory ]]; then
+  shift
+  low_memory=1
+  export CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+  export RUST_TEST_THREADS=1 RAYON_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+fi
+
+# Keep the dependency audit and the accelerator tests on the same feature set.
+experiments=profile-rolling,resident,cube-lt,mlp-plan
+(($# <= 1)) || usage
+if [[ ! -v ARBOLEARN_TEST_CUDA && -v MCTS_TEST_CUDA ]]; then
+  export ARBOLEARN_TEST_CUDA=$MCTS_TEST_CUDA
+fi
+
+case ${1-native} in
+examples)
+  # The quick start runs end to end on a CPU, without input files or Python.
+  for example in regression classification clustering; do
+    cargo run --locked --no-default-features --features learning --example "$example"
+  done
+  cargo run --locked --no-default-features --features rl --example bandit
+  cargo run --locked --no-default-features --features search --example take_away
+  cargo run --locked --example delivery
+  for example in fit braking; do
+    cargo run --locked --manifest-path crates/burn/Cargo.toml --example "$example"
+  done
+  cargo run --locked --manifest-path crates/burn/Cargo.toml --example distill -- --local
+  ;;
+runtime)
+  check_native_runtime runtime
+  check_burn_runtime cpu
+  check_burn_runtime cuda
+  check_rust_runtime device --manifest-path crates/device/Cargo.toml --features pool
+  check_rust_runtime device/cuda --manifest-path crates/device/Cargo.toml --no-default-features --features cuda
+  check_rust_runtime burn/cpu-fast,search --manifest-path crates/burn/Cargo.toml --no-default-features --features cpu-fast,search
+  check_rust_runtime burn/cuda-fast,resident --manifest-path crates/burn/Cargo.toml --no-default-features --features cuda-fast,resident
+  check_rust_runtime burn/experiments --manifest-path crates/burn/Cargo.toml --no-default-features \
+    --features "$experiments,cube-dnn"
+  ;;
+native)
+  scripts/check/parameters
+  check_native_runtime native
+  cargo test -p arbolearn --release --no-default-features --features rl
+  cargo test -p arbolearn --release --no-default-features --features rl --examples
+  cargo test --release --workspace
+  cargo test --release --workspace --examples
+  cargo test --release -p arbolearn-validation --features tuning --all-targets
+  cargo run --release -p arbolearn-envs --example collect
+  ;;
+crates)
+  scripts/check/parameters --self-test
+  # Each independent workspace resolves its own dependencies and default features.
+  for dir in . crates/burn crates/device crates/device/python crates/bench/compare crates/bench/go; do
+    manifest="$dir/Cargo.toml"
+    cargo fmt --manifest-path "$manifest" --all -- --check
+    cargo clippy --manifest-path "$manifest" --workspace --all-targets -- -D warnings
+  done
+  cargo test --manifest-path crates/bench/go/Cargo.toml --offline --locked
+  cargo test --manifest-path crates/bench/compare/Cargo.toml --offline --locked --all-targets
+  check_core_features crates
+  cargo clippy -p arbolearn-validation --features tuning --all-targets -- -D warnings
+  cargo clippy --manifest-path crates/burn/Cargo.toml --no-default-features --features cpu --lib -- -D warnings
+  cargo clippy --manifest-path crates/device/Cargo.toml --all-targets --features pool -- -D warnings
+  cargo clippy --manifest-path crates/device/python/Cargo.toml --all-targets --no-default-features -- -D warnings
+  ;;
+coverage)
+  # Read the same instrumented run that mise run coverage reports.
+  cargo llvm-cov report --package arbolearn-envs --fail-under-lines 90
+  ;;
+gym)
+  cargo run --quiet -p arbolearn-envs --example trace | python3 crates/envs/tests/compare_gym.py
+  cargo test -p arbolearn-envs --test gym -- --ignored
+  cargo run --release -p arbolearn-envs --example collect -- --gym
+  ;;
+cpu)
+  check_backends cpu
+  cargo test --manifest-path crates/device/Cargo.toml --features pool -- --test-threads=1
+  ;;
+fast)
+  cargo check --manifest-path crates/burn/Cargo.toml --no-default-features --features cpu-fast --lib
+  cargo test --manifest-path crates/burn/Cargo.toml --features cpu-fast,mlp-plan --lib -- --test-threads=1
+  cargo run --quiet --manifest-path crates/burn/Cargo.toml --features cpu-fast,mlp-plan --example q_control -- \
+    '{"engine":"schedule","steps":3,"sync":2,"batch":5,"hidden":7}' >/dev/null
+  cargo test --manifest-path crates/burn/Cargo.toml --features cpu-fast --example average --example othello --example products -- --test-threads=1
+  ;;
+cuda)
+  export ARBOLEARN_TEST_CUDA=1
+  check_backends cuda --no-default-features --features cuda
+  cargo test --manifest-path crates/burn/Cargo.toml --no-default-features --features resident \
+    --lib -- planning::_resident:: --test-threads=1
+  ;;
+cudnn)
+  export ARBOLEARN_TEST_CUDA=1
+  # The regular suite accepts the cuBLAS fallback when a bias epilogue
+  # is unavailable. Run the ignored capability check separately.
+  burn=(--locked --release --manifest-path crates/burn/Cargo.toml --no-default-features --features "$experiments")
+  cargo test "${burn[@]}" --lib --test resume --example othello --example q_control -- --test-threads=1
+  cargo test "${burn[@]}" --features cube-dnn --lib -- _cube::convolution:: --test-threads=1
+  cargo run --quiet "${burn[@]}" --example q_control -- \
+    '{"engine":"graph","inference":"graph-upload","steps":3,"sync":2,"batch":5,"hidden":7}' >/dev/null
+  cargo run --quiet "${burn[@]}" --example q_control -- \
+    '{"engine":"gradient","boundary":"step","steps":3,"sync":2,"batch":5,"hidden":7}' >/dev/null
+  cargo run --quiet "${burn[@]}" --example products -- \
+    '[{"m":7,"k":31,"n":17,"left_t":false,"right_t":true}]' 2 >/dev/null
+  cargo test --manifest-path crates/burn/Cargo.toml --no-default-features --features cuda-fast,resident \
+    --release --example othello -- resident_search_handles --test-threads=1
+  ;;
+jax)
+  # This independent reference check is optional. Use the local sources even if
+  # a wheel from an older checkout is present in the selected environment.
+  export PYTHONPATH="$PWD/research/jax${PYTHONPATH:+:$PYTHONPATH}"
+  export JAX_PLATFORMS=cpu
+  for wide in 0 1; do
+    JAX_ENABLE_X64=$wide python3 -B -m unittest discover -s examples/accelerator
+  done
+  fixture=$(mktemp)
+  trap 'rm -f -- "$fixture"' EXIT
+  cargo run --quiet --offline --locked --manifest-path crates/bench/compare/Cargo.toml \
+    --example device_oracle >"$fixture"
+  python3 -B crates/bench/compare/python/device_oracle.py --reference "$fixture" --backend jax
+  ;;
+bindings)
+  # Test the installed wheel in an environment that need not have JAX or NumPy.
+  device=(--device cpu --workers 4)
+  oracle=()
+  if [[ ${ARBOLEARN_TEST_CUDA:-0} == 1 ]]; then
+    device=(--device gpu)
+    oracle=(--cuda 0)
+  fi
+  python3 -B -S -m unittest discover -s crates/bench/compare/budget
+  python3 -m unittest discover -s crates/device/python/tests
+  if python3 -c 'import numpy' 2>/dev/null; then
+    PYTHONPATH="crates/bench/compare/python${PYTHONPATH:+:$PYTHONPATH}" python3 -m unittest discover -s crates/bench/compare/tests
+    PYTHONPATH="examples/accelerator${PYTHONPATH:+:$PYTHONPATH}" python3 crates/device/bench/precision.py --native-only "${oracle[@]}"
+    python3 crates/device/bench/latent.py --native-only \
+      --batch 19 --widths 8 --depth 4 --budget 5 --trace-decay 0.7 --prediction-groups 1 3 16 --repeat 1 "${oracle[@]}"
+    python3 crates/device/bench/regression.py --native-only --case one double masked trajectory segments single-tree \
+      --blocks 1 --repeat 2 --warmup 1 "${oracle[@]}"
+    python3 crates/device/bench/stream.py --batch 35 --widths 32 --steps 4 --budget 3 --trace-decay 0.7 --repeat 1 "${oracle[@]}"
+  fi
+  python3 -m unittest discover -s examples/accelerator -p test_native.py
+  python3 examples/accelerator/take_away.py --backend callback --workers 4 --budget 64 --row-budgets 0 8 64 32
+  python3 examples/accelerator/take_away.py --backend materialized "${device[@]}" --budget 64 --row-budgets 0 8 64 32
+  python3 examples/accelerator/take_away.py "${device[@]}" --budget 64 --row-budgets 0 8 64 32
+  python3 examples/accelerator/take_away.py --backend materialized --precision f32 --compensated "${device[@]}" --budget 63 --row-budgets 0 62 63 32
+  python3 examples/accelerator/take_away.py --backend native --precision f32 --compensated "${device[@]}" --budget 63 --row-budgets 0 62 63 32
+  python3 crates/bench/compare/python/device_oracle.py --backend native "${oracle[@]}"
+  ;;
+pair)
+  cargo test --manifest-path crates/burn/Cargo.toml --no-default-features --features cuda \
+    --test parallel -- --ignored --test-threads=1
+  ;;
+*) usage ;;
+esac

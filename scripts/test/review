@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+# Rebuild the archived evidence in a disposable tree, including the paired comparisons.
+#
+# usage: test/review [--full|--planner]
+set -euo pipefail
+cd -P "$(dirname "$0")/../.."
+# One queue for Python readers and compiled checks. Verify the data once before dispatch.
+if [[ ${ARBOLEARN_REVIEW_TREE-} == "$PWD" && $# == 2 && $1 == --part ]]; then
+  case $2 in
+  earlier) ;; # The original checks follow below.
+  studies) exec scripts/test/studies --jobs 1 ;;
+  forward) exec scripts/test/forward ;;
+  parallel) exec scripts/test/parallel --archive ;;
+  strata)
+    python3 -BS bench/compare/compute/risk/strata/review.py
+    exec python3 -BS bench/compare/compute/risk/strata/oracle.py
+    ;;
+  values)
+    # Share the release libraries between the Rust model checks and the example tests.
+    export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-"$PWD/target"}
+    scripts/test/values
+    exec scripts/test/regressions
+    ;;
+  compute-?*) ARBOLEARN_REVIEW_JOBS=1 exec scripts/test/compute "${2#compute-}" ;;
+  *)
+    echo "Unknown review part $2" >&2
+    exit 2
+    ;;
+  esac
+else
+  if (($# > 1)) || [[ $# == 1 && $1 != --full && $1 != --planner ]]; then
+    echo "usage: $0 [--full|--planner]" >&2
+    exit 2
+  fi
+  jobs=${ARBOLEARN_REVIEW_JOBS:-2}
+  if [[ ! $jobs =~ ^[1-9][0-9]*$ ]]; then
+    echo "Supply a positive ARBOLEARN_REVIEW_JOBS" >&2
+    exit 2
+  fi
+  if [[ ${ARBOLEARN_REVIEW_TREE-} != "$PWD" ]]; then
+    exec python3 -BS scripts/measurements.py run -- scripts/test/review "$@"
+  fi
+  {
+    printf '%s\n' studies values earlier forward strata parallel
+    # The earlier policy replay and the transfer study both use the name forward.
+    scripts/test/compute --list | sed 's/^/compute-/'
+  } | xargs -n 1 -P "$jobs" scripts/test/review --part
+  echo "Checked all archived studies and compute comparisons"
+  exit 0
+fi
+
+compare=bench/compare
+packets=$compare/representation/aggregation/packets
+training=$compare/training
+supervised=$training/supervised
+out_dir=$(mktemp -d)
+trap 'rm -rf -- "$out_dir"' EXIT
+
+# Keep each study's local modules separate. Suppress tables but keep diagnostics.
+replay_archive() {
+  printf 'Checking %s\n' "$1"
+  python3 -B -S "$@" >/dev/null
+}
+
+replay_archive "$compare/published.py"
+replay_archive "$compare/partition/report.py" bench/measurements/records/partition --check
+
+# Later changes overlap the patches in these studies. Check both directions
+# on temporary sources and require the round trip to preserve every byte.
+replay_archive "$compare/settled/readout/run.py" . "$out_dir/readout" --applied --prepare-only
+replay_archive "$compare/settled/retained/run.py" --replay "$out_dir/retained" --prepare-only
+replay_archive "$compare/settled/sweeps/regression/run.py" --replay "$out_dir/sweeps" --prepare-only
+
+python3 -BS "$compare/python/test_report.py" --archive
+python3 -BS "$compare/budget/test_evidence.py" --archive
+python3 -B -S -m unittest discover -s "$compare/budget" -p 'test_*.py'
+# Count adverse comparisons in the published panels. A fit can lose to two controls.
+python3 -B -S "$compare/budget/halving/report.py" --losses | python3 -B -S -c '
+import csv, sys
+from collections import Counter
+counts = Counter()
+for row in csv.DictReader(sys.stdin):
+    if not float(row["difference"]) < 0:
+        raise SystemExit(f"Unexpected halving comparison {row}")
+    counts["pendulum" if row["task"] == "Pendulum" else "depth"] += 1
+if counts != {"depth": 218, "pendulum": 857}:
+    raise SystemExit(f"Unexpected halving losses {counts}")
+'
+replay_archive "$packets/readout/fork/states/review.py" --readme
+replay_archive "$packets/validation/review.py" --readme
+
+replay_archive docs/performance/budget/sampled-width/review.py --readme
+replay_archive "$supervised/archive/joint/review.py"
+replay_archive "$supervised/archive/gpu/review.py" --readme
+replay_archive "$supervised/quality/review.py" --readme
+
+# The alpha comparison retains both exit codes and the quality of excluded runs.
+replay_archive "$supervised/archive/test_archive.py"
+python3 -B -S -m unittest discover -s "$supervised/alpha" -p 'test_*.py'
+python3 -B -S "$supervised/alpha/review.py" | diff -u "$supervised/alpha/results.tsv" -
+replay_archive "$supervised/alpha/gates/verify.py" --readme
+replay_archive "$supervised/alpha/gates/test_verify.py"
+
+# These tests also rebuild the full training tables and check the policy failures.
+for study in "$training/quality" "$training/quality/targets" "$training/quality/repeat"; do
+  (cd "$study" && sha256sum --strict -c protocol.sha256)
+  replay_archive "$study/test_review.py"
+done
+
+python3 -BS scripts/measurement/panels.py
+
+study=$training/quality/repeat
+cargo build --offline --locked --lib -p arbolearn -p arbolearn-envs --target-dir "$out_dir"
+rustc --edition 2024 -Dwarnings -L dependency="$out_dir/debug/deps" \
+  --extern arbolearn="$out_dir/debug/libarbolearn.rlib" \
+  --extern arbolearn_envs="$out_dir/debug/libarbolearn_envs.rlib" \
+  "$study/check.rs" -o "$out_dir/check"
+python3 -BS "$study/review.py" --decisions | "$out_dir/check" | diff -u "$study/returns.tsv" -

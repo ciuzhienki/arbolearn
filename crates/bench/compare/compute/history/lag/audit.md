@@ -1,0 +1,11 @@
+# Checks Before the Development Run
+
+Keep the [registered screen](protocol.md#development-stop) unchanged. Add two descriptive diagnostics for each task. The mean diagnostic repeats the three opening contrasts without the severe-loss condition. The tail diagnostic compares the counts of gains and drops of at least 0.025 in the same contrasts. Flag a favorable balance only when gains at least match drops at each horizon for each contrast. Equal counts include zero events. Report counts and differences even when neither flag passes. Neither diagnostic changes admission or demonstrates lower risk.
+
+A large positive return can coexist with frequent severe losses. For illustration, under a single-horizon normal difference with mean 0.00376 and deviation 0.020, about 7.52% of fits lose at least 0.025. The probability of at most one such event in 128 fits is about 0.05%. A failed screen may reflect that gate alone.
+
+Verify successors independently at the next step after each retained online model. Recompute the 20 greedy choices using the recorded outcomes of that step on the 30 training starts. Check the replacements of M, S, and E at steps 28 and 42 using chronological double-precision addition. Later readings lack the intervening weights needed to repeat this arithmetic. Verify hard copies at every retained step with a known input, including H7 and H14. Only H28 has a separate full-fit comparison. Synthetic tests cover partial accumulators, multiple copies, and all seven clocks.
+
+Only input age moments match. At a readout boundary H28 just consumed an age of 27 updates. The corresponding mean for M and S was 20. Predictions can differ even on identical input histories because the network is nonlinear. Interpret the clocks at one learning rate and one readout phase. The four hard-copy schedules behind H* afford 64 choices, compared with 16 for each separately tuned clock. Continuous `Polyak` averaging falls outside the experiment.
+
+The measured cost of forecasting an average includes starting a fresh runner, while a single checkpoint can use the existing runner. Exporting both networks overstates the memory traffic needed to read the online network alone. Do not infer a deployment speed ranking from these timings.

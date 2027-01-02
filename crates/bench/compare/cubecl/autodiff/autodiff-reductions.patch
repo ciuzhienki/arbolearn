@@ -1,0 +1,46 @@
+--- a/src/ops/tensor.rs
++++ b/src/ops/tensor.rs
+@@ -2588,9 +2588,7 @@
+                     let shape = ops.state;
+                     let val = 1_f64 / shape.num_elements() as f64;
+-                    let ones = B::float_ones(shape, &grad.device(), grad.dtype().into());
+-                    let val = B::float_mul_scalar(ones, val.into());
+-
+-                    let grad = unsqueeze_like::<B>(grad, val.shape());
+-                    B::float_mul(val, grad)
++                    // Apply the factor before broadcasting the scalar gradient.
++                    let grad = B::float_mul_scalar(grad, val.into());
++                    B::float_expand(unsqueeze_like::<B>(grad, shape.clone()), shape)
+                 });
+             }
+@@ -2623,8 +2621,5 @@
+             ) {
+                 unary::<B, _>(ops.parents, ops.node, grads, |grad| {
+-                    let val = B::float_ones(ops.state, &grad.device(), grad.dtype().into());
+-
+-                    let grad = unsqueeze_like::<B>(grad, val.shape());
+-                    B::float_mul(val, grad)
++                    B::float_expand(unsqueeze_like::<B>(grad, ops.state.clone()), ops.state)
+                 });
+             }
+@@ -2656,9 +2651,6 @@
+                 unary::<B, _>(ops.parents, ops.node, grads, |grad| {
+                     let val = 1_f64 / shape[dim] as f64;
+-                    let ones = B::float_ones(shape, &grad.device(), grad.dtype().into());
+-                    let val = B::float_mul_scalar(ones, val.into());
+-
+                     let grad = B::float_sum_dim(grad, dim);
+-                    B::float_mul(val, grad)
++                    B::float_expand(B::float_mul_scalar(grad, val.into()), shape)
+                 });
+             }
+@@ -2694,8 +2686,6 @@
+ 
+                 unary::<B, _>(ops.parents, ops.node, grads, |grad| {
+-                    let ones = B::float_ones(shape, &grad.device(), grad.dtype().into());
+                     let grad = B::float_sum_dim(grad, dim);
+-
+-                    B::float_mul(ones, grad)
++                    B::float_expand(grad, shape)
+                 });
+             }

@@ -1,0 +1,380 @@
+--- a/burn/bench/q_control/study.rs
++++ b/burn/bench/q_control/study.rs
+@@ -13,6 +13,9 @@
+ };
+ use serde::Serialize;
+ use serde_json::{Value, json};
++
++#[path = "gate.rs"]
++mod gate;
+
+ const FIRST: usize = 35;
+ const LAST: usize = 512;
+@@ -66,8 +69,11 @@
+
+ // Fit only the prefix already consumed by the optimizer. The sampled
+ // discounts already include gamma, exactly as in Problem::config.
+-fn observed(data: &Problem, steps: usize) -> Result<(Mdp, u64)> {
+-    let mut empirical = Empirical::new(data.input_width(), data.output_width())?;
++fn transitions(
++    data: &Problem,
++    steps: usize,
++    mut visit: impl FnMut(&Transition<Discrete<usize, usize>, usize>) -> Result<()>,
++) -> Result<()> {
+     let view = |s: usize| {
+         data.legal
+             .get(s)
+@@ -88,7 +94,7 @@
+         } else {
+             End::Continuing
+         };
+-        empirical.observe(&Transition {
++        visit(&Transition {
+             observation: view(row.state)?,
+             action: row.action,
+             next: Step {
+@@ -100,6 +106,15 @@
+             info: (),
+         })?;
+     }
++    Ok(())
++}
++
++fn observed(data: &Problem, steps: usize) -> Result<(Mdp, u64)> {
++    let mut empirical = Empirical::new(data.input_width(), data.output_width())?;
++    transitions(data, steps, |row| {
++        empirical.observe(row)?;
++        Ok(())
++    })?;
+     let minimum = data
+         .legal
+         .iter()
+@@ -194,7 +209,12 @@
+     }))
+ }
+
+-fn trajectory(data: &Problem, model_seed: u64, arm: Arm) -> Result<Value> {
++fn trajectory(
++    data: &Problem,
++    model_seed: u64,
++    arm: Arm,
++    validation: Option<&Problem>,
++) -> Result<Value> {
+     let (mut learner, batches) = match Student::with_seed(data, model_seed)?.prepared {
+         Prepared::Burn { initial, batches } => (*initial, batches),
+         #[cfg(all(feature = "mlp-plan", any(feature = "cpu-fast", feature = "cuda-fast")))]
+@@ -209,7 +229,10 @@
+     for end in CHECKPOINTS {
+         learner.fit_prepared(batches.get(begin..end).ok_or("missing study batches")?)?;
+         let q = learner.policy(Rule::Argmax).values(&refs)?;
+-        checkpoints.push(checkpoint(data, &baseline, &q, end)?);
++        checkpoints.push(match validation {
++            Some(other) => gate::checkpoint(data, other, &q, end)?,
++            None => checkpoint(data, &baseline, &q, end)?,
++        });
+         begin = end;
+     }
+     Ok(json!({
+@@ -221,10 +244,26 @@
+ pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
+     let seed = args.next().ok_or("expected replay seed")?.parse()?;
+     let model_seed = args.next().ok_or("expected initial model seed")?.parse()?;
+-    if args.next().is_some() {
+-        return Err("expected --study DATA_SEED MODEL_SEED".into());
++    let holdout = match args.next().as_deref() {
++        Some("--holdout") => Some(args.next().ok_or("missing holdout seed")?.parse::<u64>()?),
++        None => None,
++        _ => return Err("expected --study DATA_SEED MODEL_SEED [--holdout HOLDOUT_SEED]".into()),
++    };
++    if args.next().is_some() || holdout.is_some_and(|h| h == seed || h == model_seed) {
++        return Err("expected unique holdout seed without trailing arguments".into());
+     }
+     for task in [Task::Lake, Task::Inventory, Task::Cliff] {
++        if let Some(other_seed) = holdout {
++            let data = replay(task, seed, Arm::Double)?;
++            let other = replay(task, other_seed, Arm::Double)?;
++            let mut output = trajectory(&data, model_seed, Arm::Double, Some(&other))?;
++            output
++                .as_object_mut()
++                .ok_or("invalid study output")?
++                .insert("holdout_seed".into(), json!(other_seed));
++            emit(&output)?;
++            continue;
++        }
+         for arm in [
+             Arm::Double,
+             Arm::Dqn,
+@@ -233,7 +272,12 @@
+             Arm::Repeat,
+             Arm::Resample,
+         ] {
+-            emit(&trajectory(&replay(task, seed, arm)?, model_seed, arm)?)?;
++            emit(&trajectory(
++                &replay(task, seed, arm)?,
++                model_seed,
++                arm,
++                None,
++            )?)?;
+         }
+     }
+     Ok(())
+--- /dev/null
++++ b/burn/bench/q_control/gate.rs
+@@ -0,0 +1,257 @@
++//! Scratch evaluation of conservative one-step decisions on frozen Q.
++//! Only legal masks, network output and empirical snapshots reach decide().
++
++use super::{Problem, Result, transitions};
++use arbolearn::{
++    rl::{
++        Discrete,
++        mdp::{Empirical, Mdp},
++    },
++    rng::Rng,
++    root::{Rule, guard_policy},
++};
++use serde_json::{Map, Value, json};
++
++type Policy = Vec<Option<usize>>;
++const HORIZON: usize = 256;
++
++struct Models {
++    full: Mdp,
++    even: Mdp,
++    odd: Mdp,
++    held: Mdp,
++    pooled: Mdp,
++}
++
++fn fit(data: &Problem, validation: &Problem, steps: usize) -> Result<Models> {
++    let width = data
++        .legal
++        .iter()
++        .flatten()
++        .max()
++        .ok_or("empty action support")?
++        + 1;
++    let mut full = Empirical::new(data.legal.len(), width)?;
++    let mut even = full.clone();
++    let mut odd = full.clone();
++    let mut held = full.clone();
++    transitions(data, steps, |row| {
++        if full
++            .visits(row.observation.state, row.action)
++            .is_multiple_of(2)
++        {
++            even.observe(row)?;
++        } else {
++            odd.observe(row)?;
++        }
++        full.observe(row)?;
++        Ok(())
++    })?;
++    let mut pooled = full.clone();
++    transitions(validation, steps, |row| {
++        held.observe(row)?;
++        pooled.observe(row)?;
++        Ok(())
++    })?;
++    let freeze = |model: &Empirical| -> Result<Mdp> {
++        for (s, actions) in data.legal.iter().enumerate() {
++            if actions.iter().any(|&a| model.visits(s, a) == 0) {
++                return Err("missing empirical support".into());
++            }
++        }
++        // Policy evaluation visits every state, independent of snapshot start.
++        Ok(model.snapshot(*data.live.first().ok_or("empty replay")?)?)
++    };
++    Ok(Models {
++        full: freeze(&full)?,
++        even: freeze(&even)?,
++        odd: freeze(&odd)?,
++        held: freeze(&held)?,
++        pooled: freeze(&pooled)?,
++    })
++}
++
++// Compare the proposed action and the baseline on the same fitted model,
++// using the baseline from the next state in both evaluations.
++fn advantage(model: &Mdp, direct: &[Option<usize>], search: &[Option<usize>]) -> Result<Vec<f64>> {
++    let values = model.evaluate_policy(direct, 1., HORIZON - 1)?;
++    let mut result = Vec::with_capacity(direct.len());
++    for (s, (&a, &b)) in direct.iter().zip(search).enumerate() {
++        let delta = match (a, b) {
++            (Some(x), Some(y)) if x != y => {
++                model.action_value(s, y, 1., &values)? - model.action_value(s, x, 1., &values)?
++            }
++            _ => 0.,
++        };
++        if !delta.is_finite() {
++            return Err("invalid empirical advantage".into());
++        }
++        result.push(delta);
++    }
++    Ok(result)
++}
++
++fn guarded(
++    direct: &[Option<usize>],
++    search: &[Option<usize>],
++    left: &[f64],
++    right: &[f64],
++) -> Result<Policy> {
++    if [search.len(), left.len(), right.len()]
++        .iter()
++        .any(|&n| n != direct.len())
++    {
++        return Err("inconsistent action rows".into());
++    }
++    let mut result = direct.to_vec();
++    for ((action, &proposal), (&a, &b)) in result.iter_mut().zip(search).zip(left.iter().zip(right))
++    {
++        if *action == proposal {
++            continue;
++        }
++        let bounds = [(0., 0.), (a.min(b), a.max(b))];
++        match guard_policy(&[1., 0.], &[0., 1.], &bounds)?.as_slice() {
++            [0., 1.] => *action = proposal,
++            [1., 0.] => {}
++            _ => return Err("unexpected partial mass between two point policies".into()),
++        }
++    }
++    Ok(result)
++}
++
++fn decide(
++    legal: &[Vec<usize>],
++    network: &[Vec<f64>],
++    models: &Models,
++) -> Result<[(&'static str, Policy); 6]> {
++    let mut direct = Vec::with_capacity(legal.len());
++    let mut leaf = Vec::with_capacity(legal.len());
++    let mut rows = network.iter();
++    let mut rng = Rng::new(0);
++    for (s, mask) in legal.iter().enumerate() {
++        if mask.is_empty() {
++            direct.push(None);
++            leaf.push(0.);
++            continue;
++        }
++        let q = rows.next().ok_or("missing live network output")?;
++        let obs = Discrete::new(s, mask.as_slice());
++        direct.push(Some(obs.choose_with(q, Rule::Argmax, &mut rng)?.action));
++        leaf.push(q.iter().copied().reduce(f64::max).ok_or("empty live row")?);
++    }
++    if rows.next().is_some() {
++        return Err("extra network row".into());
++    }
++    let mut expand = |model: &Mdp| -> Result<Policy> {
++        let mut out = Vec::with_capacity(legal.len());
++        for (s, mask) in legal.iter().enumerate() {
++            if mask.is_empty() {
++                out.push(None);
++                continue;
++            }
++            let values = mask
++                .iter()
++                .map(|&a| model.action_value(s, a, 1., &leaf))
++                .collect::<std::result::Result<Vec<_>, _>>()?;
++            let obs = Discrete::new(s, mask.as_slice());
++            out.push(Some(
++                obs.choose_with(&values, Rule::Argmax, &mut rng)?.action,
++            ));
++        }
++        Ok(out)
++    };
++    let search = expand(&models.full)?;
++    let pooled = expand(&models.pooled)?;
++    let full = advantage(&models.full, &direct, &search)?;
++    let even = advantage(&models.even, &direct, &search)?;
++    let odd = advantage(&models.odd, &direct, &search)?;
++    let held = advantage(&models.held, &direct, &search)?;
++    let single = guarded(&direct, &search, &full, &full)?;
++    let split = guarded(&direct, &search, &even, &odd)?;
++    let validated = guarded(&direct, &search, &full, &held)?;
++    Ok([
++        ("direct", direct),
++        ("search", search),
++        ("single", single),
++        ("split", split),
++        ("held", validated),
++        ("pooled", pooled),
++    ])
++}
++
++pub(super) fn checkpoint(
++    data: &Problem,
++    validation: &Problem,
++    q: &[Vec<f64>],
++    steps: usize,
++) -> Result<Value> {
++    let models = fit(data, validation, steps)?;
++    let choices = decide(&data.legal, q, &models)?;
++    // Seal all six policies before using any true-model outcome.
++    let mut scores = Map::new();
++    for (name, policy) in choices {
++        let returns = data
++            .model
++            .evaluate_policy(&policy, data.spec.gamma, HORIZON)?;
++        let start = returns
++            .get(data.model.start())
++            .ok_or("missing reset return")?;
++        let mut mean = 0.;
++        for &s in &data.live {
++            mean += returns.get(s).ok_or("missing state score")?;
++        }
++        mean /= data.live.len() as f64;
++        scores.insert(
++            name.into(),
++            json!({"mean":mean, "start":start, "policy":policy}),
++        );
++    }
++    Ok(json!({"steps":steps,"policies":scores}))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::problem::{
++        Task,
++        study::{Arm, replay},
++    };
++
++    #[test]
++    fn point_policy_requires_nonnegative_advantage_in_each_model() -> Result<()> {
++        let current = vec![Some(0), Some(1), Some(1), None];
++        let proposed = vec![Some(1), Some(2), Some(2), None];
++        let p = guarded(&current, &proposed, &[1., 1., 0., 0.], &[-1., 0., 0., 0.])?;
++        assert_eq!(p, vec![Some(0), Some(2), Some(2), None]);
++        assert!(guarded(&current, &proposed, &[], &[]).is_err());
++        Ok(())
++    }
++
++    #[test]
++    fn no_labels_or_future_samples_and_no_missing_support() -> Result<()> {
++        let mut data = replay(Task::Lake, 41, Arm::Double)?;
++        let mut validation = replay(Task::Lake, 43, Arm::Double)?;
++        let q: Vec<_> = data
++            .legal
++            .iter()
++            .filter(|row| !row.is_empty())
++            .map(|r| vec![0.; r.len()])
++            .collect();
++        assert!(fit(&data, &validation, 1).is_err());
++        let first = decide(&data.legal, &q, &fit(&data, &validation, 35)?)?;
++        let old = data.policy(&q)?;
++        assert_eq!(first.first().map(|(_, p)| p), Some(&old));
++        for problem in [&mut data, &mut validation] {
++            problem.optimal.fill(f64::NAN);
++            problem.samples.truncate(35 * problem.spec.batch);
++            for row in &mut problem.samples {
++                row.target = f32::NAN;
++            }
++        }
++        assert_eq!(
++            first,
++            decide(&data.legal, &q, &fit(&data, &validation, 35)?)?
++        );
++        Ok(())
++    }
++}

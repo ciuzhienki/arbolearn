@@ -1,0 +1,6 @@
+999f658e3aee1a48fc57d53cc76f48b78023de5509edc3fcac8e3b18369e48c6  protocol.md
+14e256f07acd649e7e31797845427b23b028fd892cd4e91d9a44826eea9aaa93  build_scalar.py
+39f0c4df7ea67cdc6d6f93a30ef06d5b89168295429ea013e7d54c78abd29f19  collect_scalar.py
+6f2df9365c7ea325cc4069ff99f14287eb68de046af1aa24fbff9deb2818820e  ../sources.sha256
+6dd1947df7e57ec6dad5ef2cc60547a28b26934d58c926b24b8a9b6cfb126bb0  ../../../../../measurements/traces.patch
+a181627fcb01f32ce1809995a0718bb7291ffec720d61cdd465b7f815e5a1086  ../../../../../measurements/traces-code.sha256

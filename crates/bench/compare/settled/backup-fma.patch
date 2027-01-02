@@ -1,0 +1,56 @@
+--- a/device/src/kernel/backup.rs
++++ b/device/src/kernel/backup.rs
+@@ -308,4 +308,52 @@
+-#[cfg_attr(feature = "cuda", cube)]
++// Dispatch once per ascent. Both paths use mul_add to round each return once.
++#[cfg(all(target_arch = "x86_64", not(target_feature = "fma")))]
+ pub(super) fn backup(
++    d: Dims,
++    row: usize,
++    params: &[u32],
++    reals: &[Real],
++    tree: &mut [u32],
++    data: &mut [Real],
++    out: &mut [u32],
++    scores: &mut [Real],
++    leaf: usize,
++    fresh: bool,
++) {
++    if std::is_x86_feature_detected!("fma") && std::is_x86_feature_detected!("avx") {
++        // SAFETY: The runtime checks cover both features of the specialized ascent.
++        return unsafe { accelerated(d, row, params, reals, tree, data, out, scores, leaf, fresh) };
++    }
++    ascend(d, row, params, reals, tree, data, out, scores, leaf, fresh);
++}
++
++#[cfg(all(target_arch = "x86_64", not(target_feature = "fma")))]
++#[target_feature(enable = "avx,fma")]
++fn accelerated(
++    d: Dims,
++    row: usize,
++    params: &[u32],
++    reals: &[Real],
++    tree: &mut [u32],
++    data: &mut [Real],
++    out: &mut [u32],
++    scores: &mut [Real],
++    leaf: usize,
++    fresh: bool,
++) {
++    ascend(d, row, params, reals, tree, data, out, scores, leaf, fresh);
++}
++
++#[cfg(not(all(target_arch = "x86_64", not(target_feature = "fma"))))]
++pub(super) use ascend as backup;
++
++// CUDA expansion bypasses the runtime CPU feature checks.
++#[cfg(all(feature = "cuda", target_arch = "x86_64", not(target_feature = "fma")))]
++pub(super) mod backup {
++    pub(in super::super) use super::ascend::expand;
++}
++
++#[cfg_attr(feature = "cuda", cube)]
++#[cfg_attr(all(target_arch = "x86_64", not(target_feature = "fma")), inline(always))]
++pub(super) fn ascend(
+     d: Dims,
+     row: usize,

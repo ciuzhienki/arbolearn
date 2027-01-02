@@ -1,0 +1,167 @@
+--- a/src/server/handle.rs
++++ b/src/server/handle.rs
+@@ -92,10 +92,17 @@
+         self.memory.can_mut() && self.stream == StreamId::current()
+     }
+
+-    /// Returns the [`BufferBinding`] corresponding to the current handle.
++    /// Bind on the stream issuing the operation. A foreign reader keeps
++    /// the allocation's owner from overwriting the input before it is read.
++    #[inline]
+     pub fn binding(self) -> BufferBinding {
++        let memory = if self.stream == StreamId::current() {
++            self.memory.binding()
++        } else {
++            self.memory.shared_binding()
++        };
+         BufferBinding {
+-            memory: self.memory.binding(),
++            memory,
+             service: self.service,
+             offset_start: self.offset_start,
+             offset_end: self.offset_end,
+@@ -166,7 +173,9 @@
+ ///
+ /// # Notes
+ ///
+-/// A buffer binding is detached from a [`Handle`], meaning that is won't affect [`Handle::can_mut`].
++/// A binding on the allocation stream leaves [`Handle::can_mut`] unchanged
++/// after consuming the handle. Work there runs in order. A foreign binding
++/// retains that alias through the stream's completion event.
+ #[derive(Clone, Debug)]
+ pub struct BufferBinding {
+     /// The id of the handle the binding is bound to.
+@@ -267,3 +276,60 @@
+     assert_eq!(writer.executes(|| handle.can_mut()), owner == writer);
+     assert!(owner.executes(|| handle.can_mut()));
+ }
++
++#[cfg(test)]
++#[test]
++fn same_stream_bindings_block_relocation_but_allow_ordered_reuse() {
++    let owner = StreamId::allocate();
++    let service = ServiceId::of::<()>(cubecl_common::device::DeviceId::new(0, 0));
++    let pool = ManagedMemoryHandle::new();
++    let x = Handle::from_memory(pool.clone(), service, owner, 16);
++    owner.executes(|| {
++        let binding = x.clone().binding();
++        assert!(x.can_mut());
++        assert!(pool.is_bound());
++        drop(binding);
++        assert!(!pool.is_bound());
++    });
++    drop(x);
++    assert!(pool.is_free());
++}
++
++#[cfg(test)]
++#[test]
++fn foreign_reads_keep_the_owner_shared_until_the_last_event() {
++    use crate::memory_management::SharedMemoryBindings;
++
++    let owner = StreamId::allocate();
++    let reader = StreamId::allocate();
++    if owner == reader {
++        return;
++    }
++    let service = ServiceId::of::<()>(cubecl_common::device::DeviceId::new(0, 0));
++    let pool = ManagedMemoryHandle::new();
++    let x = Handle::from_memory(pool.clone(), service, owner, 16);
++    let eligible = || owner.executes(|| x.can_mut());
++    let read = reader.executes(|| x.clone().offset_start(4).binding());
++    assert!(!eligible());
++    assert!(pool.is_bound());
++    let weak = read.downgrade();
++
++    // The queue keeps just the memory binding, even for an already-synced read.
++    let mut pending = SharedMemoryBindings::default();
++    pending.push(read.memory.clone());
++    drop(read);
++    assert!(!eligible());
++    assert!(pool.is_bound());
++    pending.clear();
++    assert!(eligible());
++    assert!(!pool.is_bound());
++
++    let restored = weak.upgrade().unwrap();
++    assert!(!eligible());
++    assert!(pool.is_bound());
++    drop(x);
++    assert!(!pool.is_free());
++    drop(restored);
++    assert!(pool.is_free());
++    assert!(weak.upgrade().is_none());
++}
+--- a/src/memory_management/handle.rs
++++ b/src/memory_management/handle.rs
+@@ -16,6 +16,10 @@
+ /// Binding of a memory handle
+ #[derive(Debug)]
+ pub struct ManagedMemoryBinding {
++    // A foreign stream keeps the handle it consumed until the last
++    // binding (including the event queue's copy) is released. The extra
++    // descriptor below still counts as one bound address for relocation.
++    reader: Option<ManagedMemoryHandle>,
+     descriptor: Arc<ManagedMemoryDescriptor>,
+ }
+
+@@ -25,6 +29,7 @@
+ #[derive(Debug, Clone)]
+ pub struct WeakMemoryBinding {
+     descriptor: Weak<ManagedMemoryDescriptor>,
++    reader: Weak<()>,
+ }
+
+ /// A list of bindings that are shared across multiple streams.
+@@ -237,7 +242,16 @@
+     /// Returns the binding for the current handle.
+     pub fn binding(self) -> ManagedMemoryBinding {
+         ManagedMemoryBinding {
++            descriptor: self.descriptor,
++            reader: None,
++        }
++    }
++
++    /// Keep the existing alias continuously from submission through completion.
++    pub(crate) fn shared_binding(self) -> ManagedMemoryBinding {
++        ManagedMemoryBinding {
+             descriptor: self.descriptor.clone(),
++            reader: Some(self),
+         }
+     }
+
+@@ -268,6 +282,10 @@
+     pub fn downgrade(&self) -> WeakMemoryBinding {
+         WeakMemoryBinding {
+             descriptor: Arc::downgrade(&self.descriptor),
++            reader: self
++                .reader
++                .as_ref()
++                .map_or_else(Weak::new, |r| Arc::downgrade(&r.handle_count)),
+         }
+     }
+ }
+@@ -288,7 +306,14 @@
+             return None;
+         }
+         let descriptor = self.descriptor.upgrade()?;
+-        Some(ManagedMemoryBinding { descriptor })
++        let reader = self
++            .reader
++            .upgrade()
++            .map(|handle_count| ManagedMemoryHandle {
++                descriptor: descriptor.clone(),
++                handle_count,
++            });
++        Some(ManagedMemoryBinding { descriptor, reader })
+     }
+ }
+
+@@ -302,6 +327,7 @@
+     fn clone(&self) -> Self {
+         Self {
+             descriptor: self.descriptor.clone(),
++            reader: self.reader.clone(),
+         }
+     }
+ }

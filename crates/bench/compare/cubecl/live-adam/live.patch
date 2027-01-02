@@ -1,0 +1,661 @@
+diff --git a/burn/Cargo.toml b/burn/Cargo.toml
+index 0878157..38a4977 100644
+--- a/burn/Cargo.toml
++++ b/burn/Cargo.toml
+@@ -22,6 +22,8 @@ autotune = ["burn/autotune"]
+ # mlp-plan needs either cpu-fast or cuda-fast. A graph fit uses a fixed replay.
+ mlp-plan = []
+ profile-graph = ["cuda-graph"]
++# Experiment: coalesce Adam for a live replay without replacing its state.
++profile-live-adam = ["profile-graph", "cube-adam", "cube-loss"]
+ # Reuse one recording with new batches, Adam state and controls in every group.
+ profile-rolling = ["profile-graph", "cube-adam", "cube-loss", "cube-root"]
+ # Fixed-layout inference and supervised gradients for MCTS and policy learners.
+diff --git a/burn/src/_adam/cube/live/tests.rs b/burn/src/_adam/cube/live/tests.rs
+new file mode 100644
+index 0000000..79b2bf2
+--- /dev/null
++++ b/burn/src/_adam/cube/live/tests.rs
+@@ -0,0 +1,107 @@
++#![allow(clippy::unwrap_used)]
++use super::super::tests::{compare, inputs, pair};
++use super::*;
++use crate::{CudaUpdate, Device, Dqn, DqnConfig, Mlp, MlpWeights, PrepareCudaUpdate};
++use burn::optim::Optimizer;
++use mcts::rl::{Discrete, Step, Transition};
++
++#[test]
++fn only_one_owner_can_defer_and_unwinding_drops_the_tail() -> Result<(), Error> {
++    let d = Device::cuda(0);
++    assert!(crate::_cube::eager_cuda(&d));
++    let window = Arc::new(Window::new());
++    let mut opt = Fused::default();
++    opt.1.window = Some(window.clone());
++    let count = || window.jobs.lock().unwrap().len();
++    let (x, g) = inputs(&d, 1);
++    compare(pair(&opt, 0.01, (x.clone(), None), g.clone()));
++    assert_eq!(count(), 0);
++
++    let aborted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++        let _: Result<(), Error> = window.run(|| {
++            let _staged = opt.step(0.01, x.clone(), g.clone(), None);
++            assert_eq!(count(), 1);
++            std::panic::resume_unwind(Box::new(()))
++        });
++    }));
++    assert!(aborted.is_err());
++    assert!(opt.1.pending(None).is_none());
++    assert_eq!(count(), 0);
++
++    let results = window.run(|| {
++        assert!(window.run(|| ()).is_err());
++        StreamId::allocate().executes(|| assert!(opt.1.pending(None).is_none()));
++        thread::scope(|scope| {
++            scope.spawn(|| {
++                window
++                    .run(|| assert!(opt.1.pending(None).is_none()))
++                    .unwrap();
++            });
++        });
++        let mut results = Vec::new();
++        // A real optimizer fallback must first drain all accepted jobs.
++        results.push(pair(&opt, 0.01, (x.clone(), None), g.clone()));
++        assert_eq!(count(), 1);
++        let (p, mut state) = Fused::default().step(0.01, x, g.clone(), None);
++        let prior = &mut state.as_mut().unwrap().momentum;
++        prior.max_moment_2 = Some(prior.moment_2.clone());
++        results.push(pair(&opt, 0.01, (p, state), g));
++        assert_eq!(count(), 0);
++        for i in 0..MAX_GROUP + 1 {
++            let (x, g) = inputs(&d, i);
++            results.push(pair(&opt, 0.02, (x, None), g));
++        }
++        assert_eq!(count(), 1);
++        results
++    })?;
++    assert_eq!(count(), 0);
++    assert!(opt.1.pending(None).is_none());
++    results.into_iter().for_each(compare);
++    Ok(())
++}
++
++#[test]
++fn restored_live_moments_survive_alternating_replay_and_eager_steps() -> Result<(), Error> {
++    let d = Device::cuda(0);
++    assert!(crate::_cube::eager_cuda(&d));
++    let initial = MlpWeights {
++        inputs: 1,
++        hidden: 1,
++        outputs: 2,
++        data: vec![0.25; 6],
++    };
++    let config = DqnConfig {
++        sync_every: 2,
++        ..Default::default()
++    };
++    let make = || Dqn::new(Mlp::from_weights(&initial, &d)?, &d, config);
++    let mut eager = make()?;
++    let mut replay = make()?;
++    let sample = |action| Transition {
++        observation: Discrete::new([0.5f32], [0, 1]),
++        action,
++        info: (),
++        next: Step::terminal(Discrete::new([0.], []), 0.),
++    };
++    let a = eager.prepare_returns(&[&sample(0)], &[0.75])?;
++    let b = eager.prepare_returns(&[&sample(1)], &[-0.25])?;
++    let mut graph = replay.prepare_cuda_update(&a)?;
++    eager.update_prepared(&a)?;
++    replay.restore(&eager.checkpoint().unwrap()).unwrap();
++    let frozen = replay.clone();
++    let before = frozen.model().export()?;
++    for _ in 0..2 {
++        let steps = [(&b, 0.002), (&a, 0.003), (&b, 0.001)];
++        let actual = graph.fit(&mut replay, &steps)?;
++        for ((batch, rate), report) in steps.into_iter().zip(actual) {
++            assert_eq!(eager.at_rate(rate).prepared(batch)?, report);
++        }
++        assert_eq!(eager.model().export()?, replay.model().export()?);
++        assert_eq!(eager.target().export()?, replay.target().export()?);
++        assert_eq!(eager.update_prepared(&b)?, replay.update_prepared(&b)?);
++        assert_eq!(eager.model().export()?, replay.model().export()?);
++        assert_eq!(frozen.model().export()?, before);
++        assert_eq!(frozen.updates(), 1);
++    }
++    Ok(())
++}
+diff --git a/burn/src/_adam/cube/live.rs b/burn/src/_adam/cube/live.rs
+new file mode 100644
+index 0000000..67e0c15
+--- /dev/null
++++ b/burn/src/_adam/cube/live.rs
+@@ -0,0 +1,161 @@
++//! Keep Burn's optimizer and its parameter IDs intact. Its erased Fused
++//! and the learner share a window, never a global or thread-local queue.
++use super::{Job, Jobs, MAX_GROUP, drain};
++use crate::{_adam::fused::Fused, _capture::Snapshot, Error};
++use burn::optim::{GradientsParams, ModuleOptimizer};
++use cubecl_environment::stream::StreamId;
++use std::{
++    ops::{Deref, DerefMut},
++    sync::{
++        Arc, Mutex,
++        atomic::{AtomicBool, Ordering},
++    },
++    thread::{self, ThreadId},
++};
++
++#[derive(Clone)]
++pub(crate) struct LearnerOptimizer {
++    inner: ModuleOptimizer,
++    window: Arc<Window>,
++}
++
++impl From<Fused> for LearnerOptimizer {
++    fn from(mut adam: Fused) -> Self {
++        let window = Arc::new(Window::new());
++        adam.1.window = Some(Arc::clone(&window));
++        Self {
++            inner: adam.into(),
++            window,
++        }
++    }
++}
++
++// Ordinary optimizers, including the replica and checkpoint paths, use
++// Burn directly. Their calls never open a window.
++impl Deref for LearnerOptimizer {
++    type Target = ModuleOptimizer;
++    fn deref(&self) -> &Self::Target {
++        &self.inner
++    }
++}
++
++impl DerefMut for LearnerOptimizer {
++    fn deref_mut(&mut self) -> &mut Self::Target {
++        &mut self.inner
++    }
++}
++
++impl LearnerOptimizer {
++    // Preserve the same consuming interface as ModuleOptimizer. Loading a
++    // checkpoint associates every saved context with this fresh Fused.
++    #[allow(clippy::wrong_self_convention)]
++    pub(crate) fn from_bytes(
++        mut self,
++        bytes: burn_pack::Bytes,
++    ) -> Result<Self, crate::RecordError> {
++        self.inner = self.inner.from_bytes(bytes)?;
++        Ok(self)
++    }
++
++    // Only the sealed replay model has been checked for trainable floats,
++    // unique IDs and absence of reparameterizations. Its Module::map does
++    // not read updated weights until the whole step has been submitted.
++    pub(crate) fn replay<M: Snapshot>(
++        &mut self,
++        rate: f64,
++        model: M,
++        grads: GradientsParams,
++    ) -> Result<M, Error> {
++        self.window.run(|| self.inner.step(rate, model, grads))
++    }
++}
++
++pub(super) struct Window {
++    active: AtomicBool,
++    owner: Mutex<Option<(ThreadId, StreamId)>>,
++    jobs: Jobs,
++}
++
++impl Window {
++    fn new() -> Self {
++        Self {
++            active: AtomicBool::new(false),
++            owner: Mutex::new(None),
++            jobs: Arc::new(Mutex::new(Vec::with_capacity(MAX_GROUP))),
++        }
++    }
++
++    pub(super) fn pending(&self, job: Option<&Job>) -> Option<Jobs> {
++        if !self.active.load(Ordering::Acquire) {
++            return None;
++        }
++        let stream = StreamId::current();
++        if *self.owner.lock().ok()? != Some((thread::current().id(), stream)) {
++            return None;
++        }
++        if let Some(job) = job {
++            let [out, ..] = &job.writes;
++            if job.reads.iter().chain(&job.writes).any(|tensor| {
++                tensor.handle.stream != stream
++                    || tensor.handle.service != out.handle.service
++                    || tensor.device != out.device
++            }) {
++                // Retain the original CubeCL dependency path for foreign
++                // streams and submit the preceding prefix before fallback.
++                drain(&self.jobs);
++                return None;
++            }
++        }
++        Some(Arc::clone(&self.jobs))
++    }
++
++    fn run<T>(&self, step: impl FnOnce() -> T) -> Result<T, Error> {
++        let thread = thread::current().id();
++        let stream = StreamId::current();
++        let mut owner = self.owner.lock().map_err(|_| Error::Output)?;
++        if let Some((current, _)) = *owner {
++            drop(owner);
++            if current == thread {
++                return Err(Error::Cuda("nested live Adam update"));
++            }
++            // A different clone is using its window. This thread's jobs
++            // cannot enter that window and keep the ordinary eager path.
++            return Ok(step());
++        }
++        *owner = Some((thread, stream));
++        self.active.store(true, Ordering::Release);
++        drop(owner);
++        let guard = Reset(self);
++        let output = step();
++        if StreamId::current() != stream {
++            return Err(Error::Cuda("changed stream during live Adam update"));
++        }
++        drain(&self.jobs);
++        drop(guard);
++        Ok(output)
++    }
++}
++
++struct Reset<'a>(&'a Window);
++
++impl Drop for Reset<'_> {
++    fn drop(&mut self) {
++        // On unwind discard the unsubmitted tail along with the staged
++        // optimizer. The replay's SyncOnFailure covers earlier launches.
++        self.0
++            .jobs
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner)
++            .clear();
++        let mut owner = self
++            .0
++            .owner
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner);
++        self.0.active.store(false, Ordering::Release);
++        *owner = None;
++    }
++}
++
++#[cfg(all(test, not(feature = "cpu"), not(feature = "fusion")))]
++mod tests;
+diff --git a/burn/src/_adam/cube/tests.rs b/burn/src/_adam/cube/tests.rs
+index 3f0b930..07074a9 100644
+--- a/burn/src/_adam/cube/tests.rs
++++ b/burn/src/_adam/cube/tests.rs
+@@ -21,7 +21,7 @@ fn pending(opt: &Fused) -> usize {
+ 
+ type Update<const D: usize> = (Tensor<D>, Option<AdamState<D>>);
+ 
+-fn pair<const D: usize>(
++pub(super) fn pair<const D: usize>(
+     opt: &Fused,
+     rate: f64,
+     (x, state): Update<D>,
+@@ -31,7 +31,7 @@ fn pair<const D: usize>(
+     [opt.step(rate, x, g, state), expected]
+ }
+ 
+-fn compare<const D: usize>([(x, a), (y, b)]: [Update<D>; 2]) {
++pub(super) fn compare<const D: usize>([(x, a), (y, b)]: [Update<D>; 2]) {
+     assert_eq!(x.into_data(), y.into_data());
+     let a = a.unwrap().momentum;
+     let b = b.unwrap().momentum;
+@@ -40,7 +40,7 @@ fn compare<const D: usize>([(x, a), (y, b)]: [Update<D>; 2]) {
+     assert_eq!(a.moment_2.into_data(), b.moment_2.into_data());
+ }
+ 
+-fn inputs(d: &Device, i: usize) -> (Tensor<2>, Tensor<2>) {
++pub(super) fn inputs(d: &Device, i: usize) -> (Tensor<2>, Tensor<2>) {
+     // The largest operand is neither first nor last in a full group.
+     let (rows, cols) = (i + 2, if i % 3 == 1 { 257 } else { 5 });
+     let x = Tensor::full([rows, cols], i as f32 + 0.25, d);
+diff --git a/burn/src/_adam/cube.rs b/burn/src/_adam/cube.rs
+index a8eb457..cb9d106 100644
+--- a/burn/src/_adam/cube.rs
++++ b/burn/src/_adam/cube.rs
+@@ -155,7 +155,7 @@ impl Job {
+ 
+     fn submit(self, _batch: &Queue) {
+         #[cfg(feature = "profile-graph")]
+-        if let Some(batch) = _batch.jobs.upgrade() {
++        if let Some(batch) = _batch.pending(Some(&self)) {
+             let mut buffer = batch
+                 .lock()
+                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+@@ -195,14 +195,22 @@ impl Job {
+     }
+ }
+ 
+-// Only a recorder with a fresh, private optimizer can create a live
+-// queue. Dropping its flush handle disables batching on every clone.
++#[cfg(feature = "profile-live-adam")]
++pub(crate) mod live;
++
++#[cfg(feature = "profile-graph")]
++type Jobs = std::sync::Arc<std::sync::Mutex<Vec<Job>>>;
++
++// A private recording owns its flush handle. A live learner shares only
++// the permission to open a short, thread- and stream-bound window.
+ #[derive(Clone, Default)]
+ pub(super) struct Queue {
+     #[cfg(feature = "profile-graph")]
+     jobs: std::sync::Weak<std::sync::Mutex<Vec<Job>>>,
+     #[cfg(feature = "profile-graph")]
+     scheduled: bool,
++    #[cfg(feature = "profile-live-adam")]
++    window: Option<std::sync::Arc<live::Window>>,
+ }
+ 
+ // Keep the launch argument count bounded for deep networks.
+@@ -210,10 +218,19 @@ pub(super) struct Queue {
+ const MAX_GROUP: usize = 4;
+ 
+ impl Queue {
++    #[cfg(feature = "profile-graph")]
++    fn pending(&self, _job: Option<&Job>) -> Option<Jobs> {
++        #[cfg(feature = "profile-live-adam")]
++        if let Some(window) = &self.window {
++            return window.pending(_job);
++        }
++        self.jobs.upgrade()
++    }
++
+     pub(super) fn flush(&self) {
+         #[cfg(feature = "profile-graph")]
+         if !self.scheduled
+-            && let Some(queue) = self.jobs.upgrade()
++            && let Some(queue) = self.pending(None)
+         {
+             drain(&queue);
+         }
+@@ -226,11 +243,13 @@ impl Queue {
+     }
+ 
+     #[cfg(feature = "profile-graph")]
+-    fn deferred(scheduled: bool) -> (Self, std::sync::Arc<std::sync::Mutex<Vec<Job>>>) {
++    fn deferred(scheduled: bool) -> (Self, Jobs) {
+         let data = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Job>::with_capacity(MAX_GROUP)));
+         let control = Self {
+             jobs: std::sync::Arc::downgrade(&data),
+             scheduled,
++            #[cfg(feature = "profile-live-adam")]
++            window: None,
+         };
+         (control, data)
+     }
+diff --git a/burn/src/_adam.rs b/burn/src/_adam.rs
+index a4c91c8..d4add76 100644
+--- a/burn/src/_adam.rs
++++ b/burn/src/_adam.rs
+@@ -36,9 +36,14 @@ mod cube;
+ pub(crate) use cube::rolling;
+ mod fused;
+ 
++#[cfg(feature = "profile-live-adam")]
++pub(crate) use cube::live::LearnerOptimizer;
++#[cfg(not(feature = "profile-live-adam"))]
++pub(crate) type LearnerOptimizer = ModuleOptimizer;
++
+ /// All Burn learners, including checkpoint reloads, use the same Adam configuration and the same serialized AdamState.
+-pub(crate) fn optimizer() -> ModuleOptimizer {
+-    ModuleOptimizer::from(fused::Fused::default())
++pub(crate) fn optimizer() -> LearnerOptimizer {
++    LearnerOptimizer::from(fused::Fused::default())
+ }
+ 
+ // Only fresh fits over a private snapshot can defer parameter writes.
+diff --git a/burn/src/_capture/gradient/group.rs b/burn/src/_capture/gradient/group.rs
+index 993171b..bccbcea 100644
+--- a/burn/src/_capture/gradient/group.rs
++++ b/burn/src/_capture/gradient/group.rs
+@@ -1,11 +1,8 @@
+ //! Reuse the recorded gradient across one private optimizer transaction.
+ //! The next input refresh saves the preceding loss before overwriting it.
+-use super::{Gradient, Slots, Snapshot, raw};
++use super::{Gradient, LearnerOptimizer, Slots, Snapshot, raw};
+ use crate::{_adam::parameters, _capture::SyncOnFailure, _cube::refresh, Error};
+-use burn::{
+-    backend::{DType, TensorMetadata},
+-    optim::ModuleOptimizer,
+-};
++use burn::backend::{DType, TensorMetadata};
+ use burn_cubecl::tensor::CubeTensor;
+ 
+ pub(crate) struct Group<'a, M> {
+@@ -61,7 +58,7 @@ impl<M: Snapshot> Group<'_, M> {
+     pub(crate) fn step(
+         &mut self,
+         model: &mut M,
+-        optimizer: &mut ModuleOptimizer,
++        optimizer: &mut LearnerOptimizer,
+         rate: f64,
+         sources: impl IntoIterator<Item = CubeTensor>,
+     ) -> Result<(), Error> {
+diff --git a/burn/src/_capture/gradient.rs b/burn/src/_capture/gradient.rs
+index d1cfe64..e22f421 100644
+--- a/burn/src/_capture/gradient.rs
++++ b/burn/src/_capture/gradient.rs
+@@ -5,12 +5,13 @@ mod group;
+ 
+ use super::{Recording, Snapshot};
+ use crate::{
++    _adam::LearnerOptimizer,
+     _cube::{raw, refresh::Inputs},
+     Device, Error,
+ };
+ use burn::{
+     module::{ModuleVisitor, Param, ParamId},
+-    optim::{GradientsParams, ModuleOptimizer},
++    optim::GradientsParams,
+     tensor::Tensor,
+ };
+ use burn_cubecl::tensor::CubeTensor;
+@@ -249,12 +250,15 @@ impl PendingRoots {
+     fn optimize<M: Snapshot>(
+         &mut self,
+         model: &M,
+-        optimizer: &mut ModuleOptimizer,
++        optimizer: &mut LearnerOptimizer,
+         rate: f64,
+         grads: GradientsParams,
+         loss: &Tensor<1>,
+     ) -> Result<(M, Option<CubeTensor>), Error> {
+         let count = grads.len();
++        #[cfg(feature = "profile-live-adam")]
++        let next = optimizer.replay(rate, model.clone(), grads)?;
++        #[cfg(not(feature = "profile-live-adam"))]
+         let next = optimizer.step(rate, model.clone(), grads);
+         let seed = self
+             .account(count, loss)?
+@@ -363,7 +367,7 @@ impl<M: Snapshot> Gradient<M> {
+     pub(crate) fn update(
+         &mut self,
+         model: &mut M,
+-        optimizer: &mut ModuleOptimizer,
++        optimizer: &mut LearnerOptimizer,
+         rate: f64,
+         sources: impl IntoIterator<Item = CubeTensor>,
+     ) -> Result<f32, Error> {
+diff --git a/burn/src/_checkpoint.rs b/burn/src/_checkpoint.rs
+index 4323976..03f3349 100644
+--- a/burn/src/_checkpoint.rs
++++ b/burn/src/_checkpoint.rs
+@@ -94,7 +94,7 @@ impl Spec {
+ 
+ pub(crate) struct Restored<M> {
+     pub model: M,
+-    pub optimizer: ModuleOptimizer,
++    pub optimizer: crate::_adam::LearnerOptimizer,
+     pub target: Option<M>,
+     pub updates: u64,
+ }
+diff --git a/burn/src/dqn.rs b/burn/src/dqn.rs
+index 09a5fda..404779d 100644
+--- a/burn/src/dqn.rs
++++ b/burn/src/dqn.rs
+@@ -5,7 +5,6 @@
+ use crate::_inference::Inference;
+ use crate::_network::{check_rate, check_slots, check_width, matrix, read};
+ use crate::{Device, Error, Network};
+-use burn::optim::ModuleOptimizer;
+ use mcts::rl::control::{Behavior, DecisionRule, Error as DataError};
+ use mcts::rl::{
+     BatchInput, BatchPolicy, Decision, Discrete, Policy, PricedDecision, PricedDecisions,
+@@ -262,7 +261,7 @@ pub struct Dqn<M> {
+     config: DqnConfig,
+     online: M,
+     target: M,
+-    optimizer: ModuleOptimizer,
++    optimizer: crate::_adam::LearnerOptimizer,
+     devices: crate::_parallel::Devices,
+     updates: u64,
+ }
+diff --git a/burn/src/latent.rs b/burn/src/latent.rs
+index 241835a..01947e8 100644
+--- a/burn/src/latent.rs
++++ b/burn/src/latent.rs
+@@ -10,7 +10,6 @@ use crate::{Checkpoint, Device, Error, RecordError};
+ use _batch::Targets;
+ use burn::module::Module;
+ use burn::nn::Linear;
+-use burn::optim::ModuleOptimizer;
+ pub use mcts::rl::latent::{Shape, Turn, Weights};
+ use mcts::rl::{
+     Discrete, Sequence, Transition,
+@@ -100,7 +99,7 @@ impl Default for Units {
+ /// Train all layers together by computing gradients through the observation history and the imagined trajectory. One optimizer step gives every sequence equal weight, including short tails.
+ pub struct Trainer<U = f64> {
+     model: Model,
+-    optimizer: ModuleOptimizer,
++    optimizer: crate::_adam::LearnerOptimizer,
+     devices: Devices,
+     shape: Shape<U>,
+     rate: f64,
+diff --git a/burn/src/planning.rs b/burn/src/planning.rs
+index 0995d33..57b002d 100644
+--- a/burn/src/planning.rs
++++ b/burn/src/planning.rs
+@@ -5,7 +5,6 @@
+ use crate::_inference::Inference;
+ use crate::_network::{check_rate, check_width};
+ use crate::{Device, Error, Network};
+-use burn::optim::ModuleOptimizer;
+ use mcts::rl::training::Learner;
+ 
+ mod _batch;
+@@ -159,7 +158,7 @@ pub struct PolicyValue<M, C = ()> {
+     device: Device,
+     actions: usize,
+     rate: f64,
+-    optimizer: ModuleOptimizer,
++    optimizer: crate::_adam::LearnerOptimizer,
+     mover: bool,
+     devices: crate::_parallel::Devices,
+ }
+diff --git a/burn/src/ppo.rs b/burn/src/ppo.rs
+index 1ca4372..338e21d 100644
+--- a/burn/src/ppo.rs
++++ b/burn/src/ppo.rs
+@@ -11,7 +11,6 @@
+ use crate::_checkpoint::Kind;
+ use crate::_network::{check_rate, check_width};
+ use crate::{Device, Error, Network};
+-use burn::optim::ModuleOptimizer;
+ use mcts::rl::returns::ReturnPlan;
+ use mcts::rng::Rng;
+ use std::sync::Arc;
+@@ -124,7 +123,7 @@ pub type CategoricalPpo<M> = ActorCritic<M, usize>;
+ /// A shared actor and critic with Adam. Construct a [`Ppo`] for continuous actions or a [`CategoricalPpo`] for discrete ones.
+ pub struct ActorCritic<M, A> {
+     network: M,
+-    optimizer: ModuleOptimizer,
++    optimizer: crate::_adam::LearnerOptimizer,
+     devices: crate::_parallel::Devices,
+     config: PpoConfig,
+     device: Device,
+diff --git a/bench/compare/tests/q_control/test_control_dispatch.py b/bench/compare/tests/q_control/test_control_dispatch.py
+index 5f0c6c3..e4adf6a 100644
+--- a/bench/compare/tests/q_control/test_control_dispatch.py
++++ b/bench/compare/tests/q_control/test_control_dispatch.py
+@@ -143,7 +143,33 @@ class Dispatch(unittest.TestCase):
+         header["build"] = {}
+         self.assertEqual(traces.check_dispatch(report, header, 2), {})
+ 
+-    def test_grouped_adam_is_exact_and_exclusive_to_fixed_graphs(self):
++    def test_live_adam_requires_one_group_and_zero_scalar_kernels(self):
++        spec = {"engine": "gradient", "steps": 3}
++        build = dict.fromkeys(
++            ("eager_cuda", "cube_adam", "grouped_adam", "split_adam_kernels", "live_adam"),
++            True,
++        )
++        header = {"problem": {"spec": spec}, "build": build}
++        kernels = {"step_kernel_group_x": {"calls": 6}}
++        report = {"kernel_breakdown": kernels}
++        self.assertEqual(
++            traces.check_dispatch(report, header, 2),
++            {"step_kernel_": 6, "step_kernel_group_": 6},
++        )
++        kernels["step_kernel_x"] = {"calls": 1}
++        with self.assertRaisesRegex(ValueError, "expected 6 step_kernel_"):
++            traces.check_dispatch(report, header, 2)
++        kernels["step_kernel_group_x"]["calls"] = 5
++        with self.assertRaisesRegex(ValueError, "expected 6 step_kernel_group_"):
++            traces.check_dispatch(report, header, 2)
++        spec["engine"] = "burn"
++        with self.assertRaisesRegex(ValueError, "expected 24 step_kernel_"):
++            traces.check_dispatch(report, header, 2)
++        kernels.clear()
++        kernels["step_kernel_x"] = {"calls": 24}
++        self.assertEqual(traces.check_dispatch(report, header, 2)["step_kernel_group_"], 0)
++
++    def test_grouped_adam_is_exact_on_legacy_binaries(self):
+         spec = {"engine": "graph", "steps": 3}
+         build = {"eager_cuda": True, "cube_adam": True, "grouped_adam": True}
+         header = {"problem": {"spec": spec}, "build": build}
+diff --git a/bench/compare/training/control_profile_checks.py b/bench/compare/training/control_profile_checks.py
+index c284003..e9bba17 100644
+--- a/bench/compare/training/control_profile_checks.py
++++ b/bench/compare/training/control_profile_checks.py
+@@ -272,10 +272,13 @@ def check_dispatch(report, header, repeat, operation="train"):
+             expected["weighted_slope_"] = steps if spec["batch"] > 1 else 0
+     if operation == "train" and build.get("cube_adam"):
+         # Two affine layers with a weight and a bias apiece.
+-        # A replay with its own optimizer can batch the four updates.
+-        grouped = spec["engine"] in ("graph", "rolling") and build.get("grouped_adam")
+-        if rolling and not (grouped and build.get("split_adam_kernels")):
+-            raise ValueError("rolling requires grouped Adam")
++        # The live optimizer can batch only the recorded gradient path.
++        live = spec["engine"] == "gradient" and build.get("live_adam")
++        grouped = (spec["engine"] in ("graph", "rolling") or live) and build.get(
++            "grouped_adam"
++        )
++        if (rolling or live) and not (grouped and build.get("split_adam_kernels")):
++            raise ValueError(f"{spec['engine']} requires grouped Adam")
+         expected["step_kernel_"] = steps if grouped else 4 * steps
+         if build.get("split_adam_kernels"):
+             # The total above includes both symbols. The subset also
+diff --git a/burn/bench/metadata.rs b/burn/bench/metadata.rs
+index ca8ff3d..1e2969d 100644
+--- a/burn/bench/metadata.rs
++++ b/burn/bench/metadata.rs
+@@ -35,6 +35,7 @@ pub fn build(_device: &Device) -> Value {
+         "cube_adam": cfg!(feature="cube-adam"),
+         "joint_rows": cfg!(all(feature="profile-graph",feature="cube-lt")),
+         "grouped_adam": cfg!(all(feature="profile-graph",feature="cube-adam")),
++        "live_adam": cfg!(feature="profile-live-adam"),
+         "split_adam_kernels": cfg!(feature="cube-adam"),
+         "packed_checks": cfg!(feature="cube-adam"),
+         "grouped_refresh": cfg!(all(feature="profile-graph",feature="cube-loss",feature="cube-adam")),

@@ -1,0 +1,684 @@
+diff --git a/burn/Cargo.toml b/burn/Cargo.toml
+index 0878157..9af689c 100644
+--- a/burn/Cargo.toml
++++ b/burn/Cargo.toml
+@@ -26,6 +26,8 @@ profile-graph = ["cuda-graph"]
+ profile-rolling = ["profile-graph", "cube-adam", "cube-loss", "cube-root"]
+ # Fixed-layout inference and supervised gradients for MCTS and policy learners.
+ cuda-graph = ["cuda-fast", "cuda-interop"]
++# Capture ordered DQN roots alongside the supervised gradient.
++profile-root-gradient = ["profile-rolling"]
+ resident = ["cuda-interop", "search", "dep:mcts-device"]
+ # One optimizer step per parameter on supported eager f32 tensors.
+ cube-adam = ["cuda-interop"]
+diff --git a/burn/src/dqn/_batch.rs b/burn/src/dqn/_batch.rs
+index 142f493..56eb292 100644
+--- a/burn/src/dqn/_batch.rs
++++ b/burn/src/dqn/_batch.rs
+@@ -367,6 +367,18 @@ pub(super) use recorded::Stack;
+ mod tests;
+ 
+ impl Batch {
++    #[cfg(feature = "profile-root-gradient")]
++    pub(super) fn ordered_selector(&self) -> Option<Rule> {
++        let live = self.successors.as_ref()?;
++        if self.actions.current.is_tracked()
++            || !matches!(live.root, Readout::Weighted(RootRule::Argmax))
++            || !matches!(live.support, Support::Order(_))
++        {
++            return None;
++        }
++        Some(live.selector)
++    }
++
+     #[cfg(feature = "profile-graph")]
+     pub(super) fn uses_host_projection(&self) -> bool {
+         self.successors
+diff --git a/burn/src/dqn/_replay/roots/tests.rs b/burn/src/dqn/_replay/roots/tests.rs
+new file mode 100644
+index 0000000..e52b5e4
+--- /dev/null
++++ b/burn/src/dqn/_replay/roots/tests.rs
+@@ -0,0 +1,257 @@
++//! Eager CUDA checks for the public training path. Inspect the selected
++//! objective too, so an accidental fallback cannot make these comparisons pass.
++use super::super::{Objective, Replay};
++use super::*;
++use crate::{_cube::refresh::tests::mark_stale, CudaUpdate, Mlp, MlpWeights};
++use burn::module::Module;
++use cubecl_environment::stream::StreamId;
++
++fn model(d: &Device, data: [f64; 8]) -> Result<Mlp, Error> {
++    Mlp::from_weights(
++        &MlpWeights {
++            inputs: 1,
++            hidden: 1,
++            outputs: 3,
++            data: data.to_vec(),
++        },
++        d,
++    )
++}
++
++fn learner(d: &Device, rule: Rule) -> Result<Dqn<Mlp>, Error> {
++    Dqn::new(
++        model(d, [0., 0., 0., 0., 0., 0., 1., 1.])?,
++        d,
++        DqnConfig {
++            rule,
++            gamma: 1.,
++            sync_every: 2,
++            ..Default::default()
++        },
++    )
++}
++
++fn live(state: f32, legal: &[usize]) -> Row<[f32; 1], ()> {
++    Row {
++        observation: Discrete::new([0.], [0, 1, 2]),
++        action: 0,
++        next: Step::new(Discrete::new([state], legal), 0.),
++        info: (),
++    }
++}
++
++fn compare(agent: &Dqn<Mlp>, reference: &Dqn<Mlp>) -> Result<(), Error> {
++    assert_eq!(agent.updates(), reference.updates());
++    assert_eq!(agent.model().export()?, reference.model().export()?);
++    assert_eq!(agent.target().export()?, reference.target().export()?);
++    Ok(())
++}
++
++#[test]
++fn equal_selectors_respect_legal_order_and_distinct_critics() -> Result<(), Error> {
++    let d = Device::cuda(0);
++    assert!(crate::_cube::eager_cuda(&d));
++    let a = live(0., &[2, 1]);
++    let b = live(0., &[1, 2]);
++    for rule in [Rule::Double, Rule::Dqn] {
++        let mut agent = learner(&d, rule)?;
++        let batch = agent.prepare_with_rule(&[&a], Readout::Argmax)?;
++        let mut replay = Replay::record(agent.model(), &d, &batch)?;
++        let initial = agent.clone();
++        // Fresh online and target share read-only source handles.
++        let first = replay.update(&mut agent, &batch, 0.01)?;
++        assert_eq!((first.step, first.synced, first.loss), (1, false, 0.5));
++        assert_eq!(agent.target().export()?, initial.target().export()?);
++        assert_eq!(initial.model().export()?, initial.target().export()?);
++        // Reuse without the example, with new IDs, parameters and labels.
++        drop(batch);
++        for (row, double_loss) in [(&a, 2.5), (&b, 1.5)] {
++            let mut other = learner(&d, rule)?;
++            other.target = model(&d, [0., 0., 0., 0., 0., 0., 2., -3.])?.valid();
++            let frozen = other.clone();
++            let data = other.prepare_with_rule(&[row], Readout::Argmax)?;
++            assert_eq!(
++                replay.select(&other, [&data].into_iter()).1,
++                Objective::Roots
++            );
++            let result = replay.update(&mut other, &data, 0.02)?;
++            assert_eq!(
++                result.loss,
++                if rule == Rule::Double {
++                    double_loss
++                } else {
++                    1.5
++                }
++            );
++            assert_eq!(other.target().export()?, frozen.target().export()?);
++            assert_eq!(frozen.updates(), 0);
++        }
++    }
++    Ok(())
++}
++
++#[test]
++fn mixed_edges_manual_sync_and_checkpoint_keep_the_live_clocks() -> Result<(), Error> {
++    let d = Device::cuda(0);
++    assert!(crate::_cube::eager_cuda(&d));
++    let a = live(0., &[2, 1]);
++    let b = live(1., &[1, 2]);
++    let mut closed = a.clone();
++    closed.next = Step::terminal(Discrete::new([f32::NAN], []), -0.5);
++    for rule in [Rule::Dqn, Rule::Double] {
++        let mut agent = learner(&d, rule)?;
++        let mixed = agent.prepare_with_rule(&[&a, &closed, &b], Readout::Argmax)?;
++        let full = agent.prepare_with_rule(&[&b, &b, &a], Readout::Argmax)?;
++        let mut replay = Replay::record(agent.model(), &d, &mixed)?;
++        let mut expected = learner(&d, rule)?;
++        let mut taken = b.clone();
++        taken.action = 1;
++        let prior = expected.prepare_returns(&[&taken], &[-1.])?;
++        for _ in 0..2 {
++            expected
++                .at_rate(0.2)
++                .with_target_sync(false)
++                .prepared(&prior)?;
++        }
++        assert_ne!(expected.model().export()?, expected.target().export()?);
++        agent
++            .restore(&expected.checkpoint().map_err(|_| Error::Output)?)
++            .map_err(|_| Error::Output)?;
++        assert_eq!(
++            replay.select(&agent, [&mixed, &full].into_iter()).1,
++            Objective::Roots
++        );
++        let steps = [(&mixed, 0.01), (&full, 0.03), (&mixed, 0.005)];
++        let reports = replay.fit(&mut agent, &steps)?;
++        assert_eq!(reports.len(), steps.len());
++        for ((batch, rate), report) in steps.into_iter().zip(reports) {
++            assert_eq!(expected.at_rate(rate).prepared(batch)?, report);
++        }
++        compare(&agent, &expected)?;
++        assert_eq!(
++            agent.update_prepared(&full)?,
++            expected.update_prepared(&full)?
++        );
++        compare(&agent, &expected)?;
++    }
++    Ok(())
++}
++
++#[test]
++fn unsupported_groups_use_the_original_supervised_tape() -> Result<(), Error> {
++    let d = Device::cuda(0);
++    assert!(crate::_cube::eager_cuda(&d));
++    let mut agent = learner(&d, Rule::Double)?;
++    let sample = live(0., &[1, 2]);
++    let live = agent.prepare_with_rule(&[&sample], Readout::Argmax)?;
++    let mut replay = Replay::record(agent.model(), &d, &live)?;
++    let fixed = agent.prepare_returns(&[&sample], &[1.5])?;
++    let ties = agent.prepare_with_rule(&[&sample], Readout::GREEDY)?;
++    let prior = agent.prepare_with_rule(
++        &[&sample],
++        mcts::rl::control::ActionPrior::new(
++            mcts::root::PriorUpdate::new(1.).with_max_kl(0.1),
++            |_: &Discrete<[f32; 1], usize>, id: &usize| *id as f64,
++        ),
++    )?;
++    assert!(
++        prior
++            .data
++            .single()
++            .ok_or(Error::Output)?
++            .uses_host_projection()
++    );
++    let foreign =
++        StreamId::allocate().executes(|| agent.prepare_with_rule(&[&sample], Readout::Argmax))?;
++    let mut expected = agent.clone();
++    for fallback in [&fixed, &ties, &prior, &foreign] {
++        assert_eq!(
++            replay.select(&agent, [&live, fallback].into_iter()).1,
++            Objective::Labels
++        );
++        let actual = replay.fit(&mut agent, &[(&live, 0.01), (fallback, 0.02)])?;
++        assert_eq!(
++            actual,
++            [
++                expected.at_rate(0.01).prepared(&live)?,
++                expected.at_rate(0.02).prepared(fallback)?
++            ]
++        );
++        compare(&agent, &expected)?;
++    }
++    let mut fixed_graph = Replay::record(agent.model(), &d, &fixed)?;
++    assert_eq!(
++        fixed_graph.select(&agent, [&live].into_iter()).1,
++        Objective::Labels
++    );
++    Ok(())
++}
++
++#[test]
++fn failed_suffix_cannot_advance_a_target_or_leak_moments() -> Result<(), Error> {
++    let d = Device::cuda(0);
++    assert!(crate::_cube::eager_cuda(&d));
++    let mut agent = learner(&d, Rule::Double)?;
++    let sample = live(1., &[2, 1]);
++    let good = agent.prepare_with_rule(&[&sample], Readout::Argmax)?;
++    let bad = agent.prepare_with_rule(&[&sample], Readout::Argmax)?;
++    let mut replay = Replay::record(agent.model(), &d, &good)?;
++    agent.update_prepared(&good)?;
++    let mut expected = agent.clone();
++    let steps = [(&good, 0.03), (&good, 0.01)];
++    let foreign = StreamId::allocate();
++    assert!(matches!(
++        foreign.executes(|| replay.fit(&mut agent, &steps)),
++        Err(Error::Cuda(_))
++    ));
++    assert_eq!(
++        replay.fit(&mut agent, &[(&good, 0.01), (&good, f64::NAN)]),
++        Err(Error::InvalidRate)
++    );
++    agent.updates = u64::MAX - 1;
++    assert_eq!(replay.fit(&mut agent, &steps), Err(Error::InvalidInterval));
++    agent.updates = 1;
++    let fields = bad.data.single().ok_or(Error::Output)?.recorded_inputs()?;
++    mark_stale(fields.get(3).ok_or(Error::Output)?);
++    assert!(matches!(
++        replay.fit(&mut agent, &[(&good, 0.03), (&bad, 0.01)]),
++        Err(Error::Cuda(_) | Error::Output)
++    ));
++    compare(&agent, &expected)?;
++    let actual = replay.fit(&mut agent, &steps)?;
++    assert_eq!(
++        actual,
++        [
++            expected.at_rate(0.03).prepared(&good)?,
++            expected.at_rate(0.01).prepared(&good)?
++        ]
++    );
++    compare(&agent, &expected)
++}
++
++#[test]
++fn overflowing_an_unchosen_legal_branch_invalidates_the_whole_fit() -> Result<(), Error> {
++    let d = Device::cuda(0);
++    assert!(crate::_cube::eager_cuda(&d));
++    let mut agent = Dqn::new(
++        model(&d, [1., 0., 0., 0., -2., 0., 1., 0.])?,
++        &d,
++        DqnConfig {
++            gamma: 1.,
++            ..Default::default()
++        },
++    )?;
++    let offered = live(f32::MAX, &[1, 2]);
++    let masked = live(f32::MAX, &[1]);
++    let good = agent.prepare_with_rule(&[&masked], Readout::Argmax)?;
++    let bad = agent.prepare_with_rule(&[&offered], Readout::Argmax)?;
++    let mut replay = Replay::record(agent.model(), &d, &good)?;
++    let expected = agent.clone();
++    assert_eq!(
++        replay.fit(&mut agent, &[(&good, 0.01), (&bad, 0.01)]),
++        Err(Error::NonFiniteLoss)
++    );
++    compare(&agent, &expected)?;
++    assert_eq!(replay.update(&mut agent, &good, 0.01)?.loss, 0.5);
++    Ok(())
++}
+diff --git a/burn/src/dqn/_replay/roots.rs b/burn/src/dqn/_replay/roots.rs
+new file mode 100644
+index 0000000..d6c19e8
+--- /dev/null
++++ b/burn/src/dqn/_replay/roots.rs
+@@ -0,0 +1,135 @@
++//! Reuse the ordinary Bellman objective in a private supervised recording.
++//! Only the eager, ordered argmax case is known to need no host projection.
++use super::{
++    Batch, CubeTensor, Device, Dqn, Error, Gradient, PreparedBatch, Snapshot, Target, Tensor, raw,
++};
++use crate::dqn::{DqnConfig, Row, Rule};
++use burn::module::{ModuleVisitor, Param};
++use mcts::{
++    rl::{Discrete, Step},
++    root::Rule as Readout,
++};
++
++pub(super) struct Tape<M> {
++    pub(super) gradient: Gradient<M>,
++    selector: Rule,
++}
++
++fn selector(batch: &PreparedBatch) -> Option<Rule> {
++    // A foreign caller's inputs remain supported by the supervised path.
++    // No device operations may have been submitted when choosing a route.
++    batch.check_recording().ok()?;
++    batch.data.single()?.ordered_selector()
++}
++
++// Snapshot implementations are sealed. Both the template and the live
++// target are visited in module order. Inputs checks every refreshed shape,
++// dtype, device and destination binding along with the online parameters.
++fn fields(batch: &Batch, target: &impl Snapshot) -> Result<Vec<CubeTensor>, Error> {
++    struct Frozen {
++        slots: Vec<CubeTensor>,
++        invalid: bool,
++    }
++    impl ModuleVisitor for Frozen {
++        fn enter_module(&mut self, _: &str, kind: &str) {
++            self.invalid |= kind == "Reparameterization";
++        }
++        fn visit_float<const D: usize>(&mut self, p: &Param<Tensor<D>>) {
++            let x = p.val();
++            if !x.is_autodiff()
++                && !x.is_require_grad()
++                && let Some(value) = raw(&x)
++            {
++                self.slots.push(value);
++            } else {
++                self.invalid = true;
++            }
++        }
++    }
++    let mut frozen = Frozen {
++        slots: batch.recorded_inputs()?,
++        invalid: false,
++    };
++    let count = frozen.slots.len();
++    target.visit(&mut frozen);
++    if frozen.invalid || frozen.slots.len() == count {
++        return Err(Error::Dimensions);
++    }
++    Ok(frozen.slots)
++}
++
++impl<M: Snapshot> Tape<M> {
++    pub(super) fn record(
++        initial: &M,
++        device: &Device,
++        example: &PreparedBatch,
++    ) -> Result<Option<Self>, Error> {
++        let Some(rule) = selector(example) else {
++            return Ok(None);
++        };
++        let rows = example.rows();
++        let (inputs, outputs) = (initial.inputs(), initial.outputs());
++        if rows > u32::MAX as usize / 32
++            || rows
++                .checked_mul(inputs.max(outputs))
++                .is_none_or(|n| n > u32::MAX as usize / size_of::<f32>())
++        {
++            return Ok(None);
++        }
++        // Allocate private slots even when target.valid() originally aliased
++        // the learner. The example supplies only the layout and selector.
++        let observation = || Discrete::new(vec![0f32; inputs], [0]);
++        let row = Row {
++            observation: observation(),
++            action: 0,
++            info: (),
++            next: Step::new(observation(), 0.),
++        };
++        let config = DqnConfig {
++            rule,
++            gamma: 1.,
++            ..Default::default()
++        };
++        let batch = Batch::new(
++            &vec![&row; rows],
++            inputs,
++            outputs,
++            config,
++            Readout::Argmax,
++            device,
++        )?;
++        let target = initial.snapshot(device)?.valid();
++        let slots = fields(&batch, &target)?;
++        let gradient = Gradient::record(device, initial, slots, move |model| {
++            // The target is detached. Even after a sync both roles read
++            // their own private slots. Never infer equality from the clock.
++            batch.loss(model, Some(Target::Independent(&target)), None)
++        })?;
++        Ok(Some(Self {
++            gradient,
++            selector: rule,
++        }))
++    }
++
++    pub(super) fn accepts<'a>(
++        &self,
++        agent: &Dqn<M>,
++        mut batches: impl Iterator<Item = &'a PreparedBatch>,
++    ) -> bool {
++        agent.config.rule == self.selector
++            && agent.target.layout() == agent.online.layout()
++            && batches.all(|b| selector(b) == Some(self.selector))
++    }
++}
++
++pub(super) fn sources<M: Snapshot>(
++    agent: &Dqn<M>,
++    batch: &Batch,
++) -> Result<Vec<CubeTensor>, Error> {
++    // Full rows alias their read-only sources. For a compact batch the
++    // existing row gather preserves legal order and zero edge discounts.
++    fields(&batch.dense_snapshot(&agent.device, None)?, &agent.target)
++}
++
++#[cfg(all(test, not(feature = "cpu"), not(feature = "fusion")))]
++mod tests;
+diff --git a/burn/src/dqn/_replay.rs b/burn/src/dqn/_replay.rs
+index e1ce772..bd96f1c 100644
+--- a/burn/src/dqn/_replay.rs
++++ b/burn/src/dqn/_replay.rs
+@@ -34,13 +34,55 @@ fn inputs(actions: &Actions, labels: &Tensor<2>) -> Result<[CubeTensor; 3], Erro
+     ])
+ }
+ 
++#[cfg(feature = "profile-root-gradient")]
++mod roots;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Objective {
++    Labels,
++    #[cfg(feature = "profile-root-gradient")]
++    Roots,
++}
++
++impl Objective {
++    fn sources<M: Snapshot>(
++        self,
++        agent: &Dqn<M>,
++        data: &Batch,
++        synced: bool,
++    ) -> Result<impl Iterator<Item = CubeTensor> + use<M>, Error> {
++        let (labels, roots) = match self {
++            Self::Labels => {
++                // Only a copy inside this fit proves equality after a restore
++                // or manual override. Host priors still read predictions here.
++                let target = if synced {
++                    Target::Synchronized(&agent.target)
++                } else {
++                    Target::Independent(&agent.target)
++                };
++                let values = data.targets(&agent.online, Some(target))?;
++                (
++                    Some(inputs(&data.actions, &values)?),
++                    Vec::<CubeTensor>::new(),
++                )
++            }
++            #[cfg(feature = "profile-root-gradient")]
++            Self::Roots => (None, roots::sources(agent, data)?),
++        };
++        Ok(labels.into_iter().flatten().chain(roots))
++    }
++}
++
+ pub(super) struct Replay<M> {
+     gradient: Gradient<M>,
++    #[cfg(feature = "profile-root-gradient")]
++    roots: Option<roots::Tape<M>>,
+     rows: usize,
+ }
+ 
+ impl<M: Snapshot> Replay<M> {
+-    pub(super) fn record(initial: &M, device: &Device, rows: usize) -> Result<Self, Error> {
++    fn record(initial: &M, device: &Device, example: &PreparedBatch) -> Result<Self, Error> {
++        let rows = example.rows();
+         if !crate::_cube::eager_cuda(device) {
+             return Err(Error::Cuda("recording an update without eager CUDA"));
+         }
+@@ -59,7 +101,28 @@ impl<M: Snapshot> Replay<M> {
+         let gradient = Gradient::record(device, initial, inputs(&actions, &labels)?, |model| {
+             actions.loss(model, labels.clone(), None)
+         })?;
+-        Ok(Self { gradient, rows })
++        Ok(Self {
++            gradient,
++            #[cfg(feature = "profile-root-gradient")]
++            roots: roots::Tape::record(initial, device, example)?,
++            rows,
++        })
++    }
++
++    // Choose before any launch. Never retry a failed recording or replay
++    // with a different objective, or split a transactional fit into runs.
++    fn select<'a>(
++        &mut self,
++        _agent: &Dqn<M>,
++        _batches: impl Iterator<Item = &'a PreparedBatch>,
++    ) -> (&mut Gradient<M>, Objective) {
++        #[cfg(feature = "profile-root-gradient")]
++        if let Some(tape) = self.roots.as_mut()
++            && tape.accepts(_agent, _batches)
++        {
++            return (&mut tape.gradient, Objective::Roots);
++        }
++        (&mut self.gradient, Objective::Labels)
+     }
+ 
+     fn checked<'a>(
+@@ -86,13 +149,9 @@ impl<M: Snapshot> CudaUpdate<Dqn<M>> for Replay<M> {
+     ) -> Result<Update, Error> {
+         self.gradient.check(&agent.device)?;
+         let data = self.checked(agent, batch, rate)?;
+-        let targets = data.targets(&agent.online, Some(Target::Independent(&agent.target)))?;
+-        let loss = self.gradient.update(
+-            &mut agent.online,
+-            &mut agent.optimizer,
+-            rate,
+-            inputs(&data.actions, &targets)?,
+-        )?;
++        let (gradient, objective) = self.select(agent, std::iter::once(batch));
++        let sources = objective.sources(agent, data, false)?;
++        let loss = gradient.update(&mut agent.online, &mut agent.optimizer, rate, sources)?;
+         Ok(agent.finish(loss, None))
+     }
+ 
+@@ -114,25 +173,15 @@ impl<M: Snapshot> CudaUpdate<Dqn<M>> for Replay<M> {
+             self.checked(agent, batch, rate)?;
+         }
+ 
++        let (gradient, objective) = self.select(agent, steps.iter().map(|&(b, _)| b));
+         let mut staged = agent.stage();
+         let mut reports: Vec<Update> = Vec::with_capacity(steps.len());
+-        let losses = self.gradient.fit(steps.len(), |group, i| {
++        let losses = gradient.fit(steps.len(), |group, i| {
+             let &(batch, rate) = steps.get(i).ok_or(Error::Dimensions)?;
+             let data = batch.data.single().ok_or(Error::Dimensions)?;
+-            // Only a copy within this fit proves equality after a restore or manual override.
+-            let target = if reports.last().is_some_and(|u| u.synced) {
+-                Target::Synchronized(&staged.target)
+-            } else {
+-                Target::Independent(&staged.target)
+-            };
+-            // A host prior projection still reads predictions here.
+-            let targets = data.targets(&staged.online, Some(target))?;
+-            group.step(
+-                &mut staged.online,
+-                &mut staged.optimizer,
+-                rate,
+-                inputs(&data.actions, &targets)?,
+-            )?;
++            let synced = reports.last().is_some_and(|u| u.synced);
++            let sources = objective.sources(&staged, data, synced)?;
++            group.step(&mut staged.online, &mut staged.optimizer, rate, sources)?;
+             reports.push(staged.finish(0., None));
+             Ok(())
+         })?;
+@@ -157,6 +206,6 @@ impl<M: Snapshot> PrepareCudaUpdate for Dqn<M> {
+     ) -> Result<impl CudaUpdate<Self> + use<M>, Error> {
+         self.compatible(example)?;
+         example.data.single().ok_or(Error::Dimensions)?;
+-        Replay::record(&self.online, &self.device, example.rows())
++        Replay::record(&self.online, &self.device, example)
+     }
+ }
+diff --git a/bench/compare/tests/q_control/test_control_dispatch.py b/bench/compare/tests/q_control/test_control_dispatch.py
+index 5f0c6c3..d257300 100644
+--- a/bench/compare/tests/q_control/test_control_dispatch.py
++++ b/bench/compare/tests/q_control/test_control_dispatch.py
+@@ -271,6 +271,26 @@ class Dispatch(unittest.TestCase):
+         traces.check_gemm(report, header, 1, "train", "gemm")
+         self.assertEqual(traces.check_dispatch(report, header, 1), counts)
+ 
++    def test_gradient_root_refresh_accounts_for_whole_group_fallback(self):
++        spec = dict(engine="gradient", method="double", boundary="fit",
++                    steps=6, group_steps=3, sync=1, batch=1)
++        data = {"spec": spec, "samples": [{"discount": x} for x in [1, 1, 1, 1, 1, 0]]}
++        build = dict(eager_cuda=True, grouped_refresh=True,
++                     reuse_synced_scores=True, root_gradient=True)
++        header = {"problem": data, "build": build}
++        groups = {"refresh_kernel_x": {"calls": 9}, "gemm": {"calls": 48}}
++        report = {"kernel_breakdown": groups}
++        # 6 online + 5 target + 4 selectors, then 6 backward passes.
++        traces.check_dispatch(report, header, 1)
++        traces.check_gemm(report, header, 1, "train", "gemm")
++        groups["refresh_kernel_x"]["calls"] = 6
++        with self.assertRaisesRegex(ValueError, "expected 9 refresh_kernel_"):
++            traces.check_dispatch(report, header, 1)
++        data["samples"][0]["discount"] = 0
++        traces.check_dispatch(report, header, 1)
++        spec["method"] = "returns"
++        traces.check_dispatch(report, header, 1)
++
+     def test_gradient_refresh_is_one_launch_per_step_only_on_new_binaries(self):
+         spec = {"engine": "gradient", "steps": 3}
+         build = {"eager_cuda": True, "grouped_refresh": True}
+diff --git a/bench/compare/training/control_profile_checks.py b/bench/compare/training/control_profile_checks.py
+index c284003..6fe6d4b 100644
+--- a/bench/compare/training/control_profile_checks.py
++++ b/bench/compare/training/control_profile_checks.py
+@@ -161,6 +161,25 @@ def check_graphs(report, header, repeat, operation):
+         raise ValueError("unexpected refresh count outside recorded groups")
+ 
+ 
++def _root_updates(data, build):
++    # q_control always uses ordered argmax for bootstrap rows and prepares
++    # its layout from batch zero. A single incompatible batch sends the
++    # entire transactional group through the original supervised tape.
++    spec = data["spec"]
++    if spec["engine"] != "gradient" or not build or not build.get("root_gradient"):
++        return set()
++    live = _live_counts(data)
++    if not live[0]:
++        return set()
++    width = 1 if spec["boundary"] == "step" else spec.get("group_steps", len(live))
++    return {
++        step
++        for start in range(0, len(live), width)
++        if all(live[start : start + width])
++        for step in range(start, min(start + width, len(live)))
++    }
++
++
+ def passes(data, operation, build=None):
+     """Forward and backward counts for a single two-layer control request."""
+     if operation == "infer":
+@@ -185,7 +204,11 @@ def passes(data, operation, build=None):
+             # The target clock spans groups. Each group can prove equality
+             # only after its own first target copy, including on closed rows.
+             width = spec.get("group_steps", train)
+-            extra -= sum(i % width != 0 and i % spec["sync"] == 0 for i in live)
++            recorded = _root_updates(data, build)
++            extra -= sum(
++                i not in recorded and i % width != 0 and i % spec["sync"] == 0
++                for i in live
++            )
+     return train + extra, train
+ 
+ 
+@@ -265,7 +288,9 @@ def check_dispatch(report, header, repeat, operation="train"):
+     ):
+         # The same refresh launch also saves the previous loss after
+         # the first update in a gradient fit.
+-        expected["refresh_kernel_"] = steps
++        # Recorded roots have 6 columns, 4 target and 4 online tensors.
++        # The optional preceding loss is still within the second chunk.
++        expected["refresh_kernel_"] = steps + len(_root_updates(data, build))
+     if operation == "train" and build.get("row_losses"):
+         expected["selected_huber_"] = steps
+         if build.get("weighted_slope"):
+diff --git a/burn/bench/metadata.rs b/burn/bench/metadata.rs
+index ca8ff3d..aab2c70 100644
+--- a/burn/bench/metadata.rs
++++ b/burn/bench/metadata.rs
+@@ -48,6 +48,7 @@ pub fn build(_device: &Device) -> Value {
+         "autotune": cfg!(feature="autotune"),
+         "resident": cfg!(feature="resident"),
+         "profile_graph": cfg!(feature="profile-graph"),
++        "root_gradient": cfg!(feature="profile-root-gradient"),
+         "profile_rolling": cfg!(feature="profile-rolling"),
+         "eager_cuda": eager_cuda,
+         "mlp_plan": cfg!(feature="mlp-plan")

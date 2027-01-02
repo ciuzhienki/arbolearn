@@ -1,0 +1,20 @@
+--- a/control.rs
++++ b/candidate.rs
+@@ -48,5 +48,4 @@
+     for i in 0..actions {
+         let w = priors[start + i];
+-        valid = valid && (w == -1.0 || (w >= 0.0 && w <= f64::MAX));
+         if w >= 0.0 {
+             support += 1;
+@@ -54,7 +53,10 @@
+             peak = peak.max(w);
+             mass += w;
++        } else {
++            // Also rejects NaN. Positive infinity is checked once below.
++            valid = valid && w == -1.0;
+         }
+     }
+-    valid = valid && (!chance || support == 0 || peak > 0.0);
++    valid = valid && peak <= f64::MAX && (!chance || support == 0 || peak > 0.0);
+     let scale = prior_scale(peak, actions);
+     if scale != 1.0 {

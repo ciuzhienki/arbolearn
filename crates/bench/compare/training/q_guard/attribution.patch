@@ -1,0 +1,199 @@
+--- a/burn/bench/q_control/gate.rs
++++ b/burn/bench/q_control/gate.rs
+@@ -179,6 +179,155 @@
+     ])
+ }
+
++fn score_policy(data: &Problem, policy: &Policy) -> Result<Value> {
++    let returns = data
++        .model
++        .evaluate_policy(policy, data.spec.gamma, HORIZON)?;
++    let start = returns
++        .get(data.model.start())
++        .ok_or("missing reset return")?;
++    let mut mean = 0.;
++    for &s in &data.live {
++        mean += returns.get(s).ok_or("missing state score")?;
++    }
++    mean /= data.live.len() as f64;
++    Ok(json!({"mean":mean,"start":start,"policy":policy}))
++}
++
++// Scratch diagnostics for frozen checkpoint readouts. No training input changes.
++type Table = Vec<Vec<f64>>;
++
++fn counts(data: &Problem, steps: usize) -> Result<Vec<Vec<usize>>> {
++    let mut result = vec![vec![0; data.output_width()]; data.input_width()];
++    transitions(data, steps, |row| {
++        *result
++            .get_mut(row.observation.state)
++            .and_then(|r| r.get_mut(row.action))
++            .ok_or("invalid count pair")? += 1;
++        Ok(())
++    })?;
++    Ok(result)
++}
++
++fn average(left: &Table, right: &Table) -> Table {
++    left.iter()
++        .zip(right)
++        .map(|(a, b)| a.iter().zip(b).map(|(&x, &y)| (x + y) * 0.5).collect())
++        .collect()
++}
++
++fn restrict(data: &Problem, direct: &Policy, search: &Policy, rows: &Table) -> Result<Policy> {
++    let mut gains = vec![0.; direct.len()];
++    for (&s, values) in data.live.iter().zip(rows) {
++        let score = |policy: &Policy| -> Result<f64> {
++            let action = policy
++                .get(s)
++                .copied()
++                .flatten()
++                .ok_or("missing live action")?;
++            let slot = data
++                .legal
++                .get(s)
++                .ok_or("missing mask")?
++                .iter()
++                .position(|&a| a == action)
++                .ok_or("invalid slot")?;
++            Ok(*values.get(slot).ok_or("missing action value")?)
++        };
++        *gains.get_mut(s).ok_or("invalid state")? = score(search)? - score(direct)?;
++    }
++    guarded(direct, search, &gains, &gains)
++}
++
++fn audit(
++    data: &Problem,
++    validation: &Problem,
++    steps: usize,
++    q: &[Vec<f64>],
++    models: &Models,
++    choices: &[(&'static str, Policy); 6],
++) -> Result<Value> {
++    use super::{backup, effects};
++    let [(_, direct), (_, search), ..] = choices;
++    let mut max_q = vec![0.; direct.len()];
++    for (&s, row) in data.live.iter().zip(q) {
++        *max_q.get_mut(s).ok_or("missing live state")? = row
++            .iter()
++            .copied()
++            .reduce(f64::max)
++            .ok_or("missing Q score")?;
++    }
++    let f = &models.full;
++    let b = &models.held;
++    let p = &models.pooled;
++    let estimate = |model: &Mdp| model.evaluate_policy(direct, 1., HORIZON - 1);
++    let vf = estimate(f)?;
++    let vb = estimate(b)?;
++    let ff = backup(data, f, 1., &vf)?;
++    let fb = backup(data, f, 1., &vb)?;
++    let bf = backup(data, b, 1., &vf)?;
++    let bb = backup(data, b, 1., &vb)?;
++    let pp = backup(data, p, 1., &estimate(p)?)?;
++    let within = average(&ff, &bb);
++    let crossed = average(&fb, &bf);
++    let mut extra = Vec::new();
++    for (name, values) in [
++        ("bb", &bb),
++        ("pp", &pp),
++        ("within", &within),
++        ("crossed", &crossed),
++    ] {
++        extra.push((name, restrict(data, direct, search, values)?));
++    }
++    for (name, values) in [
++        ("all_ff", &ff),
++        ("all_pp", &pp),
++        ("all_within", &within),
++        ("all_crossed", &crossed),
++    ] {
++        extra.push((name, data.policy(values)?));
++    }
++    // All readouts, including alternative ones, are immutable before consulting T.
++    let gamma = data.spec.gamma;
++    let t = &data.model;
++    let vt = t.evaluate_policy(direct, gamma, HORIZON - 1)?;
++    let mut extras = Map::new();
++    for (name, policy) in extra {
++        extras.insert(name.into(), score_policy(data, &policy)?);
++    }
++    let mut losses = Map::new();
++    let uniform = direct
++        .iter()
++        .map(|a| {
++            if a.is_some() {
++                1. / data.live.len() as f64
++            } else {
++                0.
++            }
++        })
++        .collect::<Vec<_>>();
++    for (name, policy) in choices {
++        if *name == "direct" {
++            continue;
++        }
++        let mean = effects(t.compare_policies_from(&uniform, direct, policy, gamma, HORIZON)?)?;
++        let start = effects(t.compare_policies(direct, policy, gamma, HORIZON)?)?;
++        losses.insert((*name).into(), json!({"mean":mean,"start":start}));
++    }
++    Ok(json!({
++        "legal":data.legal,"live":data.live,"n_f":counts(data,steps)?,"n_b":counts(validation,steps)?,
++        "table":{
++            "q":q,"fq":backup(data,f,1.,&max_q)?,"pq":backup(data,p,1.,&max_q)?,
++            "tq":backup(data,t,gamma,&max_q)?,"ft":backup(data,f,1.,&vt)?,
++            "tt":backup(data,t,gamma,&vt)?,"tf":backup(data,t,gamma,&vf)?,
++            "ff":ff,"fb":fb,"bf":bf,"bb":bb,"pp":pp,
++            "ee":backup(data,&models.even,1.,&estimate(&models.even)?)?,
++            "oo":backup(data,&models.odd,1.,&estimate(&models.odd)?)?
++        },
++        "losses":losses,"extra":extras
++    }))
++}
++
+ pub(super) fn checkpoint(
+     data: &Problem,
+     validation: &Problem,
+@@ -187,26 +336,23 @@
+ ) -> Result<Value> {
+     let models = fit(data, validation, steps)?;
+     let choices = decide(&data.legal, q, &models)?;
+-    // Seal all six policies before using any true-model outcome.
++    let detail = if std::env::var_os("MCTS_GUARD_AUDIT").is_some() {
++        Some(audit(data, validation, steps, q, &models, &choices)?)
++    } else {
++        None
++    };
+     let mut scores = Map::new();
+     for (name, policy) in choices {
+-        let returns = data
+-            .model
+-            .evaluate_policy(&policy, data.spec.gamma, HORIZON)?;
+-        let start = returns
+-            .get(data.model.start())
+-            .ok_or("missing reset return")?;
+-        let mut mean = 0.;
+-        for &s in &data.live {
+-            mean += returns.get(s).ok_or("missing state score")?;
+-        }
+-        mean /= data.live.len() as f64;
+-        scores.insert(
+-            name.into(),
+-            json!({"mean":mean, "start":start, "policy":policy}),
+-        );
++        scores.insert(name.into(), score_policy(data, &policy)?);
++    }
++    let mut output = json!({"steps":steps,"policies":scores});
++    if let Some(detail) = detail {
++        output
++            .as_object_mut()
++            .ok_or("audit object")?
++            .insert("audit".into(), detail);
+     }
+-    Ok(json!({"steps":steps,"policies":scores}))
++    Ok(output)
+ }
+
+ #[cfg(test)]

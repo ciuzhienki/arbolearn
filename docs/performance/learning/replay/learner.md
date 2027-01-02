@@ -1,0 +1,29 @@
+# Late Double DQN Interventions Across Three Tasks
+
+Freeze before new panels. The exploratory case uses fit 31, test 913, and stays separate. An initial port accidentally set unseen priority mass to 1034. Restore the original value 1029 (error 1, power 0.5). Apply power 1 to feedback. The corrected pilot matches all three archived braking test rewards, step totals, and failed start IDs. Require those checks before aggregating new results.
+
+## Fits
+
+Run two groups A (i = 0..7) and B (i = 8..15). Fit seed 8710307 + 113i, test seed 14370001 + 13001i. Retain every fit. Each group covers Braking (discount 0.95, limit 24), CartPole-v1 (0.95, limit 500), and four-job Dispatch (1, limit 4, changing action masks). All dynamics and rewards are the existing task implementations. Use each task's original evaluation success rule (stopped, survived the cap, attained optimal cost). Compare mean undiscounted episode reward on 128 reserved starts. Use differences within seed, standard errors across the 16 independent fit seeds per task, and separate panel means. Report the number of gains, ties, and losses. Keep all failures. Do not pool reward scales across tasks.
+
+Collect 4,096 uniform transitions from seed + 1 per task and seed. Train a width-32 MLP with the original input and action dimensions. Double DQN uses Huber, Adam, rate 0.003, target sync every 64 updates, and prioritized replay (64 draws with replacement from seed + 2 per update) with the original floor and full uniform correction. All interventions share parameters, Adam moments, target, and replay state through 512 updates. The 256, 512, and 1,024 snapshots are Quarter, Half, and Flat. Use Burn Flex CPU, one worker. No speed comparisons.
+
+## Direct Interventions
+
+Compare Flat minus Half as a replication. For the following two diagnostic controls, force the exact suffix draws, order, and importance weights from Flat. No feedback from these controls reaches Flat. Hold freezes the target network at 512 but retains online action selection. Fixed uses the entire 512 target including action selection and trains on those supplied returns. Verify same signed errors on the first suffix batch and identical Flat and Hold models up to the first later sync. Check that the target stays fixed. Compare Hold against Flat and Fixed against Hold. These are controlled effects conditional on the Flat training data, with no claim about their own evolving replay law.
+
+Compare three separately adaptive continuations to Flat. Uniform replaces all priorities by one and stops updating them. Rate uses cosine decay from 0.003 to 0.0003 over the 512 suffix steps. Soft uses 10% epsilon-greedy backups in the suffix. Keep all other settings fixed. All final policies act greedily.
+
+## Export and Stopping
+
+The primary portable candidate is Average minus Flat. Average the online weights after each post-512 target sync (576 to 1,024, eight exports) in f64, then load one f32 model. Keep only a running sum and the current export, eight model reads plus one final load. No additional training or simulator queries and one model per decision. Report parameter count by task. Evaluate once on new starts and compare to Flat without choosing a schedule from those scores.
+
+At test seed + 1,009 evaluate each of Quarter, Half, Flat, and Average on the same 32 independent validation starts. Use `select_by_return` to retain the earlier candidate on ties. Leave the training data unchanged. Freeze every choice before any test evaluation. Early stops at 512 and returns Quarter if Half does not improve over Quarter. Otherwise choose among Quarter, Half, and Flat. Post always compares those three. Pair compares Half with Flat and Export compares Flat with Average. Both latter choices cost 64 validation episodes, an equal-episode comparison. Compare Export against Flat and Pair. Charge the actual validation steps, model evaluations, and 512 or 1,024 optimizer calls for each rule. Each rollout decision uses one model inference row. Collection costs 4,096 additional environment steps. Test work is separate. In the study all branches run to completion even after recording a stop. Share identical validation reports. No changes to defaults from a single task or a seed-specific remedy.
+
+## Mechanism Checks
+
+Evaluate every frozen greedy readout on recorded transitions. Report mean signed TD errors (target minus prediction) and RMSE for live rows, terminal rows with positive rewards, and terminal rows with zero or negative rewards. These are in-sample diagnostics using the policy's own greedy target. A smaller residual need not imply a higher realized return. Count additional inference rows, without collecting new transitions.
+
+For every braking start successful at 512 and unsuccessful at 1,024, trace the 1,024 policy again and verify exact episode agreement. At its first missed immediate stop, if any, compare the network scores to the actual action's one-step target (exact dynamics and greedy bootstrap) and to the highest immediate stop reward. Classify whether this backup also favors continuing, count ties separately, and compare against the observed suffix. Report how the earlier and alternative policies rank stopping at that same state. Treat these event counts as diagnostics clustered within fits. Distinguish backup extrapolation, error fitting that backup, and finite-horizon execution. A high predicted continuation can reflect the training convention of bootstrapping a time limit.
+
+Independently, scan each failed path backwards to its last state admitting any successful continuation. At each state enumerate actions and check reachability by exact depth-limited search with the remaining real cap. The taken action at this boundary must fail. Record unresolved cases at 100,000 simulator calls per path. Neither search nor these state labels enter any policy decision. Report diagnostic model calls and environment steps separately.

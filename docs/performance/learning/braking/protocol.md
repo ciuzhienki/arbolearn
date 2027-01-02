@@ -1,0 +1,26 @@
+# Recheck Late Double DQN Degradation in Offline Braking
+
+We fixed the design after the initial observation and before collecting the repeated pilot and replication data. The text has been edited for clarity. The incident was 126 to 73 stops at updates 512 and 1,024 (seed 31, evaluation 913, Flex CPU, corrected linear priority). The incident is a regression witness. The existing CPU-fast study in docs/performance/learning.md observed 122.36 to 118.68 stops over 28 other seeds. It also tested a rate and root intervention on 128 seeds. Neither panel enters this test.
+
+## Fixed Protocol
+
+Run the unchanged 4,096-row replay, 64 draws per update, 64-update target sync, gamma 0.95 and alpha = beta = 1 in crates/burn/examples/braking/offline/priority.rs. Use the existing Flex CPU backend, one worker, the same seed for all training arms, and unchanged replay and initialization streams. Run through 1,024 updates. Each fit starts afresh.
+
+- Repeat the captured seed 31 and test starts 913 twice under every arm, checking exact agreement. Report separately. Exclude both runs from the estimates.
+- Replication A uses i = 0 through 11 and replication B uses i = 12 through 23. Fit seeds are 6230101 + 97 i. Test seeds are 8730101 + 10007 i. Reserve 128 starts per fit for testing, with a 24-step cap. Use these same starts across all arms and checkpoints.
+- Validation uses 32 common starts at test seed + 1009 per checkpoint. Repeat the decision on an independent 32 starts at test seed + 2017. The first validation split is primary. The second only assesses repeatability. Neither split supplies transitions, returns, or model updates to training.
+- Rotate the three arms in the listed order by i modulo 3. Pilot order stays fixed. Flat uses the current greedy rule and constant 0.003. Joint uses the published Schedule with anneal and soften enabled. Cosine uses the library `cosine_decay` over all 1,024 steps, inherited endpoints 0.003 and 0.0003, and the same greedy rule as Flat. Joint changes two things. Its comparison cannot identify either effect alone. No tuning or replacement seeds.
+
+## Decisions, Evaluation, and Cost
+
+Freeze greedy snapshots at updates 256, 512, and 1,024. At 512 compare the first two by `select_by_return` on paired validation episodes. If the mean at 512 does not strictly improve over 256, stop now and return 256. Otherwise proceed to 1,024 and keep the highest mean across the three. Prefer the earlier checkpoint in a tie. The early decision is recorded before continuing the shadow fit. A shadow run always finishes. No reserved test scores are calculated until all choices in that fit are fixed.
+
+Compare to fixed 256, 512, and 1,024 with no validation, post-training `select_by_return`, and conservative post-training `PairedGate::select` with family risk 0.05 per fit and split, fallback 256. The gate is a comparator, with no promise about repeated deployments. Undiscounted reward telescopes to initial absolute position minus final absolute position minus 0.04 per step plus the terminal adjustment. Initial distance is between 0.4 and 1.2, final distance at most 2.08 (speed bounded by 0.48, escape above 1.6), the adjustment is in [-1, 1.2]. Use conservative bounds [-4, 2.5].
+
+Charge each rule separately in optimizer updates, draws, and simulator steps. Charge for inspecting later checkpoints even when an earlier policy wins. Early stopping spends 512 or 1,024 updates and 64 or 96 validation episodes, plus 4,096 collection steps. Post-training spends 1,024 updates and 96 validation episodes. Fixed rules spend their full training budgets. The actual study pays for all 1,024 updates, both validation splits, three tests, and diagnostic rollouts, with one shared dataset per seed. Do not equate training updates to simulator steps, nor claim equal environment cost. This study estimates decision quality with extra simulator access.
+
+## Readout
+
+The primary replication contrast is the paired change in Flat mean test reward from 512 to 1,024. Show both replication means and the pooled seed-level differences. Report paired SE and the number of gains, ties, and losses per independent fit. Also show stop count differences, timeouts, escapes, lost stops, and recoveries. Preserve every seed and all failed start indices. Show effects of Joint and Cosine at 1,024 compared with Flat at 1,024, then early and post-training selections relative to both fixed 512 and fixed 1,024. Report split agreement and decisions. Keep both panels regardless of sign. No promotion to a default from this single task.
+
+For Flat only, use `EpisodeStart::cross` at the first disagreement of the two snapshots. Let `r_ij` use `i` at the fork and `j` thereafter, with 0 = 512 and 1 = 1,024. Decompose the mean change as half the sum of the two first-action effects `(r10 - r00 + r11 - r01)/2` and the remaining continuation effect. Record the interaction `r11 - r10 - r01 + r00`. Check both diagonals against batched test episodes and log mismatches or unequal policy random-stream use. If mismatches occur, report the scalar diagnostic separately and retain the batched results as primary. Policy interventions alone cannot explain how the network acquired its errors. Training budget and MCTS visits are distinct.

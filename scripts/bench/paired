@@ -1,0 +1,338 @@
+#!/usr/bin/env bash
+# Collect a CPU study on an AArch64 host and, where applicable, on this x86-64 host.
+#
+# usage: bench/paired sweep|portable|changes|clock|system|guarded|churn|opening ARM_HOST
+set -euo pipefail
+case ${1-} in
+sweep | portable | changes | clock | system | guarded | churn | opening) ;;
+*) set -- ;;
+esac
+if (($# != 2)); then
+  echo "usage: $0 sweep|portable|changes|clock|system|guarded|churn|opening ARM_HOST" >&2
+  exit 2
+fi
+host=$2
+arm_cpu=${ARM_CPU:-2}
+cpu=${CPU:-$(python3 -BS -c 'import os; print(min(os.sched_getaffinity(0)))')}
+[[ -n $host && $host != -* && $arm_cpu =~ ^[0-9]+$ && $cpu =~ ^[0-9]+$ ]]
+cd -P "$(dirname "$0")/../.."
+root=$PWD
+mkdir -p archives/lab
+w=$(mktemp -d "$PWD/archives/lab/$1.XXXXXXXX")
+echo "Retaining the sources, transferred inputs and results in $w"
+python3 -BS scripts/measurements.py sources --study "compute-$1" --output "$w/source"
+cd "$w/source"
+export CARGO_NET_OFFLINE=true CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}
+export CARGO_TARGET_DIR=$w/target ZIG_GLOBAL_CACHE_DIR=$w/zig ZIG_LOCAL_CACHE_DIR=$w/zig-local
+
+# Run a fixed study command from stdin. Only the packet directory is sent.
+# Receive partial records on worker failure and retain the compressed journal.
+arm_packet() {
+  local packet=$1 status=0
+  (
+    cd "$packet"
+    printf 'set -euo pipefail\ncpu=%s\n' "$arm_cpu" >launch
+    cat >>launch
+    find . -type f ! -path ./transfer.sha256 -print0 | sort -z | xargs -0 sha256sum >transfer.sha256
+  )
+  tar -C "$packet" -czf - . |
+    ssh -o BatchMode=yes -o ServerAliveInterval=20 -o ServerAliveCountMax=8 "$host" '
+      set -euo pipefail
+      test "$(uname -m)" = aarch64
+      t=$(mktemp -d)
+      trap '\''cd /; rm -rf -- "$t"'\'' EXIT
+      cd "$t"
+      tar -xzf -
+      sha256sum --quiet --strict -c transfer.sha256 >&2
+      status=0
+      bash launch >&2 || status=$?
+      mkdir -p records
+      find records -type f -print0 | sort -z | xargs -0 -r sha256sum >received.sha256
+      tar -czf - records received.sha256
+      exit "$status"
+    ' >"$packet.tar.gz" || status=$?
+  python3 -BS - "$packet" <<'PY'
+from pathlib import Path
+import sys
+import tarfile
+
+dest = Path(sys.argv[1])
+with tarfile.open(f"{dest}.tar.gz", "r:gz") as archive:
+    for item in archive:
+        name = Path(item.name)
+        if (name.is_absolute() or ".." in name.parts or
+                not (item.isfile() or item.isdir()) or
+                not (name == Path("received.sha256") or name.is_relative_to("records"))):
+            raise ValueError("unexpected Arm record")
+    archive.extractall(dest, filter="data")
+PY
+  if [[ -s "$packet/received.sha256" ]] || ((status == 0)); then
+    (cd "$packet" && sha256sum --quiet --strict -c received.sha256)
+  fi
+  return "$status"
+}
+
+system_arm() {
+  local packet=$1
+  mkdir "$packet"
+  cp "$w/arm"/{system-runner,build.json,collect.py} "$d/seeds.txt" "$packet/"
+}
+
+system_merge() {
+  local path
+  for path in "$w" "$1/records"; do
+    cp "$path"/records/*.jsonl.xz "$w/paired/"
+    cp "$path"/records-attempts/*.json "$w/paired-attempts/"
+  done
+}
+
+system_paired() {
+  system_arm "$w/calibration"
+  arm_packet "$w/calibration" <<'ARM'
+RAYON_NUM_THREADS=1 ./system-runner compute:: --test-threads=1
+for panel in develop validation; do
+  python3 -BS collect.py . "$panel" --seeds seeds.txt --records records/records
+done
+ARM
+  mkdir "$w/paired" "$w/paired-attempts"
+  system_merge "$w/calibration"
+  python3 -BS - "$d" "$w/paired" <<'PY'
+from pathlib import Path
+import sys
+
+study = Path(sys.argv[1])
+sys.path.insert(0, str(study))
+import review
+
+review.load(Path(sys.argv[2]), study / "seeds.txt", ("develop", "validation"))
+PY
+  system_arm "$w/confirm"
+  cp -R "$w/calibration/records" "$w/confirm/"
+  arm_packet "$w/confirm" <<'ARM'
+for panel in a b; do
+  python3 -BS collect.py . "$panel" --seeds seeds.txt --records records/records
+done
+ARM
+  for panel in a b; do
+    python3 -BS "$w/build/collect.py" "$w/build" "$panel" --seeds "$d/seeds.txt" --records "$w/records"
+  done
+  system_merge "$w/confirm"
+  python3 -BS "$d/review.py" --sources --retrained --records "$w/paired" --export "$w/tables"
+}
+
+clock_arm() {
+  mkdir "$w/packet"
+  cp "$w/clock-arm" "$w/jobs.tsv" "$w/packet/"
+  arm_packet "$w/packet" <<'ARM'
+mkdir records
+cat /proc/loadavg /proc/pressure/cpu >&2
+taskset -c "$cpu" ./clock-arm <jobs.tsv >records/panels.tsv
+cat /proc/loadavg /proc/pressure/cpu >&2
+gzip -n -5 records/panels.tsv
+ARM
+  python3 -BS "$d/review.py" --fresh "$w/packet/records/panels.tsv.gz"
+  python3 -BS "$root/crates/$d/fresh.py" "$w/packet/records/panels.tsv.gz"
+}
+
+case $1 in
+opening)
+  d=bench/compare/compute/width/opening
+  [[ $(uname -m) == x86_64 ]]
+  rustc --version | grep -F 'rustc 1.101.0 '
+  python3 -BS "$d/test_opening.py"
+  mkdir "$w/packet"
+  tar -czf - -- src "$d" bench/compare/src/othello/{board,state,select}.rs |
+    tar -C "$w/packet" -xzf -
+  arm_packet "$w/packet" <<'ARM'
+export RUSTUP_TOOLCHAIN=1.101.0 TMPDIR="$PWD"
+if ! rustup toolchain list | grep -q '^1\.101\.0-aarch64-'; then
+  export RUSTUP_HOME="$PWD/toolchains" CARGO_HOME="$PWD/cargo"
+  rustup toolchain install 1.101.0 --profile minimal --no-self-update
+fi
+rustc --version | grep -F 'rustc 1.101.0 '
+d=bench/compare/compute/width/opening
+python3 -BS "$d/test_opening.py"
+mkdir records
+bash "$d/repeat.sh" arm "$cpu" records/arm
+ARM
+  python3 -BS - "$root" "$w/packet/records" "$cpu" <<'PY'
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(sys.argv[1]) / "scripts"))
+from measurement.repeat import opening
+
+for part in ("x86", "switch", "review"):
+    opening(Path.cwd(), part, Path(sys.argv[2]), dict(os.environ, cpu=sys.argv[3]))
+PY
+  ;;
+sweep)
+  d=bench/compare/compute/transfer/sweep
+  python3 -BS "$d/test_review.py"
+  python3 -BS "$d/build.py" --work "$w/screen"
+  "$w/screen/worker" --check
+  python3 -BS "$d/repeat.py" --work "$w/repeat" --target both
+  "$w/repeat/native" --check
+  mkdir "$w/records" "$w/packet"
+  taskset -c "$cpu" "$w/screen/worker" >"$w/records/pilot.tsv"
+  taskset -c "$cpu" "$w/repeat/native" >"$w/records/native.tsv"
+  cp "$w/repeat/arm" "$w/packet/"
+  arm_packet "$w/packet" <<'ARM'
+mkdir records
+taskset -c "$cpu" ./arm --check
+taskset -c "$cpu" ./arm >records/arm.tsv
+ARM
+  cp "$w/packet/records/arm.tsv" "$w/records/"
+  python3 -BS "$d/review.py" --records "$w/records" --fresh "$w/tables"
+  ;;
+portable)
+  d=bench/compare/compute/parallel/portable
+  python3 -BS "$d/test_study.py"
+  python3 -BS "$d/prepare.py" libraries "$w/work"
+  python3 -BS "$d/prepare.py" link "$w/work"
+  python3 -BS "$d/study.py" probe "$w/work" "$w/check"
+  arm_packet "$w/check" <<'ARM'
+sha256sum --strict -c packet.sha256
+taskset -c "$cpu" nice -n 15 python3 -BS runner.py probe
+ARM
+  python3 -BS "$d/study.py" fresh "$w/work" "$w/packet" "$w/check/records/runtime.json"
+  arm_packet "$w/packet" <<'ARM'
+sha256sum --strict -c packet.sha256
+taskset -c "$cpu" nice -n 15 python3 -BS runner.py run
+ARM
+  python3 -BS "$d/study.py" review "$w/packet/records" --fresh "$w/tables"
+  ;;
+changes)
+  d=bench/compare/compute/parallel/changes
+  (cd "$d" && sha256sum --quiet --strict -c design.sha256 && sha256sum --quiet --strict -c source.sha256)
+  rustc --edition=2024 --test -Dwarnings -O -Coverflow-checks=yes "$d/test_changes.rs" -o "$w/tests"
+  "$w/tests" --test-threads=1
+  python3 -BS "$d/test_audit.py"
+  python3 -BS "$d/measure.py" build --arch x86_64 --work "$w/host"
+  python3 -BS "$d/measure.py" build --arch aarch64 --work "$w/arm"
+  taskset -c "$cpu" nice -n 15 python3 -BS "$d/measure.py" smoke --work "$w/host" --records "$w/native"
+  export ZIG_GLOBAL_CACHE_DIR="$w/arm/bin/zig" ZIG_LOCAL_CACHE_DIR="$w/arm/bin/local"
+  study=$(realpath "$d")
+  arm_build() {
+    rustc --edition=2024 --target=aarch64-unknown-linux-gnu -Dwarnings \
+      -Ctarget-cpu=neoverse-n1 -Copt-level=3 -Ccodegen-units=1 -Clto=off \
+      -Cstrip=symbols "--remap-path-prefix=$study=changes" \
+      "--remap-path-prefix=$(rustc --print sysroot)=rust" "$@"
+  }
+  arm_build --test -Coverflow-checks=yes "-Clinker=$w/arm/bin/cross-cc" "$study/test_changes.rs" -o "$w/arm-tests"
+  arm_build -Coverflow-checks=no --emit=asm "$study/worker.rs" -o "$w/worker.s"
+  # Only reuse the inspection of the exact vector loops. Review other
+  # compilers as described in changes/reproduce.md before registration.
+  printf '%s  %s\n' 5c64508caec7a4f385a6facb762a408b869fb42f5db810c18b1106ae74d2702f "$w/worker.s" | sha256sum -c -
+  mkdir -p "$w/check/changes" "$w/check/pricing" "$w/check/arm/bin"
+  cp "$w"/arm-tests "$w/check/"
+  cp "$w/arm/identity.json" "$w/check/arm/"
+  cp "$w/arm/bin/worker" "$w/check/arm/bin/"
+  cp "$d"/{measure.py,schedule.py,audit.py,source.sha256} "$w/check/changes/"
+  cp "$d/../pricing"/{plan.py,capture.py,ledger.py,review.py} "$w/check/pricing/"
+  cp -R "$w/check" "$w/packet"
+  arm_packet "$w/check" <<'ARM'
+taskset -c "$cpu" nice -n 15 ./arm-tests --test-threads=1
+taskset -c "$cpu" nice -n 15 python3 -BS changes/measure.py smoke --portable --work arm --records records
+ARM
+  python3 -BS "$d/measure.py" freeze --work "$w/arm" --native "$w/native" --guest "$w/check/records" --assembly "$w/worker.s" --lock "$w/run.json"
+  cp "$w/run.json" "$w/packet/"
+  arm_packet "$w/packet" <<'ARM'
+taskset -c "$cpu" nice -n 15 python3 -BS changes/measure.py run --record --portable --lock run.json --work arm --records records
+ARM
+  cp -R "$w/packet/records" "$w/records"
+  cp -R "$w/native" "$w/records/"
+  cp -R "$w/check/records" "$w/records/guest"
+  python3 -BS "$d/review.py" --records "$w/records" --lock "$w/run.json" --out "$w/tables"
+  ;;
+clock)
+  d=bench/compare/compute/width/clock
+  python3 -BS "$d/build.py" --work "$w" --arm
+  python3 -BS "$d/review.py" --jobs >"$w/jobs.tsv"
+  clock_arm
+  ;;
+system)
+  d=bench/compare/compute/system
+  python3 -BS "$d/stage.py" "$w/build" --build >"$w/build.sha256"
+  diff -u "$d/build.sha256" "$w/build.sha256"
+  RAYON_NUM_THREADS=1 "$w/build/system-runner" compute:: --test-threads=1
+  for panel in develop validation; do
+    python3 -BS "$w/build/collect.py" "$w/build" "$panel" --seeds "$d/seeds.txt" --records "$w/records"
+  done
+  python3 -BS "$d/stage.py" "$w/arm" --arm >"$w/arm.sha256"
+  diff -u "$d/build.sha256" "$w/arm.sha256"
+  system_paired
+  ;;
+guarded)
+  d=bench/compare/compute/system/guarded
+  for arch in x86_64 aarch64; do
+    python3 -BS "$d/build.py" "$w/build-$arch" --arch "$arch"
+    mkdir "$w/$arch"
+    cp "$w/build-$arch"/{system-runner,build.json,study.sha256,base.sha256,seeds.sha256,seeds.txt,runner.py,engine.py,panel.py,model.py,model_base.py,replay.py,collect.py} "$w/$arch/"
+  done
+  (
+    cd "$w/x86_64"
+    python3 -BS runner.py --cpu "$cpu" --check
+    python3 -BS runner.py --cpu "$cpu"
+  )
+  arm_packet "$w/aarch64" <<'ARM'
+mkdir records
+trap 'for mark in checked.json started-*.json; do if [[ -f $mark ]]; then cp "$mark" records/; fi; done' EXIT
+python3 -BS runner.py --cpu "$cpu" --check
+python3 -BS runner.py --cpu "$cpu" --records records/panels
+ARM
+  mkdir "$w/records"
+  cp "$w/x86_64/records/"* "$w/aarch64/records/panels/"* "$w/records/"
+  python3 -BS "$d/review.py" --records "$w/records" --sources --export "$w/summary"
+  ;;
+churn)
+  d=bench/compare/compute/system/churn
+  # A failed registration closes the entire sequence, including its seeds.
+  # Verify the measured source before creating a fresh commitment in this copy.
+  (
+    cd "$d"
+    python3 -BS - <<'PY'
+from pathlib import Path
+from secrets import SystemRandom
+import build
+import panel
+
+source = Path("source.sha256")
+commitment = Path("seeds.sha256")
+raw = Path("seeds.txt")
+original = build.registered()
+old = panel.seeds(raw, commitment.read_text().split()[0])
+random = SystemRandom()
+while True:
+    draws = random.sample(range(10**7, 10**9), len(old))
+    if set(draws).isdisjoint(old):
+        break
+raw.write_text("".join(f"{x}\n" for x in draws))
+digest = build.digest(raw)
+panel.seeds(raw, digest)
+commitment.write_text(f"{digest}  seeds.txt\n")
+updated = build.inventory()
+changed = [b for a, b in zip(original.splitlines(), updated.splitlines(), strict=True) if a != b]
+if len(changed) != 1 or not changed[0].endswith(b"/churn/seeds.sha256"):
+    raise ValueError("unexpected source change during registration")
+source.write_bytes(updated)
+print(f"{digest}  seeds.txt")
+print(f"{build.sha(build.registered())}  source.sha256")
+PY
+  )
+  python3 -BS "$d/build.py" "$w/native" --build
+  RAYON_NUM_THREADS=1 "$w/native/system-runner" compute::churn:: --test-threads=1
+  python3 -BS "$d/build.py" "$w/arm" --arm
+  mkdir "$w/packet"
+  cp "$w/arm"/{system-runner,build.json,study.sha256,runner.py,panel.py,model.py,replay.py,collect.py,base.sha256,seeds.sha256} \
+    "$d/seeds.txt" "$w/packet/"
+  arm_packet "$w/packet" <<'ARM'
+RAYON_NUM_THREADS=1 ./system-runner compute::churn:: --test-threads=1
+for phase in develop validation a b; do
+  python3 -BS runner.py "$phase" --cpu "$cpu" --seeds seeds.txt --records records/panels
+done
+ARM
+  python3 -BS "$d/review.py" --sources --records "$w/packet/records/panels" --export "$w/summary"
+  ;;
+esac

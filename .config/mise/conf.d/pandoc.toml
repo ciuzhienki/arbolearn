@@ -1,0 +1,16 @@
+# TEMPLATE MANAGED
+[env]
+_.path = [".config/pandoc-bin"]
+
+[tools]
+bibtex-tidy = "latest"
+# Install the matching `Pandoc` even when the filter came from the cache.
+"github:lierdakil/pandoc-crossref" = { version = "latest", postinstall = { run = 'bash "$MISE_CONFIG_ROOT/.config/pandoc-bin/pandoc" --version', when = "always" } }
+
+[tasks."update:pandoc"]
+description = "Download the latest pandoc filters and citation style into vendor/pandoc/, the data directory that every conversion passes; a task of this name in mise.toml adds files"
+run = "scripts/update/pandoc"
+
+[tasks."fmt:bib"]
+# bibtex-tidy takes one file, before its options.
+run = "scripts/ls-files '*.bib' | xargs -0 -r -I{} bibtex-tidy {} --modify --quiet"

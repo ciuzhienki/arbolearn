@@ -1,0 +1,18 @@
+--- a/src/ops/module.rs
++++ b/src/ops/module.rs
+@@ -615,8 +615,7 @@
+-    // TODO: linear ops
+-    // fn linear(
+-    //         x: FloatTensor<Self>,
+-    //         weight: FloatTensor<Self>,
+-    //         bias: Option<FloatTensor<Self>>,
+-    //     ) -> FloatTensor<Self> {
+-
+-    // }
++    fn linear(
++        x: FloatTensor<Self>,
++        weight: FloatTensor<Self>,
++        bias: Option<FloatTensor<Self>>,
++    ) -> FloatTensor<Self> {
++        B::linear(x, weight, bias)
++    }

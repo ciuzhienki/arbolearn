@@ -1,0 +1,582 @@
+--- a/src/root/_prior.rs
++++ b/src/root/_prior.rs
+@@ -63,6 +63,17 @@
+         }
+     }
+ 
++    // The forward update can replace each weight as soon as its only
++    // use in the reduction is complete. Keep zero slots positive zero.
++    #[inline]
++    fn mass(self, prior: f64, score: f64, scale: f64) -> f64 {
++        if prior > 0. {
++            prior * self.factor(score, scale)
++        } else {
++            0.
++        }
++    }
++
+     #[inline]
+     pub(crate) fn normalize(self, out: &mut [f64], sum: f64) {
+         if self.lift && sum >= 2. / f64::EPSILON && sum.is_finite() {
+@@ -118,24 +129,19 @@
+     out: &mut [f64],
+ ) {
+     let mut sum = 0.;
+-    let mut wide = false;
+     for (w, (p, q)) in out.iter_mut().zip(rows.clone()) {
+-        *w = if p > 0. {
+-            if p < f64::from(f32::from_bits(1)) || p > f64::from(f32::MAX) {
+-                wide = true;
+-                break;
+-            }
+-            p * top.factor(q, scale)
+-        } else {
+-            0.
+-        };
++        if wide_weight(p) {
++            return improve_wide(rows, top.value, scale, out);
++        }
++        *w = top.mass(p, q, scale);
+         sum += *w;
+     }
+-    if !wide {
+-        top.normalize(out, sum);
+-    } else {
+-        improve_wide(rows, top.value, scale, out);
+-    }
++    top.normalize(out, sum);
++}
++
++#[inline]
++fn wide_weight(p: f64) -> bool {
++    p > 0. && (p < f64::from(f32::from_bits(1)) || p > f64::from(f32::MAX))
+ }
+ 
+ // A large common log weight can erase a close score difference and
+@@ -245,6 +251,21 @@
+     super::BranchRule::Prior(update).branch_labels(player, branches, Some(priors))
+ }
+ 
++// Invalid probabilities take precedence over a non-finite payoff.
++// Zero-probability payoffs must also be finite.
++pub(super) fn check_inputs<U: Utility>(
++    priors: &[f64],
++    mut values: impl Iterator<Item = U>,
++) -> Result<(), Error> {
++    if priors.iter().any(|&p| p < 0. || !p.is_finite()) {
++        return Err(Error::InvalidRule);
++    }
++    if !values.all(finite) {
++        return Err(Error::NonFinite);
++    }
++    Ok(())
++}
++
+ // All three forms (tree edges, action scores and scalar rows) share the
+ // same distribution, KL reference, summation order and value objective.
+ pub(super) fn project<U: Utility>(
+@@ -255,27 +276,72 @@
+     update: PriorUpdate,
+     weights: &mut [f64],
+ ) -> Result<(U, PolicyCost), Error> {
+-    project_with(player, scores, critic, priors, update, weights, |v, _| v)
++    update
++        .value
++        .check(usize::from(U::PLAYERS), U::fixed_sum().is_some())?;
++    let rows = priors.iter().copied().zip(scores);
++    let charge = update.write_and_cost(priors, weights, rows)?;
++    priced_mean(player, critic, weights, charge, |v, _| v)
+ }
+ 
+-// Only the expectation is a convex combination of supported payoffs.
+-// An actor's charge or a transfer credit can leave that interval.
+-pub(super) fn project_with<U: Utility>(
++impl PriorUpdate {
++    // The root checks its objective and inputs once. Traversals check
++    // the objective for all players up front and use stored model masses.
++    // Unconstrained forward KL with no charge reads each normal model
++    // weight for the last time when it writes the new policy.
++    pub(super) fn project_retained<U: Utility>(
++        self,
++        player: Player,
++        values: impl Iterator<Item = U> + Clone,
++        weights: &mut [f64],
++        scratch: &mut Vec<f64>,
++        guard: impl FnOnce(U, &[f64]) -> U,
++    ) -> Result<(U, PolicyCost), Error> {
++        let scores = values.clone().map(|v| v.of(player));
++        let scale = self.coefficient();
++        if (scale == 0. || self.max_kl.is_none()) && !self.charges() {
++            if self.direction == KlDirection::PriorToPolicy {
++                reverse::project_retained(scores, scale, weights, scratch)?;
++                return priced_mean(player, values, weights, value::Cost::default(), guard);
++            }
++            // Discover any exceptional dynamic range while reducing
++            // the supported scores. Keep the row intact until then.
++            let mut wide = false;
++            let supported = weights.iter().zip(scores.clone()).filter_map(|(&p, q)| {
++                wide |= wide_weight(p);
++                (p > 0.).then_some(q)
++            });
++            let top = prior_peak(supported, scale).ok_or(Error::NoDecision)?;
++            if !wide {
++                let mut sum = 0.;
++                for (w, q) in weights.iter_mut().zip(scores) {
++                    *w = top.mass(*w, q, scale);
++                    sum += *w;
++                }
++                top.normalize(weights, sum);
++                return priced_mean(player, values, weights, value::Cost::default(), guard);
++            }
++        }
++        // The constrained, priced and wide-range solvers can revisit
++        // the prior. Reuse one scratch column across the traversal.
++        let charge = super::_scores::with_policy_in(weights.len(), scratch, |priors| {
++            priors.copy_from_slice(weights);
++            self.write_and_cost(priors, weights, priors.iter().copied().zip(scores))
++        })?;
++        priced_mean(player, values, weights, charge, guard)
++    }
++}
++
++// Apply any tree-specific guard to the expectation before the actor's
++// charge or a transfer credit moves the return outside that interval.
++fn priced_mean<U: Utility>(
+     player: Player,
+-    scores: impl Iterator<Item = f64> + Clone,
+     critic: impl Iterator<Item = U> + Clone,
+-    priors: &[f64],
+-    update: PriorUpdate,
+-    weights: &mut [f64],
++    weights: &[f64],
++    charge: value::Cost,
+     guard: impl FnOnce(U, &[f64]) -> U,
+ ) -> Result<(U, PolicyCost), Error> {
+-    let objective = update.value;
+-    objective.check(usize::from(U::PLAYERS), U::fixed_sum().is_some())?;
+-    let rows = priors.iter().copied().zip(scores);
+-    let cost = PolicyCost::new(
+-        usize::from(player),
+-        update.write_and_cost(priors, weights, rows)?,
+-    );
++    let cost = PolicyCost::new(usize::from(player), charge);
+     // A frozen selector pays the same KL price even if the critic has a
+     // smaller range, or is constant on the selected actions.
+     let mean = policy_mean(weights.iter().copied().zip(critic));
+--- a/src/root/_prior/dense.rs
++++ b/src/root/_prior/dense.rs
+@@ -76,12 +76,7 @@
+         {
+             return Err(Error::Dimensions);
+         }
+-        if priors.iter().any(|&p| p < 0. || !p.is_finite()) {
+-            return Err(Error::InvalidRule);
+-        }
+-        if !values.clone().all(super::finite) {
+-            return Err(Error::NonFinite);
+-        }
++        super::check_inputs(priors, values.clone())?;
+         super::project(
+             player,
+             values.map(|value| value.of(player)),
+--- a/src/root/_prior/reverse.rs
++++ b/src/root/_prior/reverse.rs
+@@ -73,10 +73,29 @@
+     beta: f64,
+     out: &mut [f64],
+ ) -> bool {
+-    let scores = rows.clone().filter_map(|(p, q)| (p > 0.).then_some(q));
+-    scores
++    winner(rows.clone()).is_some_and(|top| project_from(top, rows, beta, out))
++}
++
++fn winner(rows: impl Iterator<Item = (f64, f64)>) -> Option<f64> {
++    rows.filter_map(|(p, q)| (p > 0.).then_some(q))
+         .reduce(f64::max)
+-        .is_some_and(|top| project_from(top, rows, beta, out))
++}
++
++// An unpriced update has a disposable input column. Read one prior
++// immediately before replacing it, keeping only the solver's gap row.
++pub(super) fn project_retained(
++    scores: impl Iterator<Item = f64> + Clone,
++    beta: f64,
++    out: &mut [f64],
++    scratch: &mut Vec<f64>,
++) -> Result<(), super::Error> {
++    let top = winner(out.iter().copied().zip(scores.clone())).ok_or(super::Error::NoDecision)?;
++    let prior = WeightScale::new(out.iter().copied()).ok_or(super::Error::NoDecision)?;
++    super::super::_scores::with_policy_in(out.len(), scratch, |gaps| {
++        let rows = scores.map(|q| (q, PriorInput::Retained));
++        project_row(rows, top, prior, beta, gaps, out);
++    });
++    Ok(())
+ }
+ 
+ pub(super) fn project_from(
+@@ -102,17 +121,37 @@
+     beta: f64,
+     gaps: &mut [f64],
+     out: &mut [f64],
+-    normalized: impl Iterator<Item = f64>,
++    normalized: impl Iterator<Item = f64> + Clone,
++) {
++    let rows = rows
++        .zip(normalized)
++        .map(|((p, q), mass)| (q, PriorInput::Prepared { weight: p, mass }));
++    project_row(rows, top, prior, beta, gaps, out);
++}
++
++// A constrained solve can supply a cached normalization. A retained
++// root instead starts with the prior in the output column.
++enum PriorInput {
++    Retained,
++    Prepared { weight: f64, mass: f64 },
++}
++
++fn project_row(
++    rows: impl Iterator<Item = (f64, PriorInput)> + Clone,
++    top: f64,
++    prior: WeightScale,
++    beta: f64,
++    gaps: &mut [f64],
++    out: &mut [f64],
+ ) {
+     let mut left = 0.;
+     let mut all_equal = true;
+     let mut extreme = false;
+-    for (((w, d), (p, q)), mass) in out
+-        .iter_mut()
+-        .zip(&mut *gaps)
+-        .zip(rows.clone())
+-        .zip(normalized)
+-    {
++    for ((w, d), (q, input)) in out.iter_mut().zip(&mut *gaps).zip(rows.clone()) {
++        let (p, mass) = match input {
++            PriorInput::Prepared { weight, mass } => (weight, mass),
++            PriorInput::Retained => (*w, prior.probability(*w)),
++        };
+         *w = mass;
+         *d = 0.;
+         if p > 0. {
+@@ -123,14 +162,21 @@
+                 all_equal = false;
+                 *d = scaled_difference(top, q, beta);
+             }
+-            extreme |= *w < f64::MIN_POSITIVE || !d.is_finite();
++            if *w < f64::MIN_POSITIVE {
++                // Log-space recomputes every gap. Preserve a raw prior
++                // here only when its normalized mass lost precision.
++                *d = p;
++                extreme = true;
++            } else {
++                extreme |= !d.is_finite();
++            }
+         }
+     }
+     if beta == 0. || all_equal {
+         return;
+     }
+     if extreme {
+-        logarithmic(rows, top, beta, prior, gaps, out);
++        logarithmic(rows.map(|(q, _)| q), top, beta, prior, gaps, out);
+         return;
+     }
+     let z = reverse_offset(left, out.iter().copied().zip(gaps.iter().copied()));
+@@ -154,7 +200,7 @@
+ // normalization. The scaled gap can also overflow on a losing action.
+ // In either case keep both terms in logs until the probability is known.
+ fn logarithmic(
+-    rows: impl Iterator<Item = (f64, f64)>,
++    scores: impl Iterator<Item = f64>,
+     top: f64,
+     beta: f64,
+     prior: WeightScale,
+@@ -163,16 +209,21 @@
+ ) {
+     let mut left = f64::NEG_INFINITY;
+     let log_total = prior.peak.1.ln() + prior.mass.ln();
+-    for ((w, d), (p, q)) in out.iter_mut().zip(&mut *gaps).zip(rows) {
++    for ((w, d), q) in out.iter_mut().zip(&mut *gaps).zip(scores) {
++        if *w == 0. {
++            *w = f64::NEG_INFINITY;
++            *d = f64::NEG_INFINITY;
++            continue;
++        }
++        // For subnormal masses the first pass saved the original positive
++        // prior in this slot. Other masses can be logged directly.
+         *w = if *w >= f64::MIN_POSITIVE {
+             w.ln()
+         } else {
+-            p.ln() - log_total
++            d.ln() - log_total
+         };
+-        *d = if p == 0. || q == top {
+-            if p > 0. {
+-                left = left.max(*w);
+-            }
++        *d = if q == top {
++            left = left.max(*w);
+             f64::NEG_INFINITY
+         } else {
+             let diff = top - q;
+--- a/src/root/_scores.rs
++++ b/src/root/_scores.rs
+@@ -85,18 +85,24 @@
+         value: impl Fn(&B) -> U,
+         visits: impl Fn(&B) -> u64,
+     ) -> Result<(), Error> {
+-        if !branches.iter().all(|b| finite(value(b))) {
+-            return Err(Error::NonFinite);
++        let by_visits = self == Self::Visits;
++        let mut total = 0_u128;
++        for b in branches {
++            if !finite(value(b)) {
++                return Err(Error::NonFinite);
++            }
++            if by_visits {
++                total += u128::from(visits(b));
++            }
+         }
+         self.validate(branches.len())?;
+-        if self == Self::Visits {
+-            // Include rare slots even when the first count exceeds 2^53.
+-            let total = branches.iter().map(|b| u128::from(visits(b))).sum();
++        if by_visits {
+             if total == 0 {
+                 return Err(Error::NoVisits);
+             }
++            let mut probability = super::_visits::probabilities(total);
+             for (p, b) in policy.iter_mut().zip(branches) {
+-                *p = super::_visits::probability(visits(b), total);
++                *p = probability(visits(b));
+             }
+             return Ok(());
+         }
+--- a/src/root/_tree.rs
++++ b/src/root/_tree.rs
+@@ -202,19 +202,8 @@
+         }
+     }
+ 
+-    // The traversal supplies one validated prior per visited branch.
+-    // Reuse its column for the resulting policy. A prior update needs
+-    // both columns during the KL search, even at an interior decision.
+-    pub(crate) fn price<A, U: super::Utility>(
+-        self,
+-        player: super::Player,
+-        branches: &[super::Branch<A, U>],
+-        weights: &mut [f64],
+-        scratch: &mut Vec<f64>,
+-    ) -> Result<(U, super::PolicyCost), Error> {
+-        self.price_with(player, branches, weights, scratch, |v, _| v)
+-    }
+-
++    // A traversal can reuse one scratch row across decisions. A prior
++    // update can revisit the original weights during KL search and pricing.
+     pub(crate) fn price_with<A, U: super::Utility>(
+         self,
+         player: super::Player,
+@@ -227,20 +216,13 @@
+             Self::Weighted(rule) => rule
+                 .write_branches(player, branches, weights)
+                 .map(|v| (guard(v, weights), super::PolicyCost::default())),
+-            Self::Prior(update) => {
+-                super::_scores::with_policy_in(weights.len(), scratch, |priors| {
+-                    priors.copy_from_slice(weights);
+-                    super::_prior::project_with(
+-                        player,
+-                        branches.iter().map(|b| b.value.of(player)),
+-                        branches.iter().map(|b| b.value),
+-                        priors,
+-                        update,
+-                        weights,
+-                        guard,
+-                    )
+-                })
+-            }
++            Self::Prior(update) => update.project_retained(
++                player,
++                branches.iter().map(|b| b.value),
++                weights,
++                scratch,
++                guard,
++            ),
+         }
+     }
+ }
+--- a/src/root/_tree/evaluation.rs
++++ b/src/root/_tree/evaluation.rs
+@@ -41,14 +41,10 @@
+         let mut policy = priors.unwrap_or_else(|| vec![1.; branches.len()]);
+         if self.uses_priors() {
+             self.validate_for::<U>(branches.len())?;
+-            if policy.iter().any(|p| *p < 0. || !p.is_finite()) {
+-                return Err(Error::InvalidRule);
+-            }
+-            if !branches.iter().all(|b| crate::root::finite(b.value)) {
+-                return Err(Error::NonFinite);
+-            }
++            crate::root::_prior::check_inputs(&policy, branches.iter().map(|b| b.value))?;
+         }
+-        let (value, cost) = self.price(player, &branches, &mut policy, &mut Vec::new())?;
++        let (value, cost) =
++            self.price_with(player, &branches, &mut policy, &mut Vec::new(), |v, _| v)?;
+         Ok(TreeEvaluation::new(branches, policy, value, cost))
+     }
+ }
+@@ -172,6 +168,79 @@
+     use crate::utility::GeneralSum;
+ 
+     #[test]
++    fn direct_projection_needs_no_second_column_before_the_guard() -> Result<(), Error> {
++        let rule = BranchRule::Prior(PriorUpdate::new(1.5));
++        let branches: Vec<_> = (0..257)
++            .map(|i| Branch::new(i, f64::from(i) / 64.))
++            .collect();
++        let mut weights = vec![1.; branches.len()];
++        weights[22] = 0.;
++        let mut scratch = Vec::new();
++        let (value, cost) =
++            rule.price_with(0, &branches, &mut weights, &mut scratch, |mean, policy| {
++                assert!(mean > 0.);
++                assert_eq!(policy[22].to_bits(), 0);
++                1.25
++            })?;
++        assert_eq!(value.to_bits(), 1.25_f64.to_bits());
++        assert!(cost.is_zero());
++        assert_eq!(scratch.capacity(), 0);
++        Ok(())
++    }
++
++    #[test]
++    fn retained_priors_preserve_every_bit_of_the_borrowed_projection() -> Result<(), Error> {
++        use crate::root::PriorValue;
++        let updates = [
++            PriorUpdate::new(1.5),
++            PriorUpdate::new(f64::MAX).with_max_kl(0.),
++            PriorUpdate::new(1.5).with_value(PriorValue::Soft),
++            PriorUpdate::reverse_kl(1.5),
++            PriorUpdate::reverse_kl(f64::MAX),
++            PriorUpdate::reverse_kl(0.),
++            PriorUpdate::reverse_kl(0.5).with_max_kl(0.125),
++        ];
++        for n in [2, 7, 63, 64, 65, 129] {
++            let values: Vec<_> = (0..n)
++                .map(|i| if i % 2 == 1 { -753. } else { i as f64 })
++                .collect();
++            for last in [
++                0.,
++                -0.,
++                f64::from(f32::from_bits(1)),
++                f64::from(f32::MAX),
++                f64::from_bits(1),
++                f64::MAX,
++            ] {
++                for update in updates {
++                    let mut priors = vec![1.; n];
++                    *priors.last_mut().unwrap() = last;
++                    let mut expected = vec![0.; n];
++                    let rule = BranchRule::Prior(update);
++                    let (value, cost) =
++                        rule.write_values(0, &values, None, Some(&priors), &mut expected)?;
++                    let branches = values
++                        .iter()
++                        .enumerate()
++                        .map(|(i, &x)| Branch::new(i, x))
++                        .collect();
++                    let buffer = priors.as_ptr();
++                    let row = rule.evaluate_root(0, branches, Some(priors))?;
++                    assert_eq!(row.policy.as_ptr(), buffer);
++                    assert_eq!(row.value().to_bits(), value.to_bits());
++                    assert_eq!(row.cost(), cost);
++                    assert!(
++                        row.slots()
++                            .map(|(_, p)| p.to_bits())
++                            .eq(expected.into_iter().map(f64::to_bits))
++                    );
++                }
++            }
++        }
++        Ok(())
++    }
++
++    #[test]
+     fn physical_actions_match_the_sampled_row_without_repeating_the_predicate() -> Result<(), Error>
+     {
+         let visits = BranchRule::from(Rule::Visits);
+--- a/src/root/_visits.rs
++++ b/src/root/_visits.rs
+@@ -27,7 +27,7 @@
+     total: u128,
+ }
+ 
+-pub(super) fn probability(count: u64, total: u128) -> f64 {
++fn probability(count: u64, total: u128) -> f64 {
+     super::Samples::count_ratio(u128::from(count), total)
+ }
+ 
+@@ -67,16 +67,29 @@
+ 
+ #[cold]
+ fn normalize_wide(weights: &mut [f64], total: u128) {
+-    // Exact division is relatively expensive. Runs of equal counts can
+-    // share one division, including zero-filled gaps after masking.
+-    let (mut previous, mut p) = (0, 0.);
++    let mut probability = probabilities(total);
+     for w in weights {
+-        let n = *w as u64;
++        *w = probability(*w as u64);
++    }
++}
++
++// The nonnegative counts share this exact total. When it fits in the
++// significand, every numerator does too. Otherwise reuse the previous
++// exact quotient across repeated counts, including masked zero runs.
++#[inline]
++pub(super) fn probabilities(total: u128) -> impl FnMut(u64) -> f64 {
++    debug_assert_ne!(total, 0);
++    let exact = (total <= 1_u128 << f64::MANTISSA_DIGITS).then_some(total as u64 as f64);
++    let (mut previous, mut p) = (0, 0.);
++    move |n| {
++        if let Some(mass) = exact {
++            return n as f64 / mass;
++        }
+         if n != previous {
+             p = probability(n, total);
+             previous = n;
+         }
+-        *w = p;
++        p
+     }
+ }
+ 
+@@ -299,6 +312,28 @@
+         }
+     }
+ 
++    #[test]
++    fn branch_probabilities_match_exact_ratios_across_repeated_runs() {
++        let exact = 1_u64 << f64::MANTISSA_DIGITS;
++        for large in [0, exact - 4, exact - 3, exact - 2, u64::MAX] {
++            let counts = [0, 1, 1, large, 0, 0, 1];
++            let total = counts.iter().map(|&n| u128::from(n)).sum();
++            let branches = counts.map(|visits| Branch {
++                action: (),
++                visits,
++                value: 1.,
++            });
++            let mut policy = [f64::NAN; 7];
++            assert_eq!(
++                Rule::Visits.write_branches(0, &branches, &mut policy),
++                Ok(1.)
++            );
++            for (n, p) in counts.into_iter().zip(policy) {
++                assert_eq!(p.to_bits(), probability(n, total).to_bits());
++            }
++        }
++    }
++
+     #[test]
+     fn rare_intervals_contribute_even_after_a_very_large_first_count() {
+         let n = 1_u64 << 54;

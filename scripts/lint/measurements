@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Check the frozen worker and measurement metadata, including staged changes.
+#
+# usage: lint/measurements
+set -euo pipefail
+
+cd "$(git rev-parse --show-toplevel)"
+# The template excludes this frozen worker from both automatic formatting and lint.
+shellcheck -x crates/bench/compare/compute/width/stop/run.sh
+python3 -BS scripts/measurements.py check
+if [[ ${LS_FILES:-} != staged ]] && ! git diff --cached --quiet; then
+  python3 -BS scripts/measurements.py check --staged
+fi

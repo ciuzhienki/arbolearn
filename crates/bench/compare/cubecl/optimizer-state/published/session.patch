@@ -1,0 +1,467 @@
+--- a/burn/bench/graph/groups/banks/state.rs
++++ b/burn/bench/graph/groups/banks/state.rs
+@@ -2,9 +2,9 @@
+ //! Only the caller's known default Fused configuration is eligible.
+ use super::*;
+-use crate::_adam::rolling::State;
+-use burn::optim::{AdamState, AdaptiveMomentumState, ModuleOptimizer};
++use crate::_adam::{bridge::Bank, rolling::State};
++use burn::optim::{AdamState, AdaptiveMomentumState};
+ 
+ struct Read<'a> {
+-    optimizer: &'a ModuleOptimizer,
++    optimizer: &'a Bank,
+     slots: State,
+     clock: Option<usize>,
+@@ -18,5 +18,5 @@
+             return Err(Error::NoGradient);
+         }
+-        let state: &AdamState<D> = self.optimizer.parameter_state(p).ok_or(Error::Dimensions)?;
++        let state: &AdamState<D> = self.optimizer.ordered(self.slots.len(), p).ok_or(Error::Dimensions)?;
+         let a = &state.momentum;
+         if a.max_moment_2.is_some() || a.time == 0 || self.clock.is_some_and(|t| t != a.time) {
+@@ -57,8 +57,6 @@
+ }
+ 
+-fn inspect<M: Snapshot>(model: &M, optimizer: &ModuleOptimizer) -> Result<(State, usize), Error> {
+-    if optimizer.has_gradient_clipping()
+-        || burn::backend::distributed::get_distributed_sync_client::<Cuda>().is_some()
+-    {
++fn inspect<M: Snapshot>(model: &M, optimizer: &Bank) -> Result<(State, usize), Error> {
++    if burn::backend::distributed::get_distributed_sync_client::<Cuda>().is_some() {
+         return Err(Error::Cuda(
+             "recorded Adam requires unclipped local updates",
+@@ -76,10 +74,14 @@
+         return Err(error);
+     }
+-    Ok((read.slots, read.clock.ok_or(Error::NoGradient)?))
++    let time = read.clock.ok_or(Error::NoGradient)?;
++    if time != optimizer.clock {
++        return Err(Error::Dimensions);
++    }
++    Ok((read.slots, time))
+ }
+ 
+ pub(crate) fn import<M: Snapshot>(
+     model: &M,
+-    optimizer: &ModuleOptimizer,
++    optimizer: &Bank,
+ ) -> Result<(State, usize), Error> {
+     let (slots, clock) = inspect(model, optimizer)?;
+@@ -89,5 +91,5 @@
+ 
+ struct Write<'a> {
+-    optimizer: &'a mut ModuleOptimizer,
++    optimizer: &'a mut Bank,
+     copies: std::vec::IntoIter<[CubeTensor; 3]>,
+     clock: usize,
+@@ -106,5 +108,5 @@
+         let wrap = |x| Tensor::<D>::from_primitive::<Cuda>(Cuda::import(x));
+         let state = AdamState::new(AdaptiveMomentumState::new(self.clock, wrap(m), wrap(v)));
+-        if self.optimizer.replace_parameter_state(&p, state).is_err() {
++        if self.optimizer.replace(&p, state).is_err() {
+             self.failed = true;
+             return p;
+@@ -129,5 +131,5 @@
+ pub(crate) fn publish<M: Snapshot>(
+     model: &M,
+-    optimizer: &mut ModuleOptimizer,
++    optimizer: &mut Bank,
+     copied: State,
+     clock: usize,
+--- a/burn/bench/graph/groups/live.rs
++++ b/burn/bench/graph/groups/live.rs
+@@ -6,5 +6,5 @@
+     Error,
+ };
+-use burn::optim::ModuleOptimizer;
++use crate::_adam::bridge::Bank;
+ 
+ pub(crate) struct Published<M> {
+@@ -20,5 +20,5 @@
+         model: &M,
+         target: Option<&M>,
+-        optimizer: &mut ModuleOptimizer,
++        optimizer: &mut Bank,
+         group: usize,
+         steps: &[(f64, bool)],
+--- a/burn/bench/q_control/rolling.rs
++++ b/burn/bench/q_control/rolling.rs
+@@ -11,4 +11,6 @@
+ };
+ 
++pub use super::session::Session;
++
+ pub struct RollingReplay(Groups<Mlp, Update>, DqnConfig, usize);
+ 
+@@ -17,8 +19,9 @@
+     pub fn advance(
+         &mut self,
+-        agent: &mut super::Dqn<Mlp>,
++        session: &mut Session,
+         group: usize,
+         rates: &[f64],
+     ) -> Result<Vec<Update>, Error> {
++        let agent = &session.agent;
+         let config = agent.config();
+         if config.rule != self.1.rule
+@@ -35,4 +38,5 @@
+             .ok_or(Error::InvalidInterval)?;
+         let mut staged = agent.stage();
++        let mut bank = session.bank.clone();
+         let mut reports = (staged.updates + 1..=last)
+             .map(|step| Update::new(step, config.sync_every, 0.))
+@@ -46,5 +50,5 @@
+             &staged.online,
+             Some(&staged.target),
+-            &mut staged.optimizer,
++            &mut bank,
+             group,
+             &steps,
+@@ -59,5 +63,5 @@
+         staged.target = result.target.ok_or(Error::Output)?;
+         staged.updates = last;
+-        *agent = staged;
++        session.publish(staged, bank, usize::MAX)?;
+         Ok(reports)
+     }
+--- a/burn/bench/q_control/rolling/continuation.rs
++++ b/burn/bench/q_control/rolling/continuation.rs
+@@ -1,5 +1,5 @@
+ //! Resume a recorded group from a live learner, including its Adam history.
+ use super::{
+-    RollingReplay,
++    RollingReplay, Session,
+     tests::{same_update, same_weights},
+ };
+@@ -104,5 +104,5 @@
+ fn group(
+     run: &mut RollingReplay,
+-    actual: &mut Dqn<Mlp>,
++    actual: &mut Session,
+     expected: &mut Dqn<Mlp>,
+     inputs: &[PreparedBatch],
+@@ -112,5 +112,5 @@
+     let reports = run.advance(actual, index, &rates)?;
+     assert_eq!(reports.len(), WIDTH);
+-    let part = &inputs[index * WIDTH..(index + 1) * WIDTH];
++    let part = inputs.get(index * WIDTH..(index + 1) * WIDTH).ok_or(Error::Dimensions)?;
+     for ((report, batch), rate) in reports.into_iter().zip(part).zip(rates) {
+         same_update(report, expected.at_rate(rate).prepared(batch)?);
+@@ -120,12 +120,13 @@
+ 
+ fn ordinary(
+-    actual: &mut Dqn<Mlp>,
++    actual: &mut Session,
+     expected: &mut Dqn<Mlp>,
+     batch: &PreparedBatch,
+ ) -> Result<(), Error> {
+-    same_update(
+-        actual.update_prepared(batch)?,
+-        expected.update_prepared(batch)?,
+-    );
++    let mut direct = actual.agent.clone();
++    let update = expected.update_prepared(batch)?;
++    same_update(direct.update_prepared(batch)?, update);
++    same_update(actual.update_prepared(batch)?, update);
++    compare(&direct, expected)?;
+     compare(actual, expected)
+ }
+@@ -135,7 +136,5 @@
+ -> Result<(), Box<dyn std::error::Error>> {
+     let d = Device::cuda(0);
+-    if !crate::_cube::eager_cuda(&d) {
+-        return Ok(());
+-    }
++    assert!(crate::_cube::eager_cuda(&d));
+     for (rule, interval) in [
+         (Rule::Dqn, 1),
+@@ -145,5 +144,5 @@
+     ] {
+         let cfg = config(rule, interval);
+-        let mut actual = warm(&d, cfg)?;
++        let mut actual = Session::new(warm(&d, cfg)?)?;
+         let mut expected = warm(&d, cfg)?;
+         let inputs = batches(&expected)?;
+@@ -169,7 +168,9 @@
+         let mut restored = Dqn::new(Mlp::new(1, 3, 2, &d, 191)?, &d, cfg)?;
+         restored.restore(&checkpoint)?;
++        let mut restored = Session::new(restored)?;
+         assert_eq!(snapshot(&restored)?, retained);
+         group(&mut run, &mut restored, &mut original, &inputs, 0, FIRST)?;
+         ordinary(&mut restored, &mut original, &inputs[5])?;
++        group(&mut run, &mut restored, &mut original, &inputs, 1, NEXT)?;
+         assert_eq!(snapshot(&actual)?, finished);
+         assert_eq!(snapshot(&branch)?, independent);
+@@ -183,9 +184,7 @@
+ fn final_gradient_failure_rolls_back_the_earlier_target_copy() -> Result<(), Error> {
+     let d = Device::cuda(0);
+-    if !crate::_cube::eager_cuda(&d) {
+-        return Ok(());
+-    }
++    assert!(crate::_cube::eager_cuda(&d));
+     let cfg = config(Rule::Double, 4);
+-    let mut actual = warm(&d, cfg)?;
++    let mut actual = Session::new(warm(&d, cfg)?)?;
+     let mut expected = warm(&d, cfg)?;
+     let good = batches(&expected)?;
+@@ -220,16 +219,14 @@
+ fn rejected_live_inputs_do_not_change_the_learner_or_poison_the_graph() -> Result<(), Error> {
+     let d = Device::cuda(0);
+-    if !crate::_cube::eager_cuda(&d) {
+-        return Ok(());
+-    }
++    assert!(crate::_cube::eager_cuda(&d));
+     let cfg = config(Rule::Double, 3);
+-    let mut actual = warm(&d, cfg)?;
++    let mut actual = Session::new(warm(&d, cfg)?)?;
+     let mut expected = warm(&d, cfg)?;
+     let inputs = batches(&expected)?;
+     let mut run = RollingReplay::record(&initial(), &d, cfg, batches(&actual)?, WIDTH)?;
+-    let mut fresh = Dqn::new(Mlp::from_weights(&initial(), &d)?, &d, cfg)?;
+-    assert!(run.advance(&mut fresh, 0, &FIRST).is_err());
++    let fresh = Dqn::new(Mlp::from_weights(&initial(), &d)?, &d, cfg)?;
++    assert!(matches!(Session::new(fresh.clone()), Err(Error::NoGradient)));
+     assert_eq!(fresh.updates(), 0);
+-    let mut other = warm(&d, config(Rule::Dqn, 3))?;
++    let other = warm(&d, config(Rule::Dqn, 3))?;
+     let mut reduced = Dqn::new(
+         Mlp::from_weights(&initial(), &d)?.with_reductions(),
+@@ -240,8 +237,9 @@
+     let mut wider = Dqn::new(Mlp::new(1, 7, 2, &d, 37)?, &d, cfg)?;
+     wider.update_prepared(&inputs[1])?;
+-    for invalid in [&mut reduced, &mut other, &mut wider] {
+-        let before = snapshot(invalid)?;
+-        assert!(run.advance(invalid, 0, &FIRST).is_err());
+-        assert_eq!(snapshot(invalid)?, before);
++    for model in [reduced, other, wider] {
++        let mut invalid = Session::new(model)?;
++        let before = snapshot(&invalid)?;
++        assert!(run.advance(&mut invalid, 0, &FIRST).is_err());
++        assert_eq!(snapshot(&invalid)?, before);
+     }
+     let before = snapshot(&actual)?;
+@@ -259,9 +257,9 @@
+     use burn::{
+         module::{Module, ModuleVisitor, Param},
+-        optim::{AdamState, AdaptiveMomentumState, ModuleOptimizer},
++        optim::{AdamState, AdaptiveMomentumState},
+         tensor::Tensor,
+     };
+     struct Clock<'a> {
+-        optimizer: &'a mut ModuleOptimizer,
++        optimizer: &'a mut crate::_adam::bridge::Bank,
+         time: usize,
+         remaining: usize,
+@@ -272,5 +270,5 @@
+                 return;
+             }
+-            let state: &AdamState<D> = self.optimizer.parameter_state(p).unwrap();
++            let state: &AdamState<D> = self.optimizer.get(p).unwrap();
+             let a = &state.momentum;
+             let modified = AdamState::new(AdaptiveMomentumState::new(
+@@ -279,5 +277,5 @@
+                 a.moment_2.clone(),
+             ));
+-            assert!(self.optimizer.replace_parameter_state(p, modified).is_ok());
++            assert!(self.optimizer.replace(p, modified).is_ok());
+             self.remaining -= 1;
+         }
+@@ -285,9 +283,7 @@
+ 
+     let d = Device::cuda(0);
+-    if !crate::_cube::eager_cuda(&d) {
+-        return Ok(());
+-    }
++    assert!(crate::_cube::eager_cuda(&d));
+     let cfg = config(Rule::Double, 5);
+-    let mut actual = warm(&d, cfg)?;
++    let mut actual = Session::new(warm(&d, cfg)?)?;
+     let mut expected = warm(&d, cfg)?;
+     let inputs = batches(&expected)?;
+@@ -302,9 +298,9 @@
+         let mut invalid = actual.clone();
+         let mut clock = Clock {
+-            optimizer: &mut invalid.optimizer,
++            optimizer: &mut invalid.bank,
+             time,
+             remaining,
+         };
+-        invalid.online.visit(&mut clock);
++        invalid.agent.online.visit(&mut clock);
+         assert_eq!(clock.remaining, 0);
+         let before = snapshot(&invalid)?;
+@@ -312,5 +308,5 @@
+         assert_eq!(snapshot(&invalid)?, before);
+     }
+-    actual.updates = u64::MAX - 2;
++    actual.agent.updates = u64::MAX - 2;
+     let before = snapshot(&actual)?;
+     assert_eq!(
+@@ -320,5 +316,5 @@
+     assert_eq!(snapshot(&actual)?, before);
+     // Global step 10 syncs the target. Adam bias correction uses step 3.
+-    actual.updates = 9;
++    actual.agent.updates = 9;
+     expected.updates = 9;
+     group(&mut run, &mut actual, &mut expected, &inputs, 0, NEXT)?;
+--- a/burn/bench/q_control/rolling/timing.rs
++++ b/burn/bench/q_control/rolling/timing.rs
+@@ -1,4 +1,4 @@
+ //! Exploratory timings in one process. Each arm keeps its learner between calls.
+-use super::RollingReplay;
++use super::{RollingReplay, Session};
+ use crate::{
+     CudaUpdate, Device, Error, Mlp, PrepareCudaUpdate,
+@@ -54,6 +54,6 @@
+                 .weighted_index(outcomes.iter().map(|o| o.probability))
+                 .ok_or("invalid probabilities")?;
+-            let edge = outcomes[pick];
+-            let child = observations[edge.next].clone();
++            let edge = outcomes.get(pick).ok_or("sampled outcome")?;
++            let child = observations.get(edge.next).ok_or("successor")?.clone();
+             let next = if child.actions.is_empty() {
+                 Step::terminal(child, edge.reward)
+@@ -73,5 +73,5 @@
+             ));
+             rows.push(Row {
+-                observation: observations[state].clone(),
++                observation: observations.get(state).ok_or("state")?.clone(),
+                 action,
+                 info: (),
+@@ -85,4 +85,15 @@
+         samples: records,
+     })
++}
++
++// The bare learner has two real steps of history. Charge host readback
++// and any pending device upload to adoption, outside the warm groups.
++fn adopt(live: Dqn<Mlp>, device: &Device) -> Result<(Session, u64)> {
++    device.sync()?;
++    let start = Instant::now();
++    let session = Session::new(live)?;
++    device.sync()?;
++    let adopt_ns = u64::try_from(start.elapsed().as_nanos())?;
++    Ok((session, adopt_ns))
+ }
+ 
+@@ -138,5 +149,6 @@
+     };
+     let inputs = prepare(&base)?;
+-    let mut gradient = base.prepare_cuda_update(&inputs[0])?;
++    let first_input = inputs.first().ok_or(Error::EmptyBatch)?;
++    let mut gradient = base.prepare_cuda_update(first_input)?;
+     let mut rolling = RollingReplay::record(&weights, &d, cfg, prepare(&live)?, width)?;
+     let mut losses = Vec::with_capacity(2 + (WARM + CALLS) * width + 1);
+@@ -151,4 +163,5 @@
+     assert_ne!(prefix_online[0], prefix_target[0]);
+     assert!(gap(&prefix_online).max(gap(&prefix_target)) <= 2e-5);
++    let (mut live, adopt_ns) = adopt(live, &d)?;
+     let rates = (0..2 * width)
+         .map(|i| if i % 3 == 0 { 0.002 } else { 0.004 })
+@@ -162,6 +175,6 @@
+         let group = i % 2;
+         let range = group * width..(group + 1) * width;
+-        let first = || gradient.fit(&mut base, &updates[range.clone()]);
+-        let second = || rolling.advance(&mut live, group, &rates[range.clone()]);
++        let first = || gradient.fit(&mut base, updates.get(range.clone()).ok_or(Error::Dimensions)?);
++        let second = || rolling.advance(&mut live, group, rates.get(range.clone()).ok_or(Error::Dimensions)?);
+         // ABBA balances order for each group. Each timed call includes publication of independently owned state and its one loss barrier.
+         let ((a, reference), (b, actual)) = if matches!(i % 4, 0 | 3) {
+@@ -189,6 +202,7 @@
+     let online = gap(&final_online);
+     let target = gap(&final_target);
+-    let x = live.update_prepared(&inputs[0])?;
+-    let y = base.update_prepared(&inputs[0])?;
++    let mut live = live.into_agent();
++    let x = live.update_prepared(first_input)?;
++    let y = base.update_prepared(first_input)?;
+     assert_eq!((x.step, x.synced), (y.step, y.synced));
+     losses.push([y.loss, x.loss]);
+@@ -203,4 +217,5 @@
+         && online.max(target).max(next_online).max(next_target) <= 2e-5;
+     let report = serde_json::json!({
++        "arm":"published", "adopt_ns":adopt_ns,
+         "task":name,"seed":seed,"method":format!("{rule:?}"),"width":width,"batch":batch,
+         "hidden":hidden,"sync":sync,"prefix":2,"warmup_groups":WARM,"timed_groups":CALLS,
+@@ -319,5 +334,5 @@
+     let batches = stream
+         .rows
+-        .chunks_exact(128)
++        .as_chunks::<128>().0.iter()
+         .map(|rows| agent.prepare_with_rule(&rows.iter().collect::<Vec<_>>(), Argmax))
+         .collect::<std::result::Result<Vec<PreparedBatch>, Error>>()?;
+@@ -411,4 +426,5 @@
+     let prefix_online = live.model().export()?.data;
+     let prefix_target = live.target().export()?.data;
++    let (mut live, adopt_ns) = adopt(live, &d)?;
+     let rates = (0..2 * width)
+         .map(|i| if i % 3 == 0 { 0.002 } else { 0.004 })
+@@ -418,5 +434,5 @@
+         let group = i % 2;
+         let range = group * width..(group + 1) * width;
+-        let (duration, output) = timed(|| rolling.advance(&mut live, group, &rates[range]))?;
++        let (duration, output) = timed(|| rolling.advance(&mut live, group, rates.get(range).ok_or(Error::Dimensions)?))?;
+         assert_eq!(output.len(), width);
+         ns.push(duration);
+@@ -425,5 +441,6 @@
+     let online = live.model().export()?.data;
+     let target = live.target().export()?.data;
+-    reports.push(live.update_prepared(&prefix[0])?);
++    let mut live = live.into_agent();
++    reports.push(live.update_prepared(prefix.first().ok_or(Error::EmptyBatch)?)?);
+     let next_online = live.model().export()?.data;
+     let next_target = live.target().export()?.data;
+@@ -436,19 +453,19 @@
+     });
+     for (k, value) in result.as_object().ok_or("case")? {
+-        assert_eq!(&v[k], value, "{k}");
++        assert_eq!(v.get(k).ok_or("setting")?, value, "{k}");
+     }
+     for (k, actual) in [("gamma", cfg.gamma), ("learning_rate", cfg.learning_rate)] {
+-        assert_eq!(v[k].as_f64().ok_or("setting")? as f32, actual as f32);
+-    }
+-    let expected: Vec<f32> = serde_json::from_value(v["rates"].take())?;
++        assert_eq!(v.get(k).and_then(serde_json::Value::as_f64).ok_or("setting")? as f32, actual as f32);
++    }
++    let expected: Vec<f32> = serde_json::from_value(v.get_mut("rates").ok_or("rates")?.take())?;
+     assert!(rates.iter().map(|&x| x as f32).eq(expected));
+     let recorded: Vec<(usize, usize, usize, f32, f32)> =
+-        serde_json::from_value(v["samples"].take())?;
++        serde_json::from_value(v.get_mut("samples").ok_or("samples")?.take())?;
+     assert_eq!(stream.samples, recorded);
+-    let features: Vec<Vec<f32>> = serde_json::from_value(v["features"].take())?;
+-    let legal: Vec<Vec<usize>> = serde_json::from_value(v["legal"].take())?;
++    let features: Vec<Vec<f32>> = serde_json::from_value(v.get_mut("features").ok_or("features")?.take())?;
++    let legal: Vec<Vec<usize>> = serde_json::from_value(v.get_mut("legal").ok_or("legal")?.take())?;
+     assert!(stream.states.iter().map(|s| &s.state).eq(&features));
+     assert!(stream.states.iter().map(|s| &s.actions).eq(&legal));
+-    let losses: Vec<[f32; 2]> = serde_json::from_value(v["losses"].take())?;
++    let losses: Vec<[f32; 2]> = serde_json::from_value(v.get_mut("losses").ok_or("losses")?.take())?;
+     assert_eq!((reports.len(), losses.len()), (end, end));
+     assert_eq!(live.updates(), end as u64);
+@@ -469,7 +486,7 @@
+     ] {
+         let row = if key == "initial" {
+-            &v[key]
++            v.get(key).ok_or("initial")?
+         } else {
+-            &v[key][1]
++            v.get(key).and_then(|p| p.get(1)).ok_or("pair")?
+         };
+         let saved = row.as_array().ok_or("snapshot")?;
+@@ -480,7 +497,11 @@
+         }
+     }
+-    result["verified"] = true.into();
+-    result["warmup_ns"] = serde_json::json!(&ns[..WARM]);
+-    result["times_ns"] = serde_json::json!(&ns[WARM..]);
++    let (warm, measured) = ns.split_at_checked(WARM).ok_or("short timing run")?;
++    let fields = result.as_object_mut().ok_or("case")?;
++    fields.insert("arm".into(), "published".into());
++    fields.insert("adopt_ns".into(), adopt_ns.into());
++    fields.insert("verified".into(), true.into());
++    fields.insert("warmup_ns".into(), serde_json::json!(warm));
++    fields.insert("times_ns".into(), serde_json::json!(measured));
+     println!("MCTS_LIVE_SOLO {result}");
+     Ok(())

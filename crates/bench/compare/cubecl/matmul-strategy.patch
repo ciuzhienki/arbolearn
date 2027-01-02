@@ -1,0 +1,14 @@
+--- a/src/kernel/matmul/base.rs
++++ b/src/kernel/matmul/base.rs
+@@ -80,5 +80,10 @@
+     match strategy {
+         MatmulStrategy::Cube => {
+-            launch_matmul(&Strategy::default(), lhs, rhs, out_launch)?;
++            launch_matmul(
++                &cubek::matmul::multi_level::Strategy::Naive,
++                lhs,
++                rhs,
++                out_launch,
++            )?;
+             Ok(out)
+         }

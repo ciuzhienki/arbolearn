@@ -1,0 +1,4 @@
+NVIDIA A16, 580.178.04
+rustc 1.100.1 (20ddd0171 2026-11-25)
+burn 0.22.1
+profile-rolling,cube-blas

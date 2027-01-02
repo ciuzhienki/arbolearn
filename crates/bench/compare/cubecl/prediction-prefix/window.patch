@@ -1,0 +1,321 @@
+diff --git a/burn/src/_capture/predict.rs b/burn/src/_capture/predict.rs
+index d7f4ab9..92fcb97 100644
+--- a/burn/src/_capture/predict.rs
++++ b/burn/src/_capture/predict.rs
+@@ -20,6 +20,56 @@ pub struct Predictor<M = Mlp> {
+     inputs: Tensor<2>,
+     storage: Handle,
+     client: Client,
++    // Byte stride, offset alignment and the number of whole rows in a drop.
++    pub(super) read_layout: Option<[usize; 3]>,
++}
++
++// The public slice path can reuse an allocation exactly when both byte
++// offsets are aligned. For a prefix only the removed suffix has a nonzero
++// offset. Cache the smallest whole-row drop at graph construction.
++fn drop_grain(pitch: usize, alignment: usize) -> Option<usize> {
++    if pitch == 0 || alignment == 0 {
++        return None;
++    }
++    let (mut a, mut b) = (pitch, alignment);
++    while b != 0 {
++        (a, b) = (b, a % b);
++    }
++    Some(alignment / a)
++}
++
++fn aligned_height(rows: usize, capacity: usize, grain: usize) -> Option<usize> {
++    if rows == 0 || rows > capacity || grain == 0 {
++        return None;
++    }
++    Some(rows + (capacity - rows) % grain)
++}
++
++#[cfg(all(feature = "cube-loss", feature = "cube-blas"))]
++fn read_layout(output: &Tensor<2>, client: &Client) -> Option<[usize; 3]> {
++    let x = crate::_cube::raw(output)?;
++    if x.qparams.is_some()
++        || x.handle.service != client.service_id()
++        || x.handle.stream != cubecl_environment::stream::StreamId::current()
++    {
++        return None;
++    }
++    let [rows, width] = output.dims();
++    let strides: &[usize] = x.meta.strides();
++    let &[pitch, 1] = strides else {
++        return None;
++    };
++    crate::_cube::f32_extent(
++        rows,
++        width,
++        pitch,
++        x.handle.size(),
++        x.handle.offset_start.unwrap_or(0),
++        x.handle.offset_end.unwrap_or(0),
++    )?;
++    let pitch = pitch.checked_mul(size_of::<f32>())?;
++    let alignment = usize::try_from(client.properties().memory.alignment).ok()?;
++    Some([pitch, alignment, drop_grain(pitch, alignment)?])
+ }
+ 
+ #[cfg(any(feature = "profile-graph", all(test, not(feature = "cpu"))))]
+@@ -87,7 +137,12 @@ impl<M: Network> Predictor<M> {
+         } else {
+             None
+         };
++        #[cfg(all(feature = "cube-loss", feature = "cube-blas"))]
++        let read_layout = graph.as_ref().and_then(|g| read_layout(&g.output, &client));
++        #[cfg(not(all(feature = "cube-loss", feature = "cube-blas")))]
++        let read_layout = None;
+         Ok(Self {
++            read_layout,
+             graph,
+             model,
+             inputs,
+@@ -98,7 +153,7 @@ impl<M: Network> Predictor<M> {
+ 
+     // Only Captured uses this route, on a graph whose full matrix was
+     // initialized before warmup. The public predictor still requires full data.
+-    pub(super) fn predict_prefix<const TX: bool>(
++    pub(super) fn predict_prefix<const TX: bool, const CUT: u8>(
+         &mut self,
+         data: TensorData,
+     ) -> Result<Vec<f32>, Error>
+@@ -123,13 +178,22 @@ impl<M: Network> Predictor<M> {
+         {
+             return Err(Error::Dimensions);
+         }
++        let height = match CUT {
++            0 => capacity,
++            1 => rows,
++            2 => self
++                .read_layout
++                .and_then(|[_, _, grain]| aligned_height(rows, capacity, grain))
++                .unwrap_or(capacity),
++            _ => return Err(Error::Dimensions),
++        };
+         let mut values = graph.stream.executes(|| {
+             self.client.write(&self.storage, bytes);
+             // Keep the existing after_writes, stream, launch and host barrier.
+-            self.forward::<TX>(None)
++            self.forward::<TX>(None, (height < capacity).then_some(height))
+         })?;
+         let width = self.model.outputs();
+-        if width == 0 || self.inputs.dims()[0].checked_mul(width) != Some(values.len()) {
++        if width == 0 || height.checked_mul(width) != Some(values.len()) {
+             return Err(Error::Output);
+         }
+         // A previously rejected batch can leave an infinite result in
+@@ -148,12 +212,16 @@ impl<M: Network> Predictor<M> {
+     ) -> Result<Vec<f32>, Error> {
+         if let Some(graph) = &self.graph {
+             graph.check_stream()?;
+-            return graph.stream.executes(|| self.forward::<TX>(refresh));
++            return graph.stream.executes(|| self.forward::<TX>(refresh, None));
+         }
+-        self.forward::<TX>(refresh)
++        self.forward::<TX>(refresh, None)
+     }
+ 
+-    fn forward<const TX: bool>(&mut self, refresh: Option<TensorData>) -> Result<Vec<f32>, Error> {
++    fn forward<const TX: bool>(
++        &mut self,
++        refresh: Option<TensorData>,
++        height: Option<usize>,
++    ) -> Result<Vec<f32>, Error> {
+         if let Some(data) = refresh {
+             if data.dtype() != DType::F32 || data.shape().as_slice() != self.inputs.dims() {
+                 return Err(Error::Dimensions);
+@@ -168,6 +236,16 @@ impl<M: Network> Predictor<M> {
+             self.client.write(&self.storage, bytes);
+         }
+         let download = |output: Tensor<2>| {
++            // This is a public Burn operation on a clone after replay.
++            // A misaligned direct cut may cause an extra slice kernel.
++            let output = if let Some(h) = height {
++                if h == 0 || h >= output.dims()[0] {
++                    return Err(Error::Output);
++                }
++                output.narrow(0, 0, h)
++            } else {
++                output
++            };
+             let data = if TX {
+                 let [data]: [TensorData; 1] = burn::tensor::Transaction::default()
+                     .register(output)
+@@ -206,6 +284,28 @@ impl<M: Network> Predictor<M> {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn shortest_aligned_prefix_for_pitched_or_tight_rows() {
++        assert_eq!(drop_grain(0, 16), None);
++        assert_eq!(drop_grain(16, 0), None);
++        assert_eq!(aligned_height(1, 0, 1), None);
++        assert_eq!(aligned_height(0, 1, 1), None);
++        assert_eq!(aligned_height(1, 2, 0), None);
++        assert_eq!(aligned_height(1, usize::MAX, usize::MAX), Some(usize::MAX));
++        for pitch in [4usize, 8, 20, 64, 128, 132, 268, 516, 4096] {
++            for alignment in [1, 4, 12, 16, 128, 256, 512, 1024] {
++                let grain = drop_grain(pitch, alignment).unwrap();
++                for n in 1..=65 {
++                    for m in 1..=n {
++                        let expected =
++                            (m..=n).find(|k| ((n - *k) * pitch).is_multiple_of(alignment));
++                        assert_eq!(aligned_height(m, n, grain), expected);
++                    }
++                }
++            }
++        }
++    }
++
+     #[test]
+     fn prefix_refresh_keeps_private_suffix_and_exact_public_shape() -> Result<(), Error> {
+         use cubecl_environment::stream::StreamId;
+@@ -219,21 +319,21 @@ mod tests {
+         let original = runner.predict(None)?;
+         for invalid in [0, 3, 4] {
+             assert_eq!(
+-                runner.predict_prefix::<false>(data(invalid, 2.)),
++                runner.predict_prefix::<false, 0>(data(invalid, 2.)),
+                 Err(Error::Dimensions)
+             );
+         }
+         assert_eq!(
+-            runner.predict_prefix::<false>(TensorData::new(vec![2f32; 4], [1, 4])),
++            runner.predict_prefix::<false, 0>(TensorData::new(vec![2f32; 4], [1, 4])),
+             Err(Error::Dimensions)
+         );
+         assert_eq!(runner.predict(Some(data(1, 2.))), Err(Error::Dimensions));
+         assert!(matches!(
+-            StreamId::allocate().executes(|| runner.predict_prefix::<false>(data(1, 3.))),
++            StreamId::allocate().executes(|| runner.predict_prefix::<false, 0>(data(1, 3.))),
+             Err(Error::Cuda(_))
+         ));
+         assert_eq!(runner.predict(None)?, original);
+-        let head = runner.predict_prefix::<false>(data(1, 2.))?;
++        let head = runner.predict_prefix::<false, 0>(data(1, 2.))?;
+         assert_eq!(head.len(), 7);
+         let full = runner.predict(None)?;
+         assert_eq!(full.get(..7), Some(head.as_slice()));
+@@ -302,6 +402,8 @@ mod tests {
+             Err(Error::Output)
+         );
+         assert_eq!(direct.score_live::<true>(vec![3.], &d)?, [6.]);
++        assert_eq!(direct.score_window::<true, 1>(vec![3.], &d)?, [6.]);
++        assert_eq!(direct.score_window::<true, 2>(vec![3.], &d)?, [6.]);
+         let coupled = Inference::new(&Coupled { dense: model }, &d).capture(0, 3)?;
+         assert_eq!(
+             coupled.model.score_live::<true>(vec![2., 4.], &d),
+diff --git a/burn/src/_capture.rs b/burn/src/_capture.rs
+index c7d4994..334518a 100644
+--- a/burn/src/_capture.rs
++++ b/burn/src/_capture.rs
+@@ -326,7 +326,23 @@ impl<M: Network> Captured<M> {
+         Ok(output)
+     }
+ 
++    #[cfg(test)]
++    pub(crate) fn read_layout(&self) -> Option<[usize; 3]> {
++        self.runner.try_borrow().ok()?.read_layout
++    }
++
+     pub(crate) fn score_live<const TX: bool>(
++        &self,
++        data: Vec<f32>,
++        device: &Device,
++    ) -> Result<Vec<f32>, Error>
++    where
++        M: Snapshot,
++    {
++        self.score_window::<TX, 0>(data, device)
++    }
++
++    pub(crate) fn score_window<const TX: bool, const CUT: u8>(
+         &self,
+         data: Vec<f32>,
+         _: &Device,
+@@ -349,7 +365,7 @@ impl<M: Network> Captured<M> {
+         let output = if rows == self.rows {
+             runner.predict_mode::<TX>(Some(data))?
+         } else {
+-            runner.predict_prefix::<TX>(data)?
++            runner.predict_prefix::<TX, CUT>(data)?
+         };
+         if !output.iter().all(|v| v.is_finite()) {
+             return Err(Error::Output);
+diff --git a/burn/src/_inference.rs b/burn/src/_inference.rs
+index 753a3f9..2386ebc 100644
+--- a/burn/src/_inference.rs
++++ b/burn/src/_inference.rs
+@@ -245,15 +245,18 @@ mod prefix_probe {
+         let start = Instant::now();
+         assert!(M::INDEPENDENT_ROWS);
+         let dense = Inference::new(&net, d).capture(0, n)?;
+-        // The dense arm retains the production score function and padded input.
+-        let mut write = dense.clone();
+-        write.batching = Batching::Captured {
++        let layout = dense.model.read_layout().ok_or(Error::Output)?;
++        println!("prefix_layout {model} {layout:?}");
++        let mut full = dense.clone();
++        full.batching = Batching::Captured {
+             rows: n,
+             independent: true,
+         };
+-        write.infer = crate::Captured::<M>::score_live::<false>;
+-        let mut transaction = write.clone();
+-        transaction.infer = crate::Captured::<M>::score_live::<true>;
++        full.infer = crate::Captured::<M>::score_live::<true>;
++        let mut narrow = full.clone();
++        narrow.infer = crate::Captured::<M>::score_window::<true, 1>;
++        let mut aligned = full.clone();
++        aligned.infer = crate::Captured::<M>::score_window::<true, 2>;
+         let setup_ns = start.elapsed().as_nanos();
+         let mut cases = Vec::new();
+         assert!(dense.scores(Vec::new())?.is_empty());
+@@ -268,17 +271,18 @@ mod prefix_probe {
+                     .collect();
+                 let y = dense.scores(x.clone())?;
+                 assert_eq!(y.len(), rows * outputs);
+-                assert_eq!(write.scores(x.clone())?, y);
+-                assert_eq!(transaction.scores(x.clone())?, y);
++                assert_eq!(full.scores(x.clone())?, y);
++                assert_eq!(narrow.scores(x.clone())?, y);
++                assert_eq!(aligned.scores(x.clone())?, y);
+                 samples.push((x, y));
+             }
+             cases.push((rows, samples));
+         }
+         if let Ok(arm) = std::env::var("MCTS_PREFIX_TRACE") {
+             let side = match arm.as_str() {
+-                "dense" => &dense,
+-                "write" => &write,
+-                "transaction" => &transaction,
++                "full" => &full,
++                "narrow" => &narrow,
++                "aligned" => &aligned,
+                 _ => return Err(Error::Dimensions),
+             };
+             let gpu = || Error::Cuda("profiling a captured inference prefix");
+@@ -302,11 +306,7 @@ mod prefix_probe {
+         }
+         // Two balanced squares, with both directions of each arm
+         // transition occurring twice within the six triplets.
+-        let arms = [
+-            ("dense", &dense),
+-            ("write", &write),
+-            ("transaction", &transaction),
+-        ];
++        let arms = [("full", &full), ("narrow", &narrow), ("aligned", &aligned)];
+         const ORDER: [[usize; 3]; 6] = [
+             [0, 1, 2],
+             [2, 1, 0],
+@@ -352,7 +352,7 @@ mod prefix_probe {
+                 // Serialization stays outside the triplet.
+                 for (arm, warm, warm_ns, begin, end, times) in records {
+                     let row = serde_json::json!({
+-                        "model":model,"capacity":n,"inputs":inputs,"outputs":outputs,"rows":rows,
++                        "model":model,"layout":layout,"capacity":n,"inputs":inputs,"outputs":outputs,"rows":rows,
+                         "round":round,"arm":arm,"setup_ns":setup_ns,"warm_count":warm,"warm_ns":warm_ns,
+                         "start_unix_ns":begin,"end_unix_ns":end,"times_ns":times,
+                     });

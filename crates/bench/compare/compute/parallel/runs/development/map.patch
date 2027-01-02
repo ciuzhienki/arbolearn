@@ -1,0 +1,90 @@
+diff --git a/crates/device/src/plan/host.rs b/crates/device/src/plan/host.rs
+index b589145..76941c8 100644
+--- a/crates/device/src/plan/host.rs
++++ b/crates/device/src/plan/host.rs
+@@ -31,7 +31,7 @@ pub(crate) fn cpu_blocks<T: Output>(
+     }
+     let mut batch = Batch::new(table, roots, config)?;
+     let map = if shared {
+-        batch.compact::<T>(table.states, roots)
++        batch.compact::<T>(table.states, roots, table.state_bytes == 0)
+     } else {
+         Rows::default()
+     };
+diff --git a/crates/device/src/plan/repeated.rs b/crates/device/src/plan/repeated.rs
+index 2584535..d65fd43 100644
+--- a/crates/device/src/plan/repeated.rs
++++ b/crates/device/src/plan/repeated.rs
+@@ -60,15 +60,23 @@ impl Batch {
+     // the optimization to jobs guaranteed to remove at least half the rows.
+     // Each unmasked state has one deterministic candidate order and budget.
+     #[allow(clippy::indexing_slicing)]
+-    pub(super) fn compact<T: Output>(&mut self, states: usize, roots: &[Root]) -> Rows {
++    pub(super) fn compact<T: Output>(
++        &mut self,
++        states: usize,
++        roots: &[Root],
++        table: bool,
++    ) -> Rows {
+         if T::GATHER.is_none()
+-            || states > roots.len() / 2
++            || (states > roots.len() / 2 && (!table || roots.len() < 2))
+             || self.cfg.gumbel_scale != 0.
+             || self.inputs.masked
+             || roots.iter().any(|r| r.budget.is_some())
+         {
+             return Rows::default();
+         }
++        if states > roots.len() / 2 {
++            return self.table_rows(roots);
++        }
+         let mut ids = vec![usize::MAX; states];
+         let mut index = Vec::with_capacity(roots.len());
+         let mut first = Vec::with_capacity(states);
+@@ -87,6 +95,37 @@ impl Batch {
+         Rows { index, first }
+     }
+ 
++    fn table_rows(&mut self, roots: &[Root]) -> Rows {
++        // Shape::validate checked the original results. An ordinary block can also fail
++        // to fit tree indices. Bound it before changing which rows share a block.
++        let rows = roots.len().min(super::CPU_ROWS);
++        let nodes = rows.saturating_mul(self.cfg.budget as usize + 1);
++        let fields = self.shape.actions + 7.max(1 + 4 * self.shape.players);
++        if super::size(nodes, fields).is_err() {
++            return Rows::default();
++        }
++        let limit = roots.len() / 2;
++        let mut slots = std::collections::HashMap::with_capacity(limit);
++        let mut index = Vec::with_capacity(roots.len());
++        let mut first = Vec::with_capacity(limit);
++        for (i, start) in self.starts.iter().enumerate() {
++            let id = *slots.entry(start.state).or_insert_with(|| {
++                first.push(i);
++                first.len() - 1
++            });
++            if id >= limit {
++                return Rows::default();
++            }
++            index.push(id);
++        }
++        // Increasing first-use indices cannot be overwritten by earlier swaps.
++        for (out, &input) in first.iter().enumerate() {
++            self.starts.swap(out, input);
++        }
++        self.starts.truncate(first.len());
++        Rows { index, first }
++    }
++
+     pub(super) fn blocks(&self, width: usize) -> Result<Vec<Plan>, Error> {
+         self.starts.chunks(width).map(|s| self.pack(s)).collect()
+     }
+@@ -102,7 +141,7 @@ impl Plan {
+     ) -> Result<(Vec<Self>, Rows), Error> {
+         let mut batch = Batch::new(table, roots, cfg)?;
+         let rows = if cached {
+-            batch.compact::<T>(table.states, roots)
++            batch.compact::<T>(table.states, roots, false)
+         } else {
+             Rows::default()
+         };

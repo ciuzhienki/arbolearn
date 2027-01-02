@@ -1,0 +1,224 @@
+--- a/src/runtime/graph.rs
++++ b/src/runtime/graph.rs
+@@ -49,6 +49,7 @@
+     /// This is to ensure that when merging graphs, we correctly move all previous graphs to
+     /// the new merged one.
+     keys: BTreeMap<NodeId, HashSet<NodeId>>,
++    new_graphs: usize,
+ }
+ 
+ /// Represents a single computation graph with a mutex-protected server.
+@@ -86,16 +87,15 @@
+     /// An `Arc<Graph>` representing the selected or newly created stream.
+     fn graph(node: NodeId, parents: &[Parent]) -> Arc<Graph> {
+         let mut state = STATE.lock();
+-
+-        match state.as_mut() {
+-            Some(locator) => locator.select(node, parents),
+-            None => {
+-                let mut locator = GraphLocator::default();
+-                let stream = locator.select(node, parents);
+-                *state = Some(locator);
+-                stream
+-            }
+-        }
++        let locator = state.get_or_insert_with(GraphLocator::default);
++        let graph = locator.select(node, parents);
++        if parents.is_empty() {
++            let retired = locator.take_unused_roots();
++            // Drop steps and their state outside the global lock.
++            drop(state);
++            drop(retired);
++        }
++        graph
+     }
+ }
+ 
+@@ -308,8 +308,38 @@
+         }
+     }
+ 
++    // Replacing parameters without calling backward (e.g. after a device graph
++    // replay) would otherwise leave one graph per old parameter in the locator.
++    // Amortize each scan over at least half as many new graphs as map entries.
++    const MIN_NEW_GRAPHS: usize = 64;
++
++    fn take_unused_roots(&mut self) -> Vec<Arc<Graph>> {
++        if self.new_graphs < Self::MIN_NEW_GRAPHS
++            || self.new_graphs < self.graphs.len().div_ceil(2)
++        {
++            return Vec::new();
++        }
++        self.new_graphs = 0;
++        let mut retired = Vec::new();
++        self.graphs.retain(|id, graph| {
++            // A shared graph may have aliases in the locator or be in use by
++            // another thread. Never acquire a graph lock while sweeping STATE.
++            if *id == graph.origin
++                && let Some(unique) = Arc::get_mut(graph)
++                && unique.state.get_mut().server.is_unused_root(id)
++            {
++                self.keys.remove(id);
++                retired.push(graph.clone());
++                return false;
++            }
++            true
++        });
++        retired
++    }
++
+     /// Creates a new graph for a given node.
+     fn new_graph(&mut self, origin: NodeId) -> Arc<Graph> {
++        self.new_graphs = self.new_graphs.saturating_add(1);
+         let graph = Arc::new(Graph {
+             origin,
+             state: Mutex::new(GraphState::default()),
+@@ -345,3 +375,114 @@
+     /// Collision detected, contains a map of node IDs to their associated graphs.
+     Collisions(BTreeMap<NodeId, Arc<Graph>>),
+ }
++
++#[cfg(all(test, feature = "std"))]
++mod root_tests {
++    use super::*;
++    use crate::{checkpoint::base::Checkpointer, graph::Step};
++    use burn_backend::distributed::{DistributedParamId, DistributedParams};
++    use core::any::TypeId;
++
++    #[derive(Debug)]
++    struct TestStep {
++        depth: usize,
++        parents: Vec<Parent>,
++        distributed: bool,
++    }
++
++    impl Step for TestStep {
++        fn step(self: Box<Self>, _: &mut Gradients, _: &mut Checkpointer) {}
++
++        fn depth(&self) -> usize {
++            self.depth
++        }
++
++        fn parents(&self) -> &[Parent] {
++            &self.parents
++        }
++
++        fn distributed_params(&self) -> Option<DistributedParams> {
++            self.distributed.then(|| DistributedParams {
++                param_id: DistributedParamId::from(1),
++            })
++        }
++
++        fn distributed_backend(&self) -> Option<TypeId> {
++            self.distributed.then(TypeId::of::<()>)
++        }
++    }
++
++    fn register(
++        locator: &mut GraphLocator,
++        depth: usize,
++        parents: Vec<Parent>,
++        distributed: bool,
++    ) -> NodeRefCount {
++        let id = NodeId::new();
++        let rc = NodeRefCount::new(id);
++        let graph = locator.select(id, &parents);
++        if parents.is_empty() {
++            drop(locator.take_unused_roots());
++        }
++        let step = TestStep {
++            depth,
++            parents,
++            distributed,
++        };
++        graph.state.lock().server.register(
++            rc.clone(),
++            Box::new(step),
++            CheckpointerBuilder::default(),
++        );
++        rc
++    }
++
++    fn replace_roots(locator: &mut GraphLocator) {
++        for _ in 0..4 * GraphLocator::MIN_NEW_GRAPHS {
++            drop(register(locator, 0, vec![], false));
++        }
++    }
++
++    #[test]
++    fn unused_roots_do_not_accumulate_without_backward() {
++        let mut locator = GraphLocator::default();
++        for _ in 0..8 {
++            replace_roots(&mut locator);
++            assert!(locator.graphs.len() <= GraphLocator::MIN_NEW_GRAPHS);
++            assert!(locator.keys.keys().eq(locator.graphs.keys()));
++        }
++    }
++
++    #[test]
++    fn live_roots_keep_their_direct_backward_step_across_threads() {
++        let mut locator = GraphLocator::default();
++        let leaf = register(&mut locator, 0, vec![], false);
++        let distributed = register(&mut locator, 0, vec![], true);
++        let idle = *register(&mut locator, 0, vec![], false);
++        let in_flight = locator.graphs[&idle].clone();
++        let handoff = std::thread::spawn(move || (leaf, distributed, in_flight));
++        replace_roots(&mut locator);
++        let (leaf, distributed, in_flight) = handoff.join().unwrap();
++        assert!(Arc::ptr_eq(&in_flight, &locator.graphs[&idle]));
++        drop(in_flight);
++        replace_roots(&mut locator);
++        assert!(!locator.graphs.contains_key(&idle));
++        for (rc, is_distributed) in [(leaf, false), (distributed, true)] {
++            let graph = &locator.graphs[rc.as_ref()];
++            graph.state.lock().server.check_root_tape(*rc, is_distributed);
++        }
++    }
++
++    #[test]
++    fn a_child_or_non_leaf_is_left_to_backward_cleanup() {
++        let mut locator = GraphLocator::default();
++        let parent = register(&mut locator, 0, vec![], false);
++        let id = *parent;
++        let child = register(&mut locator, 1, vec![Parent::new(id, true)], false);
++        drop(parent);
++        let op = *register(&mut locator, 1, vec![], false);
++        replace_roots(&mut locator);
++        assert!(Arc::ptr_eq(&locator.graphs[&id], &locator.graphs[child.as_ref()]));
++        assert!(locator.graphs.contains_key(&op));
++    }
++}
+--- a/src/runtime/server.rs
++++ b/src/runtime/server.rs
+@@ -218,6 +218,31 @@
+         grads
+     }
+ 
++    pub(super) fn is_unused_root(&self, id: &NodeId) -> bool {
++        self.steps.len() == 1
++            && self
++                .steps
++                .get(id)
++                .is_some_and(|step| step.depth() == 0 && step.parents().is_empty())
++            && !self.maybe_useful()
++    }
++
++    #[cfg(all(test, feature = "std"))]
++    pub(super) fn check_root_tape(&mut self, id: NodeId, distributed: bool) {
++        // Exercise the same validation and consumption as backward without a tensor backend.
++        let nodes = GraphTraversal.collect_steps(id, &self.steps).unwrap();
++        assert_eq!(nodes, [id]);
++        let result = self.build_tape(&nodes, core::any::TypeId::of::<()>());
++        assert_eq!(result.tape[0].len(), 1);
++        assert_eq!(
++            result
++                .distributed
++                .is_some_and(|ctx| ctx.distributed_params.contains_key(&id)),
++            distributed
++        );
++        assert!(GraphTraversal.collect_steps(id, &self.steps).is_err());
++    }
++
+     pub(crate) fn maybe_useful(&self) -> bool {
+         self.memory_management.maybe_useful()
+     }

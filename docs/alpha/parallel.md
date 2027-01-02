@@ -1,0 +1,93 @@
+# Separating Planning from Execution
+
+**Reuse the work whose inputs are fixed. Preserve feedback that can change the next decision.** The strongest application result is a [fixed teacher](../../crates/bench/compare/compute/parallel/labels/README.md). The strongest evidence for another architecture is the ability to plan a batch before evaluating any successors and still draw from a specified policy. Neither result selects a new general search rule.
+
+## What Is Ready?
+
+| Change | Scientific Check | Engineering Decision |
+| --- | --- | --- |
+| [Scored draws](../../crates/bench/compare/compute/parallel/discoveries/README.md) | The [joint law](../../crates/bench/compare/compute/parallel/discoveries/oracle/proof.md) attains the minimum probability of touching each group in a single batch. | Use `VisitSampler::posterior` and `OneStep::values_at` when the client needs these samples. The ordinary visit index also improved on x86-64. AArch64 gains depended on the input. |
+| [CUDA tree traversal](../../crates/bench/compare/compute/parallel/spread/README.md) | Across 80 inputs, the old and new schedules agreed word for word. A [regression](../../crates/device/tests/forest/ranked/mixed.rs) separates search and projection failures. | Spread independent rows in static search and deep forest reads. On [HW4](../../crates/bench/measurements/hardware.md) this saved about 42% of warm play time and 47% to 51% for retained outputs in the main group. Short searches can slow down. |
+| [CUDA returns](../../crates/bench/compare/compute/parallel/propagation/README.md) | A [boundary proof](../../crates/bench/compare/compute/parallel/propagation/oracle/README.md) covers the replay schedule. Every checked row of both trials and the stress cases matched the serial GPU bits. | Use scalar local repair in the existing long-trajectory scan. It saved 54% of resident time on ordinary primary cases and 38% with compensation on HW4. Keep the existing device choice. |
+| [Extreme policy means](../../src/root/_mean/tests.rs) | For opposite maximum finite payoffs and visits 1 and 3, the exact value is half the negative maximum. The former CPU result missed by one unit in the last place. | Reuse the exact reduction for an extreme absolute sum. Very small weights can still make the CPU and CUDA guards differ. |
+| [Constant sums](../../crates/bench/compare/compute/width/sums/README.md) | Incorrect certificates fell from 24 to zero on decision chains and 168 to zero on lotteries at each cap. The repaired search sometimes needs more visits. | Use outward bounds on other players' contributions. The declared sum must hold for the stored terminal coordinates. Use the [strict mode](../design/bounds.md) to enclose expected returns. |
+| [Complete sparse menus](../../crates/bench/compare/compute/parallel/scoped/README.md) | Actions, visits, reported bits, and random streams agreed on 272 paired inputs. All 34 control cases passed. | Omit a redundant mask only when layout checks allow it. With 64 distinct states and two visits the two orders saved 14.8% and 17.6%. Withholding a legal action still needs a mask and could cost up to 3.38% more. |
+| [Checkpoint snapshots](../../crates/burn/src/_checkpoint.rs) | The [file tests](../../crates/burn/src/_checkpoint/tests.rs) and [DQN recovery tests](../../crates/burn/src/dqn/_tests/_checkpoint.rs) cover later changes to the path. | Retain the bytes read at load time for deferred tensor reads. Budget for this copy while loading. Keep the optimizer and target state. |
+| [Fixed teacher labels](../../crates/bench/compare/compute/parallel/labels/README.md) | The two fits retained the observed and complete label sets. All 1,024 actions and transitions matched. The [guarded example](../../crates/bench/compare/compute/parallel/labels/backends.md) rejects root noise. | Use the existing per-lane interface in this example. The teacher solves 11 roots once, down from 1,025. Before adding the guard, version B reduced median paired process time by about 2% to 6% against A. We checked the outputs of version C separately. |
+
+The search baseline remains [Sequential Halving with up to 16 candidates](../../src/search/_settings.rs), Tracking in the interior, Standardized values, and deterministic play. The [device default](../../crates/device/src/lib.rs) budgets 64 visits, with no depth limit. The fixed teacher deliberately uses 32 visits and depth one. The [Burn DQN configuration](../../crates/burn/src/dqn.rs) uses Double DQN, Huber loss with threshold one, Adam at 0.001, discount 0.99, and target copies every 100 updates. The period 28 in the [learning experiments](decisions.md) belongs to those comparisons.
+
+Use the [existing fixed alternatives](foundations.md) as controls. The [regularized readout](../../src/root/_tree.rs) can evaluate a stored tree under a chosen rule. A [frozen policy](../../crates/burn/src/_inference/policy.rs) can run a separately selected average. Neither requires a task classifier. No new public search choice or automatic averaging rule qualified for general use.
+
+## Which Computations Can Move?
+
+The [planning model](../design/details/planning-operators.md) names the information, generation, prediction, improvement, propagation, execution, and teaching operations. The [CPU and device references](../../crates/bench/compare/compute/parallel/README.md) test where these operations commute. A useful common contract describes the inputs, the law of the requested output, and which model calls have already been paid for.
+
+- **Fixed observations.** An immutable tree with the same edge semantics can be reevaluated from its leaves. Changing a readout need not change the observations. It cannot restore an omitted action or reproduce the tree that a different adaptive generator would have visited.
+- **Fixed policy law.** A [random list of proposals](../../crates/bench/compare/compute/parallel/drawset/proof.md) can reveal the necessary scores in one batch. The full and sparse procedures agree in distribution. A different random stream need not give the same move. The [binary reverse KL construction](../../crates/bench/compare/compute/parallel/majority/README.md) also permits an empty batch. Its [unequal-prior extension](../../crates/bench/compare/compute/parallel/majority/offset/README.md) attains the minimum chance of asking for any information under an independent sign oracle. Neither provides a hard cap on the work per draw.
+- **Fixed arithmetic.** A [parallel prediction and correction](../../crates/bench/compare/compute/parallel/bitwise/proof.md) can reproduce a serial device calculation by checking boundary values and finishing unresolved dependencies in order. This is exact relative to that serial arithmetic. The proof is specific to the recurrence and the reconstruction order.
+- **Adaptive observations.** A particle population or a trajectory batch generally changes which states are observed. [RMCTS](../design/details/recursive-search.md), [particle search](../design/details/particle-planning.md), and [TSMCTS](../design/details/twice-search.md) use distinct proposals and targets. Compare each with its own oracle before comparing the actions. A one-sample cache in the [rare-loss example](../../crates/bench/compare/compute/parallel/chance/README.md) raised decision error from 4.13% to 98.44% at the same nominal budget.
+
+These results support separate execution strategies behind specified mathematical operations. They do not establish one universal tree representation, interchangeable backups, or an equivalence between sampling complete paths and improving a policy over expected returns.
+
+## Three Different Uses of One Score Batch
+
+The [board study](../../crates/bench/compare/compute/parallel/boards/README.md) used a fixed network on three positions from each of 16 generated Go games. The main comparison uses four draws with β = 1. Two neural rows count as one request. The expected number of distinct paid successors across four draws is 9.673 per position. The realized total was 480 across 48 positions.
+
+| Use | What the Evidence Supports | Limit |
+| --- | --- | --- |
+| Draw scored samples | Tickets used 1,056 neural rows including the roots. Dense used 25,172. The median paired single-root latency ratio was 0.06275. | A cheaper biased prefix used 980 rows. This compares ways to score a one-step policy on one model. |
+| Choose an action | [Taking the highest score in a prior prefix](../../crates/bench/compare/compute/parallel/move/README.md) recovered 96.73% of the gap between the prior mode and the full maximum at the same expected cost. | The full maximum had only 0.000754 left to gain against a 0.001 screen. The model itself supplies the score. The positions are development data. |
+| Train from a probability vector | [Two independent calculations](../../crates/bench/compare/compute/parallel/costfloor/README.md) bound the squared error of a nonnegative, conditionally unbiased teacher from below. Even pooling budgets gives at least 0.00031360188 against a prefix error of at most 0.00004570739. | Each score must be free to vary independently to its lower endpoint. Free information, coupled scores, signed gradients, and learned behavior require different evidence. |
+
+The scored sampling policy improved mean model Q by 0.00537 over drawing from the prior. It lost about 0.02595 against choosing the prior mode. Sampling, maximizing, and estimating an entire probability vector therefore need different comparisons. No game-strength claim follows.
+
+### When to Plan the Score Batch
+
+The [library operation](../../crates/sampling/src/posterior.rs) takes integer prior counts and a common interval of positive integer multipliers. It chooses the distinct slots before seeing any scores. The caller evaluates those slots in the requested order and obtains independent draws with replacement from the resulting weights. An action with zero count cannot win. This law supplies neither an exact probability for the returned action nor the maximizing action.
+
+For four draws on Stations, evaluating about 11 of 32 actions took 16.69 and 17.03 µs compared with 38.01 and 38.82 µs for the full ordered service. Using [one model batch](../../src/rl/planning/_one_step/selected.rs) for 32 such roots reduced the number of recurrent calls from 6,144 to 192 per panel. [Cached replies](../../crates/bench/measurements/samples.md) (`../../bench/compare/compute/parallel/discoveries/tables/service.tsv`) change the choice. Reusing a complete teacher four times or reading a cheap Go table favored complete scoring. Immediate sequential replies also allow a faster rejection sampler at the cost of dependent requests.
+
+### Reuse the Replies for a Gradient and One Payoff
+
+If the client already needs four scored draws, the [same replies](../../crates/bench/compare/compute/parallel/gradients/README.md) can supply two more estimates. A signed correction avoids the nonnegative label constraint. A separate [convex combination](../../crates/bench/compare/compute/parallel/gradients/bounded/README.md) keeps the estimated posterior payoff in range. Both have the required expectations for fixed replies in real arithmetic. Sharing observations can correlate them. Taking their product or applying another nonlinear backup requires a separate argument.
+
+On two new panels of 32 games each, the signed update achieved 99.05% and 99.11% of the full teacher's mean decrease in cross-entropy for one step on independent logits. [Training a shared student](../../crates/bench/compare/compute/parallel/gradients/student/README.md) passed one of four comparisons on another 32 games. All 280 fitted models preserved the prior order. Keep this method experimental.
+
+The original signed value left the score range in 21 packets on the second panel. Reusing the opened panels, the bounded replacement cut squared payoff error by 85.8% and 91.0% against integrating acceptance heights alone. It lost to biased imputation on average. Adding the bounded output increased resident update time by about 13% and 15% at one and 256 roots. [Delivering fresh replies](../../crates/bench/compare/compute/parallel/gradients/device/delivery/README.md) for the original update still favored four CPU threads over this GPU.
+
+A [later experiment](../../crates/bench/compare/compute/parallel/conditioning/README.md) kept only the order in which new labels appeared. Averaging over both directions at the four list boundaries improved mean squared payoff error against the bounded anchor by 17.0% and 28.6% in two new panels. The eight orders won all 64 game averages. They also raised the worst observed absolute errors to 0.368 and 0.238. The extra computation took 4.47 µs per validated packet on one CPU core against 0.71 µs for the anchor. Use this as an experimental single-step estimate. [Conditioning on only the paid set](../../crates/bench/compare/compute/parallel/conditioning/positive.md) gives stronger variance guarantees at exponential cost in the number of distinct queries.
+
+The [bounded example](../../examples/posterior/main.rs) returns four exact draws, a payoff estimate, and optional fields for learning. Its [endpoint calculation](../../crates/bench/compare/compute/parallel/endpoints/README.md) avoids storing an unbounded rejection list. For a fixed student, the [signed label](../../crates/bench/compare/compute/parallel/centering/README.md) can have much lower squared error than any nonnegative unbiased label under the same query limit. On one 256-action family the bounds are below 0.000614 and above 0.00938 respectively. Signed labels are unsuitable as probabilities.
+
+The [gain estimate](../../crates/bench/compare/compute/parallel/projection/README.md) targets the difference in expected model score between two policies. Against the tuned eight-order estimate, squared error fell by 12.8% in both Stations panels and 19.8% and 34.8% on Go. All four comparisons of read time multiplied by error against the fast two-order control failed. Redistributing prior mass within the evaluated slots gives a separate conservative update for one menu. Neither result guarantees improvement after fitting a shared network.
+
+## When Does Device Work Pay?
+
+The [static search and forest comparison](../../crates/bench/compare/compute/parallel/spread/README.md) includes synchronized outputs. On take-away, 60 independent roots required the same 17,400 visits. In the first panel, play fell from 51.71 to 33.71 ms and reading retained labels from 7.13 to 3.64 ms. The [first play decision](../../crates/bench/measurements/samples.md) (`../../bench/compare/compute/parallel/spread/tables/decisions.tsv`) failed on short calls. [Longer timing blocks](../../crates/bench/compare/compute/parallel/spread/resolution/protocol.md) with duplicate controls cleared the repeated-cost requirement. At 4,097 roots with a one-step horizon the new schedule still cost about 2.5% more. The row assignment exposes parallelism between trees. Within a single tree the original dependency order remains.
+
+Separate [trajectory returns](../../crates/bench/compare/compute/parallel/propagation/README.md) from recursive policy improvement. The former retains the serial recurrence and improves recovery from bad predictions. In this comparison upload through download took a median 0.558 and 0.649 of the previous CUDA time on the two primary sets. Reusing a verified plan already skips recovery. The following tree experiment has a different output and different resource costs.
+
+On HW4 the [uncorrected predictor](../../crates/bench/compare/compute/parallel/blocks/README.md) reduced single-chain time to 8.3% of serial but exceeded probability tolerance on three paths. The [corrected solver](../../crates/bench/compare/compute/parallel/bitwise/README.md) reproduced the complete serial output on 192 new paths in familiar families. Each path had two states and 2,048 steps.
+
+| Scope | Single Chain | 32 Chains |
+| --- | ---: | ---: |
+| Median paired ratio on the GPU | 0.434 | 0.674 |
+| Pages meeting the device target | 6 of 6 | 5 of 6 |
+| Median paired ratio including transfers | 0.443 | 0.772 |
+| Median time including transfers | 1.755 ms | 4.158 ms |
+
+For 32 chains the prepared CPU plan took 1.409 ms including packing. No page reached the 25% saving with transfers at this size. The device maximum also increased from 6.470 to 10.106 ms. The 32-chain native buffers grew from 8,389,376 to 8,585,984 bytes. [Sampled utilization](../../crates/bench/measurements/samples.md) (`../../bench/compare/compute/parallel/bitwise/tables/telemetry.tsv`) averaged 57.1% in device windows. This is a resident solver result with extra arithmetic and memory. It does not support migrating a host request to a GPU.
+
+On [Othello](../../crates/bench/compare/compute/parallel/transport/README.md) the relevant control used a CPU tree and the same captured predictor. Only the eight-empty, 32-root, 32-visit setting cleared the conservative gain criterion with both CPU allowances. A solver that returns only the exact move remains a separate control. The [affinity study](../../crates/bench/compare/compute/parallel/affinity/README.md) explains why a queue comparison must report the host CPU allowance.
+
+## What to Carry Forward
+
+1. Preserve the strong direct and fixed controls. Match the output contract before matching costs. Use the [Rust, Burn, Device, JAX, and mctx checklist](jax-checklist.md) for the next performance comparison.
+2. Test the resident operator with a real downstream consumer and account for the entire transfer boundary. Retain the prepared CPU plan. The [trajectory generator](../../crates/bench/compare/compute/parallel/motion/README.md) has CPU and simulated-kernel checks only.
+3. Keep the [repeat-root diagnosis](diagnoses.md#repeated-roots) and [training history analysis](diagnoses.md#learning-from-history) separate from promotion decisions. A better execution mechanism may implement the current policy exactly.
+4. Reserve independent task families for generalization. Use the [research stages](research.md) to distinguish a correct mechanism, a deployable option, and a default.
+
+## Cooperating within a Tree
+
+The [paired development check](../../crates/bench/compare/compute/parallel/wavefront/result.md) compares two CUDA readers against the serial pass on the same retained trees. Both check every output word and preserve the forest. A speedup on packed rows survived even though the kernel never cooperated within those trees. Direct evaluation of a one-child distribution warrants its own test on the existing scalar path. Keep these changes in the benchmark until ties, failures, partial depths and independent workloads have full coverage.

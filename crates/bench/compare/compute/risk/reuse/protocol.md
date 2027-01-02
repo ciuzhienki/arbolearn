@@ -1,0 +1,36 @@
+# Does Reusing Later Steps Repair the Allocation?
+
+In the [previous study](../protocol.md), the uncertainty allocator spent much of its budget on simulations. The shared model used only their first commands. Test whether keeping more of the observed steps changes that outcome. Treat the earlier results as motivation alone. Use fresh draws and carry forward the four bands, two caps, skill menus, setup, uncertainty scores, UCT, and horizon without changes.
+
+## One Collection, Two Models
+
+For each allocation collect one sequence of actual primitive observations per state. Use the same six allocations for both models, including all four fixed shares, Adaptive, and Uncertain. Feed exactly the same sampled data to the original and revised analyses. Give both the same eight calibration observations per primitive and state.
+
+- First uses the complete probe and first-command outcomes as in the original study.
+- Reuse replaces the primitive histograms with the observed primitive transitions from all accepted probes and simulations, grouped by the state and primitive where each step occurred. This includes steps inside skills. Count a primitive sample once in its own histogram. Keep the original direct skill outcomes separately. This creates correlated estimates, including for skills overlapping the sampled primitives. Never synthesize a fall, successor, or skill completion.
+
+Compare Plain and Joint on both models. Keep the previous posterior and terminal preference. Report environment return without the preference. Use no additional simulations or true probabilities in either readout. Time collection and both readouts separately. A better result can require greater processing cost.
+
+## Metering and Censoring
+
+Preserve the full ledger for every allocation and state. Track streams separately to distinguish probes from simulations. Reconcile accepted primitive counts with probes plus complete simulations at each root. Report direct primitives, primitives inside the first skill or a probe skill, and subsequent simulated steps. The total must equal the number of samples in the revised primitive histograms, before calibration. Keep the actual transitions of a nominal depth-24 simulation even when its final command would continue beyond that horizon. The readout never labels such a partial skill as complete.
+
+Respect early absorption at the goal. Audit the number of simulations that reach it in fewer than 24 steps and the total unused depth. Charge the actual calls. Discard all remaining fragments that start without room for 24 steps. Record even the goals and falls inside this discarded suffix. Exclude every such step from both models. The first study used the same conservative rule. A fall sends the agent to reset and continues the simulation.
+
+## Paired Checks
+
+Locally commit [four fresh seed digests](../../../../measurements/samples.md) (`commitments.tsv`) before development with the same line format as before. Use draw IDs starting at 4000, 5000, 6000, and 7000 for 96 development, 96 validation, and two independent panels of 384 blind draws per band. No outside party holds the seeds. For each task, cap, model, and terminal preference retain the two fixed shares with highest development reset return. Select the better of these on validation reset return and freeze the table. Break ties toward less probing. Repeat for completion. Keep all four shares in the blind report.
+
+The 16 primary contrasts compare Joint with Uncertain and Reuse against two references. One uses First on identical samples under Uncertain. The other uses Reuse and its fixed return winner. Compare reset return and completion for both tasks and budgets against both references. Average bands within each draw. Use equal draw weights and the previous paired normal and bootstrap methods with a two-sided Bonferroni family of 16. Require positive means in each blind panel and both pooled lower bounds above zero. Apply the previous band and tail vetoes to both comparisons. Classify outcomes against each reference separately. A gain over discarded evidence alone cannot justify adaptive allocation.
+
+Retain negative outcomes, all 11 scores, losses exceeding 1e-8, severe crossings, worst paired losses, and the fractional worst 5% mean. Reuse the independent forward evaluator for all policies. Restrict any recommendations to these fixed menus, laws sampled between draws, and computational budgets.
+
+## Amendments before Collection
+
+Two independent design reviews motivated the following additions before drawing any development data. Retain the draft digest `005f544f184e866cf934ab88d8742a5afce8eb415d5dcde51a63760da247dc11`. Freeze the amended protocol, collector, statistical code, and four seed commitments before opening the first draw.
+
+- Separate the two sources of extra data. Inside adds primitive steps of probe skills and first simulation skills to First. Later adds subsequent simulation steps to First without overlapping the direct skill samples. Reuse adds both. Tail adds the censored primitive suffix to Reuse only as a sensitivity check. Never record a later or censored skill as a complete skill sample, even if it finishes. Apply each readout to all six allocations. The allocator always sees the original local information. It cannot anticipate what a shared model will retain.
+- Freeze the same fixed share `F` from the Reuse Joint selection for an interaction check, `(Uncertain − F)Reuse − (Uncertain − F)First`. Report paired differences and descriptive 95% intervals, including each fixed share separately. Distinguish improvements from reusing more evidence from closing the allocation gap. Require a positive lower bound on the return interaction with the selected share before claiming the gap narrowed. Also veto a change of defaults if either blind panel loses return or completion against zero independent probes or Adaptive under Reuse. Display both controls even if either matches the selected reference.
+- Use 50,000 paired bootstrap samples for the 16 pooled primary comparisons. Retain the earlier 4,096 samples for descriptive band intervals and tail vetoes. Require a positive lower bound from both primary procedures. In Bridge set the severe threshold at expected reset return below −200. The previous −1,000 threshold is impossible there because each fall from reset requires at least 16 steps. Retain −1,000 for CliffWalking.
+- Store actual sample histograms by primitive, state, and source. Record missing depth, discarded goals and falls, and the coverage of states near hazards. Compare observed and posterior risk with true primitive risk only after decisions are frozen. Report the number of skill observations and the fraction of legal states that select a skill. Treat observed rates under adaptive stopping as potentially biased. Keep the previous smoothed penalty and empirical successors to isolate the effect of evidence. This heuristic can understate continuation losses on a fall.
+- Compare primitive calls exactly. Measure elapsed time for collection and each model separately. A change in elapsed time cannot break a statistical tie. Reconstruct policies from the stored histograms with an independent implementation in addition to verifying scores. A negative result applies to this allocation rule and its inputs.

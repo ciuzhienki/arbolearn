@@ -1,0 +1,36 @@
+# Memory for Changing Transition Models
+
+## Development Screen
+
+Does predictive evidence help the empirical Huber learner E retain useful repeats while forgetting obsolete observations? Use a small development screen before allocating independent blind panels. Only new training seeds and the original 30 training starts enter this screen. It cannot establish transfer to other starts or new tasks, a safety guarantee, or statistical superiority.
+
+Reuse Dispatch and Reserve from [the earlier study](../retarget/protocol.md). Each training update observes a fresh outcome for every visible action at each of 30 states. Compare all three actions with the same two-action mask construction as before. Draw the mask once per fit. All three actions stay available for bootstrapping and deployment. Evaluate at 336 and 672 updates on a shared trajectory. The longer fit includes the earlier updates.
+
+Pair a stationary environment with a single change from probability p to 0.6p + 0.2 at update J inclusive. The jump is 0.4(0.5 − p), with the largest absolute changes where the original probability is most extreme. The conditional rewards stay fixed. The terminal reward distribution changes along with the earlier states. Draw J uniformly from 169 through 300 inclusive, independently of transitions, initialization, and the mask. This leaves 37--168 or 373--504 new observations per visible action by the two evaluations. The same J defines diagnostic time points on the stationary trajectory. Keep the innovations and initialization paired across conditions, coverage, memory rules, and readouts. The learner receives no change indicator.
+
+## Repeated Observations
+
+Use the same Double Q network, Adam, unit Huber loss, and target copy after every 28 updates as E. For each observed action keep discounted reward sums and counts by successor, with one decay per update. A half-life h in updates has decay 2^(−1/h). Use h = 4, 8, 16, 32, 64, 128, 256, or infinity, where infinity gives E. Include the current observation before dividing by the discounted count. Revalue every counted successor under the current online greedy action and cached target value at discount 0.95. Terminal continuation is zero. Treat these labels as constants in the gradient.
+
+Mix labels across the eight histories either uniformly (M) or using evidence (A). Initially give each history weight 1/8. At update t starting from 1, use weights based only on updates through t − 1 for every label. Compute each history's log predictive likelihood over the 20 states with successors and visible actions using counts **before** this update. Each state and action with a successor has exactly two possible successors. For observed successor y use probability (count[y] + 0.5)/(mass + 1). After scoring the entire batch, add log likelihoods to log weights and normalize by subtracting the maximum before taking the exponential. For the next update mix the normalized weights with uniform mass 1/(t + 1). Write these mixed weights back for both the next labels and the next log weight update. This small shared mass allows a previously unlikely short memory to recover. A single set of weights applies to all states, including terminal rows. The evidence uses no terminal labels, TD residuals, target timing, or hidden environment probabilities. Copies still affect the revalued labels. A synchronized change across states favors this form of pooling. It cannot distinguish the benefit of evidence from the advantage of synchronized observations in this setting. The result need not apply to asynchronous changes or shifts confined to terminal rewards. Only 40 instead of 60 visible outcomes inform the update at reduced coverage.
+
+## Independent Development Choices
+
+Commit two fresh 128-bit roots in `seeds.tsv` and its SHA-256 digest before collecting data. For each panel, task, and zero-based index 0 through 31, take the first eight bytes of SHA-256 over ASCII `memory/root/panel/task/index/role` as a little-endian integer. Use roles `replay`, `initial`, `mask`, and `switch`. Derive J as 169 + floor(132 U) from the first indexed draw of the last stream.
+
+For each fit compare the final model and seven fixed parameter averages of nine snapshots at T/3 + jT/12 for j from 0 through 8. The averages are uniform, EMA at 0.25 or 0.5, and equal weight on the final 2, 3, 5, or 7 snapshots. Deploy a single model and break exact f32 score ties toward the lowest action index. Score by exact expected discounted return under the endpoint law, with equal weight on all 30 starts. The oracle is available for development scoring and screen evaluation only.
+
+Select separately for each task, coverage, and budget using development means over 32 seeds and both environments equally. Tune the readout separately for the cumulative history (C), M, and A. Tune both memory and readout for the best fixed control (F), using all 64 combinations including C. For context report a control tuned separately per environment (K), which needs extra knowledge at deployment. Prefer the shorter half-life then earlier readout in the order above, final first, within 1e−10 of the best return. Freeze the panel choices before evaluating the 32 fresh screening seeds. With 32 development seeds per task, selecting among 64 candidates can add noise compared with choosing among eight. Use all fits on the screen for symmetric replay checks. Do not use screen returns to tune.
+
+## Screening Rule
+
+Average paired return differences first over seeds and environments, then equally over the eight task, coverage, and budget cells. Advance to a separately registered study only if all these conditions hold.
+
+- A − F exceeds 0.0005 overall and in at least four cells.
+- Mean A − F is positive within each task.
+- Overall A − M is positive.
+- Stationary A − C exceeds −0.001 overall.
+
+These thresholds reflect a small absolute return benefit and a ceiling on average stationary losses. They are resource allocation criteria. The screen has no hypothesis tests, multiplicity decisions, or confidence guarantees. Report paired variation, declines beyond 1e−10, losses of at least 0.025 allowing 1e−10 for rounding, and the worst difference. Report separately by environment, coverage, and window. Show the paired standard deviation within each cell and environment. For an overall descriptive standard error, first average within each seed across the correlated conditions, then combine independent task strata. Meeting a threshold in several correlated cells does not count as independent replications. Record the total weight on half-lives up to 32 immediately before J, after 28 changed observations, and at each evaluation. Compare with the same times under stable conditions. These are descriptive diagnostics without additional gates.
+
+Charge actual training, readout, and inference work, distinguishing shared work from single-model cost. A and M maintain eight sets of counts instead of one, and A also accumulates the log likelihoods. The gate uses equal observations and model calls without a compute adjustment. Time the Rust stages excluding serialization on at most two local workers. Include full workflow times separately. Abort on invalid arithmetic, incomplete records, or replay disagreement. A failed gate ends this study without any blind collection.

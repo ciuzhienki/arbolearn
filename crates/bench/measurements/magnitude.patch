@@ -1,0 +1,215 @@
+diff --git a/crates/device/src/kernel/expectation.rs b/crates/device/src/kernel/expectation.rs
+index 891d84116502c33451c484d7612b9cb404ecf96b..0f012e5b376964cf5b1a98a36caafc6b04356c98 100644
+--- a/crates/device/src/kernel/expectation.rs
++++ b/crates/device/src/kernel/expectation.rs
+@@ -152,6 +152,7 @@ pub(super) fn expected(
+             value = first;
+         } else if !finite
+             || rank::tiny(value.abs())
++            || rank::extreme(magnitude)
+             || value.abs() <= magnitude * ((d.a as f64 + 8.) * f64::EPSILON)
+         {
+             value = exact(d, tree, data, node, p, mass, counted);
+@@ -183,3 +184,20 @@ pub(super) fn expected(
+     }
+     value
+ }
++
++#[test]
++fn extreme_weighted_payoffs_retain_the_last_bit_in_a_report() {
++    let d = columns(1, 2, 1, true);
++    let mut data = [0.; 11];
++    let start = weights_start(d, 0);
++    for counted in [false, true] {
++        let mass = if counted { 4. } else { 1. };
++        data[start] = (0.75 * mass) as Real;
++        data[start + 1] = (0.25 * mass) as Real;
++        for a in [Real::MAX, -Real::MAX] {
++            data[payoff(d, edge(d, &[], 0, 0), 0)] = a;
++            data[payoff(d, edge(d, &[], 0, 1), 0)] = -a;
++            assert_eq!(expected(d, &[], &data, 0, 0, mass, counted), a as f64 / 2.);
++        }
++    }
++}
+diff --git a/crates/device/src/kernel/rank.rs b/crates/device/src/kernel/rank.rs
+index 2bc7876b0ea9a04cb7fd91a9810e895f1fdca9e7..41ae4085b810ca7b2c683e269d56da1e54580549 100644
+--- a/crates/device/src/kernel/rank.rs
++++ b/crates/device/src/kernel/rank.rs
+@@ -68,6 +68,13 @@ pub(crate) fn boltzmann_scaled(x: f64, best: f64, temperature: f64, inverse: f64
+ 
+ pub(crate) use super::steps::tiny;
+ 
++// Match the high end of the scalar policy reduction. A fast path
++// can also pass a conservative bound on the absolute sum.
++#[cfg_attr(feature = "cuda", cube)]
++pub(crate) fn extreme(magnitude: f64) -> bool {
++    magnitude > 1.0e288
++}
++
+ // A positive temperature with no fraction bits is a power of two.
+ // Multiplication by its exact normal reciprocal rounds like division.
+ // Keep division when either operand could be flushed to zero.
+diff --git a/crates/device/src/returns/decisions/joint/critic.rs b/crates/device/src/returns/decisions/joint/critic.rs
+index 483482fa26a5085b7feea72a116dcc7278833077..85244b60fe17acf8c00b95f77fc93b9c67dc074f 100644
+--- a/crates/device/src/returns/decisions/joint/critic.rs
++++ b/crates/device/src/returns/decisions/joint/critic.rs
+@@ -292,6 +292,7 @@ fn short_value<const N: usize>(p: &[f64; N], q: &[f64; N], mask: &[bool; N]) ->
+     // ill-conditioned sums and tiny or overflowing products.
+     (sum.abs() > magnitude * ((N as f64 + 8.) * f64::EPSILON)
+         && sum.abs() >= f64::MIN_POSITIVE * 4294967296.
++        && !crate::kernel::rank::extreme(magnitude)
+         && sum.is_finite())
+     .then_some(sum)
+ }
+@@ -337,6 +338,10 @@ mod tests {
+                         p[..3].fill((1. + 1e-12) / 3.);
+                         q[..3].copy_from_slice(&[0.1, -7., 1.7]);
+                     }
++                    5 if i % 12 == 5 => {
++                        p[..2].copy_from_slice(&[0.75, 0.25]);
++                        q[..2].copy_from_slice(&[f64::MAX, -f64::MAX]);
++                    }
+                     _ => {
+                         p[..2].fill(0.5);
+                         q[..2].copy_from_slice(&[-0., 0.]);
+diff --git a/crates/device/src/targets/counts.rs b/crates/device/src/targets/counts.rs
+index 9391c921d48a5b4cb3d2c1f01ce1141789d4711b..bea987346565ad0278403a84a629f2ef8d51234c 100644
+--- a/crates/device/src/targets/counts.rs
++++ b/crates/device/src/targets/counts.rs
+@@ -170,7 +170,8 @@ impl<Q, N, M> VisitRow<'_, Q, N, M> {
+                 norm += term.abs();
+             }
+         }
+-        if count == 0. || !value.is_finite() {
++        // The numerator bounds the absolute mean since counts are integers.
++        if count == 0. || !value.is_finite() || crate::kernel::rank::extreme(norm) {
+             return None;
+         }
+         let cancelled = value.abs() <= norm * ((q.len() as f64 + 32.) * f64::EPSILON);
+diff --git a/crates/device/src/targets/short.rs b/crates/device/src/targets/short.rs
+index b0eb9cb6e654487820fa3b2537e3b6a30a055e67..f3bea5ecdaf1484c50e6d6c49f8d71f83fb5023e 100644
+--- a/crates/device/src/targets/short.rs
++++ b/crates/device/src/targets/short.rs
+@@ -296,9 +296,11 @@ fn finish<const N: usize>(value: f64, (min, max): (f64, f64)) -> Option<f64> {
+     if min == max {
+         return Some(max);
+     }
++    let peak = min.abs().max(max.abs());
+     if !value.is_finite()
+         || crate::kernel::rank::tiny(value.abs())
+-        || value.abs() <= min.abs().max(max.abs()) * ((N + 16) as f64 * f64::EPSILON)
++        || crate::kernel::rank::extreme(peak)
++        || value.abs() <= peak * ((N + 16) as f64 * f64::EPSILON)
+     {
+         return None;
+     }
+diff --git a/crates/device/src/targets/softmax.rs b/crates/device/src/targets/softmax.rs
+index 75fc240e3c32afbfdb5824af7672d1cb629d6bca..711c5d3e149ec24e3c36f78407e8270f20127e59 100644
+--- a/crates/device/src/targets/softmax.rs
++++ b/crates/device/src/targets/softmax.rs
+@@ -162,6 +162,7 @@ pub(super) fn wide(
+     // Retry with the common rule, including its exact product reduction.
+     if value.abs() <= norm * ((q.len() as f64 + 32.) * f64::EPSILON)
+         || crate::kernel::rank::tiny(value.abs())
++        || crate::kernel::rank::extreme(norm)
+     {
+         return None;
+     }
+diff --git a/crates/device/src/targets/tests.rs b/crates/device/src/targets/tests.rs
+index 658598780fe974b8fb50264f3fca1541a1d666f3..5ae1704560f6d6562a73b7a8513d15f06c994dd9 100644
+--- a/crates/device/src/targets/tests.rs
++++ b/crates/device/src/targets/tests.rs
+@@ -190,6 +190,35 @@ fn masked_padding_cannot_change_the_reduction_order() {
+     }
+ }
+ 
++#[test]
++fn extreme_weighted_payoffs_round_once_in_both_row_layouts() {
++    for width in [8, 32, 127, 512] {
++        let scores = vec![0.; width];
++        let mut live = vec![false; width];
++        live[..4].fill(true);
++        let mut counts = vec![0; width];
++        counts[0] = 3;
++        counts[3] = 1;
++        for a in [f64::MAX / 8., -f64::MAX / 8.] {
++            let mut critic = vec![f64::NAN; width];
++            critic[..4].copy_from_slice(&[a, a, a, -a]);
++            for rule in [Rule::Visits, Rule::EpsilonGreedy(1.), Rule::Boltzmann(0.5)] {
++                let view = RootReadout {
++                    rule,
++                    actions: width,
++                    scores: &scores,
++                    critic: Some(&critic),
++                    eligible: Some(&live),
++                    visits: Some(&counts),
++                    workers: 1,
++                };
++                assert_eq!(view.values().unwrap(), [a / 2.], "{width} {rule:?}");
++                assert_eq!(view.targets().unwrap().value, [a / 2.], "{width} {rule:?}");
++            }
++        }
++    }
++}
++
+ #[test]
+ fn short_exploration_matches_the_ordered_policy_for_masks_ties_and_near_cancellation() {
+     let tiny = f64::from_bits(1);
+diff --git a/src/root/_mean.rs b/src/root/_mean.rs
+index 93b4ac53f08199323dc60049bdb3452c833f4b8d..2374b27b8b434dcd0019b17aa4fb348ff38335b4 100644
+--- a/src/root/_mean.rs
++++ b/src/root/_mean.rs
+@@ -225,8 +225,12 @@ pub(crate) fn with_prediction<U: Utility>(prediction: U, expected: U, visits: u6
+ 
+ #[inline]
+ pub(super) fn needs_exact(sum: f64, magnitude: f64, width: usize) -> bool {
++    // Near the top of the exponent range, round the weighted sum
++    // once. The final value can be much smaller than its terms.
++    // Use the absolute sum already available from the ordered pass.
+     sum.abs() <= magnitude * ((width as f64 + 8.) * f64::EPSILON)
+         || sum.abs() < f64::MIN_POSITIVE * 4294967296.
++        || magnitude > 1e288
+         || !sum.is_finite()
+ }
+ 
+diff --git a/src/root/_mean/tests.rs b/src/root/_mean/tests.rs
+index 634dd4e5451a934753afc3c423390298b19fa3bc..e8476ad3e17e6a6842cc490dae44287295793b99 100644
+--- a/src/root/_mean/tests.rs
++++ b/src/root/_mean/tests.rs
+@@ -99,6 +99,36 @@ fn epsilon_readers_agree_even_when_the_uniform_part_cancels() {
+     }
+ }
+ 
++#[test]
++fn extreme_policy_means_round_once_even_with_a_large_residual() {
++    // The exact result is representable. Rounding 3 * MAX / 4
++    // before the subtraction loses one bit of the final half.
++    for a in [f64::MAX, -f64::MAX] {
++        let row = [a, -a];
++        let half = a / 2.;
++        assert_eq!(evaluate_policy(&[0.75, 0.25], &row), Ok(half));
++        assert_eq!(
++            Rule::Visits.expected_masked(&row, None, Some(&[1, 3]), None),
++            Ok(-half)
++        );
++        let masked = [a, f64::NAN, -a];
++        let live = [true, false, true];
++        assert_eq!(
++            Rule::EpsilonGreedy(0.5).expected_masked(&masked, None, None, Some(&live)),
++            Ok(half.abs())
++        );
++    }
++
++    // A large absolute sum can leave a result below the upper guard.
++    // In units of 2^948 the exact residual is 3/4 + 3 * 64.
++    let unit = 2f64.powi(1000);
++    let row = [unit.next_up(), -3. * unit * (1. - 2f64.powi(-44))];
++    assert_eq!(
++        evaluate_policy(&[0.75, 0.25], &row),
++        Ok(771. * 2f64.powi(946))
++    );
++}
++
+ #[test]
+ fn visit_counts_survive_cancellation_across_row_formats() {
+     let mut p = [0.; 4];

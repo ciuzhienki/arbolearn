@@ -1,0 +1,223 @@
+diff --git a/crates/device/src/cuda/returns/tests/tiles.rs b/crates/device/src/cuda/returns/tests/tiles.rs
+index 1e2e42b..5778488 100644
+--- a/crates/device/src/cuda/returns/tests/tiles.rs
++++ b/crates/device/src/cuda/returns/tests/tiles.rs
+@@ -241,3 +241,81 @@ fn shared_intercepts_preserve_exact_cancellation_at_every_group_offset() -> Resu
+     assert_eq!(grouped.as_slice(), ordinary.as_slice());
+     Ok(())
+ }
++
++// A correction crosses a tile whose prediction matched. At the cut
++// the input to the preceding tile matches again. Leave a canary in
++// that tile to detect even a numerically harmless whole-lane replay.
++#[test]
++fn repair_stops_at_the_first_unchanged_continuation() -> Result<(), Error> {
++    let mut rewards = [0.; 10];
++    rewards[8] = 1.;
++    let mut discounts = [1.; 10];
++    discounts[2] = 0.;
++    let mut gpu = TraceBatch::from_edge_columns(1, &rewards, &discounts, |x| *x)?.into_cuda(0);
++    let client = &gpu.client;
++    for precise in [true, false] {
++        let mut heads = vec![0., 0., 0., 0., 1.];
++        if precise {
++            heads.resize(10, 0.);
++        }
++        let guesses = Buffer::owned(client, heads);
++        gpu.targets = Buffer::owned(client, vec![0., 42., 0., 0., 0., 0., f64::NAN, 1., 1., 0.]);
++        kernels::repair::launch(
++            client,
++            CubeCount::Static(1, 1, 1),
++            CubeDim::new(client, 64),
++            1,
++            2,
++            1.,
++            1.,
++            gpu.inputs.arg(),
++            guesses.arg(),
++            gpu.targets.arg(),
++            f64::MAX,
++            gpu.planes,
++            precise,
++            8,
++        );
++        assert_eq!(
++            gpu.download()?.as_slice(),
++            &[0., 42., 0., 1., 1., 1., 1., 1., 1., 0.]
++        );
++    }
++    Ok(())
++}
++
++#[test]
++fn a_wrong_continuation_can_overflow_inside_a_tile_with_a_correct_head() -> Result<(), Error> {
++    let mut rewards = [0.; 12];
++    rewards[4..6].fill(f64::MAX);
++    rewards[9] = -f64::MAX;
++    let mut discounts = [1.; 12];
++    discounts[3] = 0.;
++    let mut gpu = TraceBatch::from_edge_columns(1, &rewards, &discounts, |x| *x)?.into_cuda(0);
++    // A zero prediction at 6 makes row 4 overflow. The cut at 3
++    // hides that error at the head. The true continuation cancels
++    // the reward at 5 and yields a finite MAX at 4.
++    let serial = gpu.sweep::<false>(1., 1., 0)?;
++    assert_eq!(serial.as_slice().get(4), Some(&f64::MAX));
++    for _ in 0..2 {
++        for _ in 0..2 {
++            let result = gpu.verify_horizon::<false, true>(1., 1., 3, 3, 8)?;
++            assert!(
++                result
++                    .as_slice()
++                    .iter()
++                    .zip(serial.as_slice())
++                    .all(|(a, b)| a.to_bits() == b.to_bits())
++            );
++        }
++        // A smaller discount leaves the overflow in the true result.
++        for result in [
++            gpu.sweep::<false>(0.5, 1., 0),
++            gpu.verify_horizon::<false, true>(0.5, 1., 3, 3, 8),
++        ] {
++            assert!(matches!(result, Err(Error::Numerical { row: 4 })));
++        }
++        assert!(gpu.predicted.is_none());
++    }
++    Ok(())
++}
+diff --git a/crates/device/src/cuda/returns.rs b/crates/device/src/cuda/returns.rs
+index e8d8025..4519cfa 100644
+--- a/crates/device/src/cuda/returns.rs
++++ b/crates/device/src/cuda/returns.rs
+@@ -76,8 +76,8 @@ pub struct CudaTraceBatch {
+     inputs: Buffer,
+     targets: Buffer,
+     guesses: Option<Buffer>,
+-    // A plan is cached only after checking all boundaries. Failed
+-    // lanes have already replaced their guesses with serial values.
++    // A plan is cached only after checking all boundaries. All
++    // consumed guesses then match the serial continuation exactly.
+     predicted: Option<(f64, f64, usize, bool)>,
+ }
+ 
+@@ -154,7 +154,7 @@ impl CudaTraceBatch {
+     }
+ 
+     /// Results use the same time-major order as [`TraceBatch::run`]. When long lanes contain frequent cuts, independent segments of a lane can run in parallel without regrouping floating-point additions.
+-    /// For long uninterrupted trajectories a separate pass can predict continuations. Any mismatch at a boundary triggers a fresh ordinary scan.
++    /// For long uninterrupted trajectories a separate pass can predict continuations. The device checks every boundary and repeats only the tiles that need correction.
+     ///
+     /// # Errors
+     ///
+@@ -380,6 +380,7 @@ impl CudaTraceBatch {
+                 f64::MAX,
+                 self.planes,
+                 PRECISE,
++                group,
+             );
+         }
+         let result = self.download()?;
+diff --git a/crates/device/src/returns/kernels.rs b/crates/device/src/returns/kernels.rs
+index 9658ac2..46d699b 100644
+--- a/crates/device/src/returns/kernels.rs
++++ b/crates/device/src/returns/kernels.rs
+@@ -390,11 +390,10 @@ pub(crate) fn verify(
+     }
+ }
+ 
+-// A separate launch orders all marker writes before these reads. A
+-// worker owns one lane and only that lane's predictions. Unaffected
+-// lanes keep their parallel result. A failed lane replaces every head
+-// with the serial boundary, including the compensation word, so the
+-// next scan at these discounts can run in parallel too.
++// One worker owns a lane after all marker writes finish. Starting
++// at the exact terminal continuation, replay marked tiles and those
++// whose right input changed. A matching head alone cannot certify
++// the interior. A cut can hide an incorrect continuation at the head.
+ #[cube(launch)]
+ #[allow(clippy::too_many_arguments)]
+ pub(crate) fn repair(
+@@ -408,6 +407,7 @@ pub(crate) fn repair(
+     limit: f64,
+     #[comptime] planes: usize,
+     #[comptime] precise: bool,
++    #[comptime] group: usize,
+ ) {
+     let row = ABSOLUTE_POS;
+     let b = lanes as usize;
+@@ -415,36 +415,49 @@ pub(crate) fn repair(
+         let n = out.len();
+         let steps = n / b;
+         let stride = width as usize;
+-        let mut failed = false;
+-        for k in 0..(steps - 1) / stride {
+-            let head = out[(k + 1) * stride * b + row];
+-            let finite = head.abs() <= limit;
+-            if !finite {
+-                failed = true;
+-                break;
++        let last = (steps - 1) / stride;
++        let mut remaining = last + 1;
++        let mut changed = false;
++        while remaining > 0 {
++            // Skip runs of verified tiles independently. Neighboring
++            // lanes can replay different positions in the same loop.
++            if !changed {
++                while remaining > 0 {
++                    let head = out[(remaining - 1) * stride * b + row];
++                    let finite = head.abs() <= limit;
++                    if !finite {
++                        break;
++                    }
++                    remaining -= 1;
++                }
+             }
+-        }
+-        if failed {
+-            let mut tile = (steps - 1) / stride;
+-            let mut g = 0.0_f64;
+-            let mut low = 0.0_f64;
+-            for offset in 0..steps {
+-                let t = steps - 1 - offset;
+-                let i = t * b + row;
+-                let next = step(input, n, i, gamma, lambda, g, low, limit, planes, precise);
+-                g = next.high;
+-                low = next.low;
+-                out[i] = g;
+-                if t == tile * stride {
+-                    let slot = tile * b + row;
+-                    // At a nonzero boundary there is always an earlier tile.
+-                    if t > 0 {
+-                        tile -= 1;
++            if remaining > 0 {
++                remaining -= 1;
++                let slot = remaining * b + row;
++                let start = remaining * stride;
++                let mut end = steps;
++                let mut high = 0.0_f64;
++                let mut low = 0.0_f64;
++                if remaining < last {
++                    end = start + stride;
++                    high = guesses[slot + b];
++                    if precise {
++                        low = guesses[guesses.len() / 2 + slot + b];
+                     }
+-                    guesses[slot] = g;
++                }
++                let state = tile::read(
++                    input, n, row, b, start, end, gamma, lambda, high, low, limit, out, true,
++                    planes, precise, group,
++                );
++                // Compare before overwriting either word. Slot zero
++                // supplies no earlier tile and is never consumed.
++                if remaining > 0 {
++                    changed = rank::key(state.high) != rank::key(guesses[slot]);
++                    guesses[slot] = state.high;
+                     if precise {
+-                        let lower = guesses.len() / 2;
+-                        guesses[lower + slot] = low;
++                        let lower = guesses.len() / 2 + slot;
++                        changed = changed || rank::key(state.low) != rank::key(guesses[lower]);
++                        guesses[lower] = state.low;
+                     }
+                 }
+             }

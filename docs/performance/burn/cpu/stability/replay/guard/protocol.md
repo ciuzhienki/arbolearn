@@ -1,0 +1,24 @@
+# Fixed replay study of guarded one-step improvement
+
+Freeze this plan before observing any new trajectories. The original 320900 series and seed 41 are excluded. For each i in 0..31 use data seed 4502100 + i, independently generated additional replay seed 6502100 + i, and initial weight seeds 4502100 + i and 5502100 + i. The seed-41 smoke test is excluded and checks only reproduction and data boundaries. Do not tune or extend based on results.
+
+Use the original Rust Double DQN trainer with its default rate, target schedule, width and batch size. For Lake, Inventory and Cliff read the same live model after 35, 128 and 512 updates. The original data stream, training inputs, weights, optimizer and update count never depend on validation data. Each replay prefix has 17 times the checkpoint length in transitions. There are 32 independent replay seeds, 192 trajectories and 576 checkpoint evaluations. Do not count different tasks, checkpoints or initializations as independent.
+
+## Policies
+
+All decisions use legal action order and deterministic first maxima. A model here is a finite empirical MDP with probabilities, rewards and discounts observed in replay. The discounts include gamma once already. A true model generates the input and scores the final frozen policies outside the decision path. Neither true transition probabilities, exact action labels nor return scores enter a decision.
+
+* Initial is the original randomly initialized policy. Direct uses the trained network. Search uses all ordinary replay. Expand every action once, backing up the maximum trained Q at its successor.
+* For each proposed change estimate the return difference between taking the proposed and original actions and then following Direct for the remaining 255 decisions. Use the benchmark's 256-step scoring horizon. Reuse the exact policy evaluator on the empirical model. Subtract the baseline value within each model before forming an interval. The baseline then has zero value in those units.
+* Apply root::guard_policy to a deterministic transfer between the two actions. A zero lower endpoint permits a switch. These are empirical disagreement intervals, without a confidence level. The chosen stationary policy can change later actions too. No guarantee in the true model is implied.
+* Single uses the full original replay estimate as both endpoints. Split uses the range of estimates from two partitions. Assign successive occurrences of each legal state-action pair alternately to each half. Both share the network and proposal. These data are not independent of the trained policy.
+* Held uses the range of the original full model estimate and an estimate on a disjoint replay prefix of equal length. The proposal still comes only from original replay. Pooled uses an unguarded one-step backup on all observations in both prefixes. These last two arms each cost twice as many transitions. Record the extra empirical policy evaluations separately.
+* No unobserved pair may enter the model. Incomplete counts fail the panel. Cliff is deterministic. Its split and held policies should equal single and its pooled policy should equal search. Retain every failure, including losses relative to initialization.
+
+## Analysis
+
+Evaluate uniform mean over live states and reset-state discounted return separately. The ordinary true evaluator uses gamma 0.95 over 256 transitions. Retain the policy maps. Compare Split with Search and Direct, and Held with Pooled and Direct. These four pairs times two outcomes form a family of eight primary tests. All other contrasts are descriptive. In particular, compare Held with Search, Pooled with Search and each gate with Single to distinguish added transitions, baseline re-evaluation and disagreement screening.
+
+For a given endpoint and comparison, each of a seed's 18 matched cases contributes +1, 0 or -1 according to the return difference with the archive's 1e-9 tie tolerance. Sum the signs within a seed to avoid adding task-specific reward scales. A positive sum is one win, a negative sum one loss. Report ties and apply the exact one-sided sign test on nonzero seed sums, p=1 if all tied. Under the null a nonzero sum is positive with probability at most one half across independent seeds. Apply Holm's correction across the eight tests at 0.05. This tests frequency of wins, not size, and cannot certify individual decisions.
+
+For task and checkpoint summaries average the two initialization contrasts within each data seed. Report mean and standard error over the 32 data seeds, counts of seed wins/losses, number of individual adverse outcomes, worst case and number of changes retained. No sign test over repeated checkpoints or individual fits. Gains in one starting distribution do not cancel losses in the other. No automatic promotion to the default algorithm.

@@ -1,0 +1,459 @@
+diff --git a/src/game.rs b/src/game.rs
+index 0eb0f7a..57152ed 100644
+--- a/src/game.rs
++++ b/src/game.rs
+@@ -27,15 +27,9 @@ pub trait Game: Clone {
+     /// Whether actions pay rewards and discount what follows them (`docs/design/estimation.md`); false, the default, keeps no reward or discount on edges, and the compiler removes their handling.
+     const REWARDS: bool = false;
+ 
+-    /// Enclose real-valued returns in the proof bounds. Edge estimates
+-    /// always use [`crate::utility::Backup::apply`] with one rounding.
+-    /// The default `false` uses that same arithmetic for bounds. With
+-    /// `true`, proof bounds round outwards after each affine backup.
+-    /// Probabilities are the stored weights at a chance node,
+-    /// normalized by their exact sum. A decision can be solved without
+-    /// a point value if its lower bound beats all alternatives. Overlap
+-    /// caused by roundoff can prevent a proof even after all visits.
+-    /// Terminal values and user-supplied solver proofs must be exact.
++    /// Enclose real-valued returns in the proof bounds. Edge estimates always use [`crate::utility::Backup::apply`] with one rounding. The default `false` uses that same arithmetic for bounds.
++    ///
++    /// With `true`, proof bounds round outwards after each affine backup. Probabilities are the stored weights at a chance node, normalized by their exact sum. A decision can be solved without a point value if its lower bound beats all alternatives. Rounding can leave overlapping intervals even after all visits. Terminal values and user-supplied solver proofs must be exact.
+     const ENCLOSE_RETURNS: bool = false;
+ 
+     /// Set this to `true` only if every legal path visits each nonempty [key](Self::key) at most once. Different paths may still reach the same key. This guarantee lets early stopping bound the number of votes each remaining simulation can add at the root. A false guarantee can change the selected move. The default allows cycles. Games without keys need no declaration.
+@@ -102,7 +96,7 @@ pub trait Game: Clone {
+         None
+     }
+ 
+-    /// The sum of the utilities of all players at every outcome, when it is the same for all and [`Utility::fixed_sum`] does not already fix it. With [`Game::utility_range`] it narrows the bounds of each player by those of the others (`docs/design/details/bounds-algebra.md`, constant sum). The default declares nothing. The search reads it from its root state.
++    /// The common total of all players' terminal utilities, unless [`Utility::fixed_sum`] fixes it. The search reads it from the root of a game without edge rewards and checks supplied proofs against it. With [`Game::utility_range`] and [`Game::ENCLOSE_RETURNS`], it can also narrow decision bounds. This requires the stored terminal coordinates to sum to the declared total in exact real arithmetic. Independently rounded expectations can lose the total. See `docs/design/details/bounds-algebra.md`. The default declares nothing.
+     fn constant_sum(&self) -> Option<f64> {
+         None
+     }
+diff --git a/src/search/_bounds.rs b/src/search/_bounds.rs
+index 90f6c12..117b605 100644
+--- a/src/search/_bounds.rs
++++ b/src/search/_bounds.rs
+@@ -4,11 +4,14 @@
+ mod _concrete_tests;
+ #[cfg(test)]
+ mod _exact_tests;
++#[cfg(test)]
++mod _sum_tests;
+ 
+ use super::_store::{Kind, NONE};
+ use super::Search;
+ use crate::game::{Player, Utility};
+ use crate::search::Environment;
++use crate::utility::Backup;
+ 
+ /// The bounds of player `p` in a box stored as two corners, worst first.
+ pub(super) fn side<U: Utility>(lo: U, hi: U, p: Player) -> (f64, f64) {
+@@ -31,19 +34,28 @@ fn narrow(boxes: &mut [(f64, f64)], before: &mut [(f64, f64)], s: f64) {
+         return;
+     }
+     before.copy_from_slice(boxes);
+-    for (i, (l, u)) in boxes.iter_mut().enumerate() {
++    'player: for (i, (l, u)) in boxes.iter_mut().enumerate() {
+         // Recomputing a point by subtraction can only lose precision, as when three equally likely outcomes each pay a different player.
+         if *l == *u {
+             continue;
+         }
+-        // The others are summed directly, not as the total less this player, which would round.
+-        let (others_low, others_high) = before
+-            .iter()
+-            .enumerate()
+-            .filter(|&(j, _)| j != i)
+-            .fold((0.0, 0.0), |(a, b), (_, &(lj, uj))| (a + lj, b + uj));
+-        *u = u.min(s - others_low);
+-        *l = l.max(s - others_high);
++        // Even a sum of two exact lower endpoints can round up. Enclose each subtraction and keep the original interval on intermediate overflow.
++        let (mut low, mut high) = (s, s);
++        for (j, &(a, b)) in before.iter().enumerate() {
++            if i != j {
++                let minus = |x| Backup {
++                    reward: -x,
++                    discount: 1.,
++                };
++                low = minus(b).enclose((low, low)).0;
++                high = minus(a).enclose((high, high)).1;
++                if !low.is_finite() || !high.is_finite() {
++                    continue 'player;
++                }
++            }
++        }
++        *u = u.min(high);
++        *l = l.max(low);
+     }
+ }
+ 
+@@ -161,7 +173,7 @@ impl<G: Environment> Search<G> {
+             boxes.iter().all(|&(l, u)| l <= u),
+             "bounds crossed: {boxes:?}"
+         );
+-        let exact = boxes.iter().all(|&(l, u)| l >= u);
++        let exact = boxes.iter().all(|&(l, u)| l == u);
+         let (lo, hi) = corners(boxes);
+         if !extra.is_empty() {
+             self.buffers.boxes = extra;
+@@ -195,22 +207,16 @@ impl<G: Environment> Search<G> {
+             return;
+         };
+         let (low, high) = (low.max(old_low), high.min(old_high));
+-        // In strict mode a two-player negation is exact. General
+-        // subtractions for narrowing may lose a low bit. Still validate
+-        // the declared sum when accepting a supplied certificate.
+-        let sum = self
+-            .store
+-            .sum
+-            .filter(|&v| !self.store.enclose || (G::Utility::PLAYERS == 2 && v == 0.));
+-        // With two players and a constant sum, the other player's box follows from the mover's.
+-        let paired = G::Utility::PLAYERS == 2 && sum.is_some();
++        let sum = self.proof_sum();
++        // Only negation recovers the other interval without rounding.
++        let paired = G::Utility::PLAYERS == 2 && sum == Some(0.);
+         let (lo, hi, exact) = self.collect_bounds(sum.filter(|_| !paired), |search, j| {
+             if j == p {
+                 return (low, high);
+             }
+             let (old_l, old_u) = search.store.interval(node, j).unwrap_or((worst, best));
+-            if let (true, Some(s)) = (paired, sum) {
+-                return ((s - high).max(old_l), (s - low).min(old_u));
++            if paired {
++                return ((-high).max(old_l), (-low).min(old_u));
+             }
+             let (mut l, mut u) = if unknown {
+                 side(range_lo, range_hi, j)
+@@ -339,12 +345,21 @@ impl<G: Environment> Search<G> {
+         })
+     }
+ 
++    /// Rounded chance coordinates can lose the total even when each terminal satisfies it exactly. Keep a declared total for checking supplied proofs.
++    fn proof_sum(&self) -> Option<f64> {
++        self.store.sum.filter(|&s| {
++            s.is_finite()
++                && (self.store.enclose
++                    || (G::Utility::PLAYERS == 2 && s == 0. && G::Utility::fixed_sum() == Some(0.)))
++        })
++    }
++
+     /// Ties may still decide other players' utilities in general-sum games.
+     fn prune_ties(&self) -> bool {
+-        G::Utility::PLAYERS == 2 && self.store.sum.is_some()
++        G::Utility::PLAYERS == 2 && self.proof_sum().is_some()
+     }
+ 
+-    /// Fills `out` with the support edges of `node` that bounds prove no better than another support edge for the player to move: an edge is pruned when its upper bound is at most the best lower bound among the others, with two players and a constant sum, and below it otherwise. Of the edges that attain the best lower bound, the one with the best upper bound stays, then the shorter proof, then the lower edge, so two equal edges never prune each other. Edges without a child carry the declared range.
++    /// Fills `out` with the support edges of `node` that bounds prove no better than another support edge for the player to move: an edge is pruned when its upper bound is at most the best lower bound among the others, with two players and a preserved constant sum, and below it otherwise. Of the edges that attain the best lower bound, the one with the best upper bound stays, then the shorter proof, then the lower edge, so two equal edges never prune each other. Edges without a child carry the declared range.
+     pub(super) fn prune_into(&self, node: u32, at_root: bool, out: &mut Pruning) {
+         out.pruned.clear();
+         out.frozen.clear();
+@@ -442,10 +457,7 @@ impl<G: Environment> Search<G> {
+         {
+             return true;
+         }
+-        // Bounds can settle which action to play before its return is
+-        // known. A finite teacher can refine that return, just as when
+-        // the mask leaves only one move at the start of search. With a
+-        // mask, the chosen edge can be exact while the full root is open.
++        // A teacher may refine the payoff even after the decision is certain. With a mask, the chosen edge can be exact while the full root is open.
+         let refine = self.refine_move();
+         self.leader(self.root, true).is_some_and(|leader| {
+             if leader.edge != NONE {
+diff --git a/src/search/_bounds/_sum_tests.rs b/src/search/_bounds/_sum_tests.rs
+new file mode 100644
+index 0000000..34a9179
+--- /dev/null
++++ b/src/search/_bounds/_sum_tests.rs
+@@ -0,0 +1,291 @@
++//! Exact terminal totals can disappear on the way to a decision.
++
++use crate::driver::Uniform;
++use crate::game::{Game, GeneralSum, Utility};
++use crate::search::{Config, Noise, Search, Spec, Status, StopReason};
++
++const E: f64 = 1. / ((1_u64 << 54) as f64);
++
++fn check<G: Game<Action = u8>>(root: G, estimate: G::Utility, action: u8, payoffs: &[f64]) {
++    let mut search = Search::new(root, Config::default());
++    search
++        .begin(Spec {
++            noise: Noise::Zero,
++            ..Spec::halving(64)
++        })
++        .unwrap();
++    let mut requests = Vec::new();
++    for _ in 0..70 {
++        let report = search.step(1, &mut requests);
++        if matches!(report.status, Status::Finished(_)) {
++            break;
++        }
++        for r in requests.drain(..) {
++            let mut row = Uniform::predict(&r.state);
++            row.value = estimate;
++            search.resolve(r.token, row.as_evaluation()).unwrap();
++        }
++    }
++    let answer = search.outcome();
++    assert_eq!(answer.stop_reason(), Some(StopReason::Solved));
++    assert_eq!(answer.played_action(), Some(action));
++    assert_eq!(payoffs.len(), usize::from(G::Utility::PLAYERS));
++    for (player, &payoff) in (0..G::Utility::PLAYERS).zip(payoffs) {
++        let (low, high) = answer.bounds_for(player).unwrap();
++        assert!(
++            low <= payoff && payoff <= high,
++            "player {player}: {low} <= {payoff} <= {high}"
++        );
++    }
++}
++
++#[derive(Clone)]
++struct Split<const STRICT: bool, const SUM: bool>(u8);
++
++impl<const STRICT: bool, const SUM: bool> Game for Split<STRICT, SUM> {
++    type Action = u8;
++    type Utility = GeneralSum<3>;
++    const ENCLOSE_RETURNS: bool = STRICT;
++
++    fn to_move(&self) -> u8 {
++        self.0.min(2)
++    }
++    fn legal_actions(&self, out: &mut Vec<u8>) {
++        if self.0 < 3 {
++            out.extend([0, 1]);
++        }
++    }
++    fn play(&mut self, a: u8) {
++        self.0 = [[3, 1], [4, 2], [5, 6]][usize::from(self.0)][usize::from(a)];
++    }
++    fn outcome(&self) -> Option<Self::Utility> {
++        match self.0 {
++            3 => Some(GeneralSum([0.5, 0., 0.5])),
++            4 => Some(GeneralSum([0.625, 0.125 + E / 2., 0.25 - E / 2.])),
++            5 => Some(GeneralSum([0.375 - E, 0.125 + E, 0.5])),
++            6 => Some(GeneralSum([0.375 - E, 0.25 + E, 0.375])),
++            _ => None,
++        }
++    }
++    fn constant_sum(&self) -> Option<f64> {
++        SUM.then_some(1.)
++    }
++    fn utility_range(&self) -> Option<(Self::Utility, Self::Utility)> {
++        Some((
++            GeneralSum([0.375 - E, 0., 0.25 - E / 2.]),
++            GeneralSum([0.625, 0.25 + E, 0.5]),
++        ))
++    }
++}
++
++#[test]
++fn adding_two_lower_bounds_cannot_eliminate_a_strictly_better_reply() {
++    // Player two prefers leaf 5 to 6. Player one prefers 5 to 4 by E/2.
++    // Player zero should therefore take leaf 3, gaining 1/8 + E.
++    // Rounding (3/8 - E) + 1/2 to 7/8 falsely caps player one at 1/8.
++    let value = GeneralSum([0.5, 0., 0.5]);
++    check(Split::<false, false>(0), value, 0, &value.0);
++    check(Split::<true, false>(0), value, 0, &value.0);
++    check(Split::<true, true>(0), value, 0, &value.0);
++    check(Split::<false, true>(0), value, 0, &value.0);
++}
++
++#[derive(Clone)]
++struct Draw<const STRICT: bool, const SUM: bool>(u8);
++
++impl<const STRICT: bool, const SUM: bool> Game for Draw<STRICT, SUM> {
++    type Action = u8;
++    type Utility = GeneralSum<2>;
++    const ENCLOSE_RETURNS: bool = STRICT;
++
++    fn to_move(&self) -> u8 {
++        u8::from(self.0 == 1)
++    }
++    fn legal_actions(&self, out: &mut Vec<u8>) {
++        if self.0 < 3 {
++            out.extend(0..[2, 1, 3][usize::from(self.0)]);
++        }
++    }
++    fn play(&mut self, a: u8) {
++        assert!(self.0 < 3);
++        self.0 = match self.0 {
++            0 => [3, 1][usize::from(a)],
++            1 => 2,
++            _ => 4 + a,
++        };
++    }
++    fn chance_outcomes(&self, out: &mut Vec<(u8, f64)>) -> bool {
++        if self.0 != 2 {
++            return false;
++        }
++        out.extend([(0, 0.5), (1, 0.375 - E), (2, 0.125 + E)]);
++        true
++    }
++    fn outcome(&self) -> Option<Self::Utility> {
++        match self.0 {
++            3 => Some(GeneralSum([0.125, 0.875])),
++            4 | 5 => Some(GeneralSum([0., 1.])),
++            6 => Some(GeneralSum([1., 0.])),
++            _ => None,
++        }
++    }
++    fn constant_sum(&self) -> Option<f64> {
++        SUM.then_some(1.)
++    }
++    fn utility_range(&self) -> Option<(Self::Utility, Self::Utility)> {
++        Some((GeneralSum([0., 0.]), GeneralSum([1., 1.])))
++    }
++}
++
++#[test]
++fn an_exact_subtraction_cannot_restore_a_rounded_chance_coordinate() {
++    // The chance of leaf 6 is exactly 1/8 + E. Its complement rounds to 7/8.
++    // A forced move by player one must preserve the original player zero bound.
++    let value = GeneralSum([0.125, 0.875]);
++    let payoffs = &[0.125 + E, 0.875];
++    check(Draw::<false, false>(0), value, 1, payoffs);
++    check(Draw::<true, false>(0), value, 1, payoffs);
++    check(Draw::<true, true>(0), value, 1, payoffs);
++    check(Draw::<false, true>(0), value, 1, payoffs);
++}
++
++#[test]
++fn projection_preserves_dyadic_endpoints_in_both_directions() {
++    // The only way to maintain the total on this face is to keep 1/8 + E for player zero. Adding the two lower limits loses E.
++    for sign in [-1., 1.] {
++        let ordered = |a: f64, b: f64| if sign < 0. { (-b, -a) } else { (a, b) };
++        let mut bounds = [
++            ordered(0.125 + E, 0.25 + E),
++            ordered(0.5, 0.5),
++            ordered(0.375 - E, 0.375 - E),
++        ];
++        super::narrow(&mut bounds, &mut [(0., 0.); 3], sign);
++        let (lo, hi) = bounds[0];
++        assert!(lo <= sign * (0.125 + E) && hi >= sign * (0.125 + E));
++        assert!(hi - lo <= f64::EPSILON);
++    }
++}
++
++#[test]
++fn projection_can_lose_precision_on_cancellation_without_losing_a_feasible_return() {
++    for sign in [-1., 1.] {
++        let x = sign * f64::MAX;
++        let mut bounds = [(-1., 1.), (x, x), (x, x), (-x, -x), (-x, -x)];
++        super::narrow(&mut bounds, &mut [(0., 0.); 5], sign);
++        assert_eq!(bounds[0], (-1., 1.));
++    }
++}
++
++#[test]
++fn a_declared_total_checks_proofs_even_when_it_cannot_remove_ties() {
++    let rounded = Search::new(Draw::<false, true>(0), Config::default());
++    assert_eq!(rounded.store.sum, Some(1.));
++    assert!(!rounded.prune_ties());
++    let enclosed = Search::new(Draw::<true, true>(0), Config::default());
++    assert!(enclosed.prune_ties());
++}
++
++#[test]
++fn the_projection_contains_every_explicit_witness_even_with_cancellation() {
++    // Each positive power appears with its opposite, plus a representable total.
++    let powers = [
++        f64::from_bits(1),
++        f64::MIN_POSITIVE,
++        E,
++        0.125,
++        1.,
++        E.recip(),
++        f64::MAX / 2.,
++    ];
++    for x in powers {
++        for y in powers {
++            for total in [x, -x, y, -y, 0.] {
++                let mut payoffs = [total, x, y, -x, -y];
++                for _ in 0..payoffs.len() {
++                    payoffs.rotate_left(1);
++                    let mut ranges = payoffs.map(|p| (p.next_down(), p.next_up()));
++                    super::narrow(&mut ranges, &mut [(0., 0.); 5], total);
++                    for (p, (lo, hi)) in payoffs.into_iter().zip(ranges) {
++                        assert!(lo <= p && p <= hi);
++                    }
++                }
++            }
++        }
++    }
++}
++
++#[derive(Clone, Copy, Debug, PartialEq)]
++struct Shares(GeneralSum<3>);
++
++impl Utility for Shares {
++    const PLAYERS: u8 = 3;
++    fn fixed_sum() -> Option<f64> {
++        Some(1.)
++    }
++    fn zero() -> Self {
++        Self(GeneralSum::zero())
++    }
++    fn of(&self, p: u8) -> f64 {
++        self.0.of(p)
++    }
++    fn from_coordinates(f: impl Fn(u8) -> f64) -> Self {
++        Self(GeneralSum::from_coordinates(f))
++    }
++    fn plus_scaled(self, other: Self, weight: f64) -> Self {
++        Self(self.0.plus_scaled(other.0, weight))
++    }
++    fn scaled(self, weight: f64) -> Self {
++        Self(self.0.scaled(weight))
++    }
++}
++
++#[derive(Clone)]
++struct ShareDraw(Option<u8>);
++
++impl Game for ShareDraw {
++    type Action = u8;
++    type Utility = Shares;
++    fn to_move(&self) -> u8 {
++        0
++    }
++    fn legal_actions(&self, out: &mut Vec<u8>) {
++        if self.0.is_none() {
++            out.extend([0, 1, 2]);
++        }
++    }
++    fn chance_outcomes(&self, out: &mut Vec<(u8, f64)>) -> bool {
++        if self.0.is_some() {
++            return false;
++        }
++        out.extend([(0, 1.), (1, 1.), (2, 1.)]);
++        true
++    }
++    fn play(&mut self, a: u8) {
++        self.0 = Some(a);
++    }
++    fn outcome(&self) -> Option<Shares> {
++        self.0
++            .map(|a| Shares::from_coordinates(|p| f64::from(u8::from(p == a))))
++    }
++    fn utility_range(&self) -> Option<(Shares, Shares)> {
++        Some((Shares::zero(), Shares(GeneralSum([1.; 3]))))
++    }
++}
++
++#[test]
++fn a_three_way_split_can_lose_the_fixed_total_of_a_custom_type() {
++    let mut draw = Search::new(ShareDraw(None), Config::default());
++    assert_eq!(draw.store.sum, Some(1.));
++    assert_eq!(draw.proof_sum(), None);
++    assert!(!draw.prune_ties());
++    draw.begin(Spec::halving(16)).unwrap();
++    crate::driver::single(&mut draw, &mut Uniform, 1, || false).unwrap();
++    let third = Shares::from_coordinates(|_| 1. / 3.);
++    for p in 0..3 {
++        assert_eq!(
++            draw.outcome().bounds_for(p),
++            Some((third.of(p), third.of(p)))
++        );
++    }
++    assert!(1. - third.of(0) - third.of(1) > third.of(2));
++}

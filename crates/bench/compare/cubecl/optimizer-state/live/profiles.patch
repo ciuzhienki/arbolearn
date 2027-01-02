@@ -1,0 +1,68 @@
+--- a/bench/compare/training/control_profile.py
++++ b/bench/compare/training/control_profile.py
+@@ -55,7 +55,6 @@
+     kernel_events,
+     summarize_trace,
+ )
+-from control_profiling import nsys_command
+
+ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "device" / "bench"))
+
+@@ -278,9 +277,24 @@
+         return compilations(args, execution, spec, program, problem)
+     if args.memory or args.heap or args.cpu_samples:
+         return counters(args, execution, spec, program, problem)
+-    command = nsys_command(
+-        args.output, program, whole_graph=args.whole_graph, startup=args.startup
+-    )
++    command = [
++        "nsys",
++        "profile",
++        "--sample=none",
++        "--cpuctxsw=none",
++        "--trace=cuda,nvtx",
++        "--cuda-graph-trace=graph" if args.whole_graph else "--cuda-graph-trace=node",
++        "--cuda-memory-usage=true",
++        *(
++            []
++            if args.startup
++            else ["--capture-range=cudaProfilerApi", "--capture-range-end=stop"]
++        ),
++        "--export=sqlite",
++        "-o",
++        args.output,
++        *program,
++    ]
+     with (
+         Path(str(args.output) + ".log").open("x", encoding="utf-8") as log,
+         clock_samples(args.sample_clocks) as samples,
+--- a/bench/compare/training/control_profiling.py
++++ b/bench/compare/training/control_profiling.py
+@@ -97,27 +97,6 @@
+     return sorted(rows, key=lambda row: -row["cpu_ms"])
+
+
+-def nsys_command(output, program, *, whole_graph=False, startup=False):
+-    return [
+-        "nsys",
+-        "profile",
+-        "--sample=none",
+-        "--cpuctxsw=none",
+-        "--trace=cuda,nvtx",
+-        "--cuda-graph-trace=graph" if whole_graph else "--cuda-graph-trace=node",
+-        "--cuda-memory-usage=true",
+-        *(
+-            []
+-            if startup
+-            else ["--capture-range=cudaProfilerApi", "--capture-range-end=stop"]
+-        ),
+-        "--export=sqlite",
+-        "-o",
+-        output,
+-        *program,
+-    ]
+-
+-
+ def profiler():
+     # Nsight Systems starts only after the unmeasured warmup requests.
+     cuda = ctypes.CDLL("libcuda.so.1")

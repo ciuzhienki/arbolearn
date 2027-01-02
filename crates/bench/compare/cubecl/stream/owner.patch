@@ -1,0 +1,322 @@
+--- a/server/src/stream/event.rs
++++ b/server/src/stream/event.rs
+@@ -37,6 +37,19 @@
+     fn create_stream(&self) -> Result<Self::Stream, ServerError>;
+     /// Returns the cursor of the given handle on the given stream.
+     fn handle_cursor(stream: &Self::Stream, handle: &BufferBinding) -> u64;
++    /// Opt in only when `handle_cursor` covers every owner write, including
++    /// writes made after the allocation was bound. The default treats any
++    /// command on the owner as a potential writer.
++    const TRACKS_SLICE_WRITES: bool = false;
++    /// Settle the successful write and record its cursor on tracking backends.
++    fn commit_write(
++        stream: &mut Self::Stream,
++        binding: &BufferBinding,
++        _cursor: u64,
++        failures: &mut ErrorGraph,
++    ) {
++        stream.written(binding, failures);
++    }
+     /// Flushes the given stream, ensuring all pending operations are submitted, and returns an event
+     /// that can be used for synchronization.
+     ///
+@@ -138,7 +151,7 @@
+     }
+
+     fn written(&mut self, binding: &BufferBinding, failures: &mut ErrorGraph) {
+-        self.stream.written(binding, failures)
++        B::commit_write(&mut self.stream, binding, self.cursor, failures);
+     }
+ }
+
+@@ -379,6 +392,11 @@
+             // SAFETY: `stream_index` keeps the index within the regular streams.
+             let stream = unsafe { self.streams.get_or_create_index(index) }?;
+             let cursor_handle = B::handle_cursor(&stream.stream, handle);
++            let cursor_handle = if B::TRACKS_SLICE_WRITES {
++                cursor_handle
++            } else {
++                cursor_handle.max(stream.cursor)
++            };
+
+             self.shared_bindings_pool.push((
+                 handle.memory.descriptor().id,
+@@ -524,8 +542,17 @@
+
+ #[cfg(test)]
+ mod tests {
+-    use crate::server::Handle;
++    use crate::{
++        id::KernelId,
++        memory_management::{
++            MemoryConfiguration, MemoryManagement, MemoryManagementOptions, PageUpdate,
++        },
++        server::Handle,
++        storage::BytesStorage,
++        stream::{ExecuteScope, WriteScoped},
++    };
+     use core::sync::atomic::{AtomicBool, Ordering};
++    use cubecl_ir::MemoryDeviceProperties;
+
+     use super::*;
+
+@@ -535,6 +562,114 @@
+     }
+
+     const MAX_STREAMS: u8 = 4;
++
++    impl WriteScoped for MultiStream<TestBackend> {
++        type Streams = Self;
++
++        fn write_streams(&mut self) -> &mut Self {
++            self
++        }
++    }
++
++    // Command::initialize_memory binds the slice at the allocation cursor.
++    fn allocate(ms: &mut MultiStream<TestBackend>, owner: StreamId) -> Handle {
++        let x = Handle::new(service(), owner, 4);
++        let mut command = ms.resolve(owner, [].into_iter()).unwrap();
++        let cursor = command.cursor;
++        let (stream, failures) = command.current_and_failures();
++        let pool = &mut stream.memory;
++        let reserved = pool.reserve(4, PageUpdate::Allow, failures).unwrap();
++        pool.bind(reserved, x.memory.clone(), cursor, failures)
++            .unwrap();
++        x
++    }
++
++    fn read(ms: &mut MultiStream<TestBackend>, reader: StreamId, input: &Handle) -> usize {
++        let binding = reader.executes(|| input.clone().binding());
++        ms.ensure_written([&binding].into_iter()).unwrap();
++        ms.resolve(reader, [&binding].into_iter())
++            .unwrap()
++            .current()
++            .waits
++    }
++
++    #[test]
++    fn owner_write_interleaved_wait_counts() {
++        let owner = StreamId { value: 1 };
++        let reader = StreamId { value: 2 };
++        let mut ms = MultiStream::new(Arc::new(ServerLogger::default()), TestBackend, MAX_STREAMS);
++        let x = allocate(&mut ms, owner);
++        let z = allocate(&mut ms, owner);
++        let first = read(&mut ms, reader, &z);
++        let binding = owner.executes(|| x.clone().binding());
++        ms.resolve(owner, [&binding].into_iter()).unwrap();
++        let after_read = read(&mut ms, reader, &z);
++
++        // A host copy to x goes through the same exit as a kernel launch.
++        let written_at = ExecuteScope::over(&mut ms, owner, alloc::vec![binding.clone()])
++            .execute(|ms| Ok(ms.resolve(owner, [&binding].into_iter())?.cursor))
++            .into_result()
++            .unwrap();
++        let unchanged_z = read(&mut ms, reader, &z);
++        let changed_x = read(&mut ms, reader, &x);
++        let again_x = read(&mut ms, reader, &x);
++        assert_eq!(
++            [first, after_read, unchanged_z, changed_x, again_x],
++            [1, 1, 1, 2, 2],
++            "only a new write to the consumed allocation requires another wait"
++        );
++        let slot = stream_index(&owner, MAX_STREAMS as usize);
++        assert_eq!(
++            ms.streams.get_mut(&reader).last_synced.get(&slot),
++            Some(&written_at),
++            "reader did not wait for the host copy"
++        );
++    }
++
++    #[test]
++    fn owner_write_after_an_earlier_wait_requires_another_wait() {
++        let owner = StreamId { value: 1 };
++        let reader = StreamId { value: 2 };
++        let mut ms = MultiStream::new(Arc::new(ServerLogger::default()), TestBackend, MAX_STREAMS);
++        let x = allocate(&mut ms, owner);
++        let z = allocate(&mut ms, owner);
++        assert_eq!(read(&mut ms, reader, &z), 1);
++        assert_eq!(
++            read(&mut ms, reader, &z),
++            1,
++            "the first event still covers z"
++        );
++
++        // Nothing shared x yet. Its owner may enqueue a kernel reading and
++        // writing it in place. Follow the launch path up to device submission.
++        assert!(owner.executes(|| x.can_mut()));
++        let binding = owner.executes(|| x.clone().binding());
++        let written_at = ExecuteScope::launching(
++            &mut ms,
++            KernelId::new::<()>(),
++            owner,
++            [&binding].into_iter(),
++            alloc::vec![binding.clone()],
++        )
++        .execute(|ms| Ok(ms.resolve(owner, [&binding].into_iter())?.cursor))
++        .into_result()
++        .unwrap();
++        assert_eq!(
++            read(&mut ms, reader, &x),
++            2,
++            "missing wait for the owner write"
++        );
++        let slot = stream_index(&owner, MAX_STREAMS as usize);
++        assert_eq!(
++            ms.streams.get_mut(&reader).last_synced.get(&slot),
++            Some(&written_at)
++        );
++        assert_eq!(
++            read(&mut ms, reader, &x),
++            2,
++            "the second event still covers x"
++        );
++    }
+
+     #[test_log::test]
+     fn test_analysis_shared_bindings_1() {
+@@ -728,8 +863,11 @@
+
+     struct TestBackend;
+
+-    #[derive(Debug, Default)]
+-    struct TestStream;
++    #[derive(Debug)]
++    struct TestStream {
++        memory: MemoryManagement<BytesStorage>,
++        waits: usize,
++    }
+
+     #[derive(Debug)]
+     struct TestEvent {}
+@@ -768,19 +906,24 @@
+     }
+
+     impl StreamMemory for TestStream {
+-        fn failure(&self, _binding: &BufferBinding) -> Option<FailureId> {
+-            None
++        fn failure(&self, binding: &BufferBinding) -> Option<FailureId> {
++            self.memory.failure(&binding.memory, binding.range())
+         }
+
+         fn taint(
+             &mut self,
+-            _binding: &BufferBinding,
+-            _failure: FailureId,
+-            _failures: &mut ErrorGraph,
++            binding: &BufferBinding,
++            failure: FailureId,
++            failures: &mut ErrorGraph,
+         ) {
+-        }
+-
+-        fn written(&mut self, _binding: &BufferBinding, _failures: &mut ErrorGraph) {}
++            self.memory
++                .taint(&binding.memory, binding.range(), failure, failures);
++        }
++
++        fn written(&mut self, binding: &BufferBinding, failures: &mut ErrorGraph) {
++            self.memory
++                .written(&binding.memory, binding.range(), failures);
++        }
+     }
+
+     impl EventStreamBackend for GatedBackend {
+@@ -820,14 +963,24 @@
+         type Event = TestEvent;
+
+         fn create_stream(&self) -> Result<Self::Stream, ServerError> {
+-            Ok(TestStream)
++            Ok(TestStream {
++                memory: MemoryManagement::from_configuration(
++                    BytesStorage::default(),
++                    &MemoryDeviceProperties::new(128 * 1024 * 1024, 32),
++                    MemoryConfiguration::ExclusivePages,
++                    Arc::new(ServerLogger::default()),
++                    MemoryManagementOptions::new("Test"),
++                ),
++                waits: 0,
++            })
+         }
+
+         fn flush(_stream: &mut Self::Stream, _failures: &mut ErrorGraph) -> Self::Event {
+             TestEvent {}
+         }
+
+-        fn wait_event(_stream: &mut Self::Stream, _event: Self::Event) -> Result<(), ServerError> {
++        fn wait_event(stream: &mut Self::Stream, _event: Self::Event) -> Result<(), ServerError> {
++            stream.waits += 1;
+             Ok(())
+         }
+
+@@ -835,8 +988,24 @@
+             Ok(())
+         }
+
+-        fn handle_cursor(_stream: &Self::Stream, _handle: &BufferBinding) -> u64 {
+-            0
++        const TRACKS_SLICE_WRITES: bool = true;
++        fn commit_write(
++            stream: &mut Self::Stream,
++            binding: &BufferBinding,
++            cursor: u64,
++            failures: &mut ErrorGraph,
++        ) {
++            stream
++                .memory
++                .written_at(&binding.memory, binding.range(), cursor, failures);
++        }
++
++        fn handle_cursor(stream: &Self::Stream, binding: &BufferBinding) -> u64 {
++            // Same lookup and missing-slice fallback as the CUDA backend.
++            stream
++                .memory
++                .get_cursor(binding.memory.clone())
++                .unwrap_or(u64::MAX)
+         }
+     }
+
+--- a/server/src/memory_management/memory_manage.rs
++++ b/server/src/memory_management/memory_manage.rs
+@@ -624,7 +624,20 @@
+         range: Range<u64>,
+         failures: &mut ErrorGraph,
+     ) {
++        self.written_at(binding, range, 0, failures);
++    }
++
++    /// Release claims on the written bytes and record the owner's submission
++    /// cursor. A partial write orders later readers of the entire allocation.
++    pub fn written_at(
++        &mut self,
++        binding: &ManagedMemoryBinding,
++        range: Range<u64>,
++        cursor: u64,
++        failures: &mut ErrorGraph,
++    ) {
+         if let Ok(slice) = self.find_mut(binding) {
++            slice.cursor = slice.cursor.max(cursor);
+             slice.tainted.written(range, failures);
+         }
+     }
+--- a/cuda/src/compute/stream.rs
++++ b/cuda/src/compute/stream.rs
+@@ -184,6 +184,18 @@
+         event.wait_sync()
+     }
+
++    const TRACKS_SLICE_WRITES: bool = true;
++    fn commit_write(
++        stream: &mut Self::Stream,
++        binding: &BufferBinding,
++        cursor: u64,
++        failures: &mut ErrorGraph,
++    ) {
++        stream
++            .memory_management_gpu
++            .written_at(&binding.memory, binding.range(), cursor, failures);
++    }
++
+     fn handle_cursor(stream: &Self::Stream, binding: &BufferBinding) -> u64 {
+         // The slice cursor the sync logic compares against the origin stream's `last_synced`
+         // to decide whether to wait. A freed/reallocated slice falls back to `u64::MAX`,

@@ -1,0 +1,87 @@
+--- a/src/checkpoint/builder.rs
++++ b/src/checkpoint/builder.rs
+@@ -76,6 +76,13 @@
+ }
+
+ impl CheckpointerBuilder {
++    // Backups only become reachable through an explicit recomputation.
++    pub(crate) fn needs_parents(&self) -> bool {
++        self.explicit_actions
++            .iter()
++            .any(|action| matches!(action, CheckpointingAction::Recompute { .. }))
++    }
++
+     pub(crate) fn checkpoint<B: Backend>(
+         &mut self,
+         tensor: &AutodiffTensor<B>,
+--- a/src/runtime/server.rs
++++ b/src/runtime/server.rs
+@@ -83,6 +83,8 @@
+             &nodes,
+             #[cfg(feature = "std")]
+             core::any::TypeId::of::<B>(),
++            #[cfg(feature = "std")]
++            matches!(&mode, BackwardMode::Distributed(_)),
+         );
+
+         let grads = match mode {
+@@ -126,6 +128,7 @@
+         &mut self,
+         nodes: &[NodeId],
+         #[cfg(feature = "std")] root_backend: core::any::TypeId,
++        #[cfg(feature = "std")] sync: bool,
+     ) -> TapeResult {
+         let root_depth = self.steps[&nodes[0]].depth();
+         let mut tape = (0..root_depth + 1)
+@@ -134,6 +137,13 @@
+
+         let mut builder = CheckpointerBuilder::default();
+         let mut tree = HashMap::default();
++        // An already computed state needs no ancestry. Inspect the selected
++        // steps only, since another branch may use a different strategy.
++        let needs_parents = nodes.iter().any(|id| {
++            self.actions_builder
++                .get(id)
++                .is_some_and(CheckpointerBuilder::needs_parents)
++        });
+
+         #[cfg(feature = "std")]
+         let mut n_required_map = HashMap::default();
+@@ -165,18 +175,16 @@
+             }
+
+             if let Some(steps) = tape.get_mut(depth) {
+-                let parents = step
+-                    .parents()
+-                    .iter()
+-                    .map(|p| {
+-                        #[cfg(feature = "std")]
+-                        {
+-                            *n_required_map.entry(p.id).or_insert(0) += 1;
+-                        }
+-                        p.id
+-                    })
+-                    .filter(|s| *s != id);
+-                tree.insert(id, parents.collect());
++                #[cfg(feature = "std")]
++                if sync {
++                    for parent in step.parents() {
++                        *n_required_map.entry(parent.id).or_insert(0) += 1;
++                    }
++                }
++                if needs_parents {
++                    let parents = step.parents().iter().map(|p| p.id).filter(|s| *s != id);
++                    tree.insert(id, parents.collect());
++                }
+                 steps.push(step);
+             }
+
+@@ -187,7 +195,7 @@
+
+         let checkpointer = builder.build(NodeTree::new(tree));
+         #[cfg(feature = "std")]
+-        let distributed = Some(GradSyncContext {
++        let distributed = sync.then_some(GradSyncContext {
+             n_required_map,
+             distributed_params,
+         });

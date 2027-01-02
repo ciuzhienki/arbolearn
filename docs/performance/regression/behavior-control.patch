@@ -1,0 +1,270 @@
+--- a/src/rl/planning/_collection.rs
++++ b/src/rl/planning/_collection.rs
+@@ -2,6 +2,3 @@
+
+-use super::{
+-    ModelPlanner, Planner, Play, Proposal, SampledPlanner, TrainingTargets,
+-    proposals::physical_action,
+-};
++use super::{ModelPlanner, Planner, Play, Proposal, SampledPlanner, TrainingTargets};
+ use crate::rl::{Decision, Discrete, control::ActionProbability};
+@@ -9,3 +6,2 @@
+ use crate::root::Selection;
+-use std::hash::Hash;
+
+@@ -55,35 +51,2 @@
+
+-    fn row<A: PartialEq>(
+-        self,
+-        played: &A,
+-        actions: &[A],
+-        sample: impl FnOnce() -> Option<Vec<f64>>,
+-    ) -> Option<Vec<f64>> {
+-        match self {
+-            Self::Improved => sample(),
+-            Self::Recommended | Self::Mode => {
+-                Some(actions.iter().map(|a| f64::from(a == played)).collect())
+-            }
+-        }
+-    }
+-
+-    pub(super) fn projected<'a, A, C, U, K>(
+-        self,
+-        decision: &'a Decision<A, TrainingTargets<C, U>>,
+-        actions: &[A],
+-        physical: impl Fn(&'a C) -> K,
+-    ) -> Option<Vec<f64>>
+-    where
+-        A: Eq + Hash,
+-        K: Eq + Hash + std::borrow::Borrow<A>,
+-    {
+-        // As with the scalar fallback, an empty query never inspects the decision.
+-        if actions.is_empty() {
+-            return Some(Vec::new());
+-        }
+-        self.row(&decision.action, actions, || {
+-            decision.info.sample_masses(actions, physical)
+-        })
+-    }
+-
+     /// Probability of executing `action`, given the choice and the rule used to play it. Deterministic rules place all mass on the actual move. Sampling adds the probabilities of all proposals mapped to the same physical action.
+@@ -135,7 +98,13 @@
+     where
+-        A: Eq + Hash,
++        A: Eq + std::hash::Hash,
+     {
+-        self.play.row(&decision.action, actions, || {
+-            decision.info.probabilities_for(Selection::Sample, actions)
+-        })
++        match self.play {
++            Play::Improved => decision.info.probabilities_for(Selection::Sample, actions),
++            Play::Recommended | Play::Mode => Some(
++                actions
++                    .iter()
++                    .map(|a| f64::from(a == &decision.action))
++                    .collect(),
++            ),
++        }
+     }
+@@ -162,3 +131,3 @@
+     where
+-        A: Eq + Hash,
++        A: Eq + std::hash::Hash,
+     {
+@@ -180,16 +149,3 @@
+         self.play
+-            .probability(decision, action, physical_action::<S, M>(&self.model))
+-    }
+-
+-    fn action_probabilities(
+-        &self,
+-        _: &S,
+-        decision: &Decision<M::Action, TrainingTargets<M::Candidate>>,
+-        actions: &[M::Action],
+-    ) -> Option<Vec<f64>>
+-    where
+-        M::Action: Eq + Hash,
+-    {
+-        self.play
+-            .projected(decision, actions, physical_action::<S, M>(&self.model))
++            .probability(decision, action, |c| self.model.action(*c))
+     }
+--- a/src/rl/planning/_tree.rs
++++ b/src/rl/planning/_tree.rs
+@@ -414,16 +414,2 @@
+     }
+-
+-    fn action_probabilities(
+-        &self,
+-        _: &O,
+-        decision: &TargetDecision<P::Action, P::Utility>,
+-        actions: &[P::Action],
+-    ) -> Option<Vec<f64>>
+-    where
+-        P::Action: Eq + std::hash::Hash,
+-    {
+-        self.inner
+-            .play()
+-            .projected(decision, actions, std::convert::identity)
+-    }
+ }
+--- a/src/rl/planning/proposals/_fixed.rs
++++ b/src/rl/planning/proposals/_fixed.rs
+@@ -2,3 +2,3 @@
+
+-use super::{Error, Prediction, Proposal, physical_action, predict};
++use super::{Error, Prediction, Proposal, predict};
+ use crate::model::{Evaluator, Input, ModelOutcome, ModelSearch, Prediction as Node, Transition};
+@@ -468,23 +468,5 @@
+     ) -> Option<f64> {
+-        self.planner.play.probability(
+-            decision,
+-            action,
+-            physical_action::<S, M>(&self.planner.evaluator.model),
+-        )
+-    }
+-
+-    fn action_probabilities(
+-        &self,
+-        _: &S,
+-        decision: &Decision<M::Action, TrainingTargets<M::Candidate>>,
+-        actions: &[M::Action],
+-    ) -> Option<Vec<f64>>
+-    where
+-        M::Action: Eq + std::hash::Hash,
+-    {
+-        self.planner.play.projected(
+-            decision,
+-            actions,
+-            physical_action::<S, M>(&self.planner.evaluator.model),
+-        )
++        self.planner.play.probability(decision, action, |c| {
++            self.planner.evaluator.model.action(*c)
++        })
+     }
+--- a/src/rl/planning/proposals/_leaf/_policy.rs
++++ b/src/rl/planning/proposals/_leaf/_policy.rs
+@@ -150,17 +150,2 @@
+     }
+-
+-    fn action_probabilities(
+-        &self,
+-        _: &Discrete<S, A>,
+-        decision: &Choice<A>,
+-        actions: &[A],
+-    ) -> Option<Vec<f64>>
+-    where
+-        A: Eq + Hash,
+-    {
+-        if actions.is_empty() {
+-            return Some(Vec::new());
+-        }
+-        decision.info.probabilities_for(self.selection, actions)
+-    }
+ }
+--- a/src/rl/planning/proposals/_policy.rs
++++ b/src/rl/planning/proposals/_policy.rs
+@@ -472,14 +472,2 @@
+     }
+-
+-    fn action_probabilities(
+-        &self,
+-        obs: &S,
+-        decision: &Decision<M::Action, TrainingTargets<M::Candidate>>,
+-        actions: &[M::Action],
+-    ) -> Option<Vec<f64>>
+-    where
+-        M::Action: Eq + Hash,
+-    {
+-        self.planner.action_probabilities(obs, decision, actions)
+-    }
+ }
+--- a/src/rl/planning/proposals.rs
++++ b/src/rl/planning/proposals.rs
+@@ -80,7 +80,2 @@
+
+-// Use one projection type for both fixed and sampled menus.
+-pub(super) fn physical_action<S, M: Proposal<S>>(model: &M) -> impl Fn(&M::Candidate) -> M::Action {
+-    move |candidate| model.action(*candidate)
+-}
+-
+ /// A simple generator from a sampling function and a scalar value estimate.
+--- a/src/root/_selection.rs
++++ b/src/root/_selection.rs
+@@ -4,3 +4,2 @@
+ use crate::rng::{WeightScale, weight_peak};
+-use std::borrow::Borrow;
+
+@@ -149,4 +148,4 @@
+     {
++        let weights = self.policy.iter().map(|(_, p)| *p);
+         if selection == Selection::Mode {
+-            let weights = self.policy.iter().map(|(_, p)| *p);
+             let (winner, _) = self.policy.get(Selection::mode(weights)?)?;
+@@ -154,42 +153,23 @@
+         }
+-        self.sample_masses(actions, std::convert::identity)
+-    }
+-
+-    // Group slots in proposal order. Direct policies can borrow their labels, while a simulator can return an owned action for each proposal.
+-    pub(crate) fn sample_masses<'a, Q, K>(
+-        &'a self,
+-        actions: &[Q],
+-        physical: impl Fn(&'a A) -> K,
+-    ) -> Option<Vec<f64>>
+-    where
+-        Q: Eq + std::hash::Hash,
+-        K: Eq + std::hash::Hash + Borrow<Q>,
+-    {
+-        let (_, peak) = weight_peak(self.policy.iter().map(|(_, p)| *p))?;
+-        // Add to the denominator in the same order as WeightScale. Both paths consume every slot once, even for a subset of actions.
+-        let mut mass = 0.;
+-        let slots = self.policy.iter().map(|(candidate, p)| {
+-            let scaled = p / peak;
+-            mass += scaled;
+-            (physical(candidate), scaled)
+-        });
+-        // If either side is short, accumulate directly in query order without a second allocation. Repeated queries each receive the full sum.
+-        if self.policy.len().min(actions.len()) <= 16 {
+-            let mut row = vec![0.; actions.len()];
+-            for (key, scaled) in slots {
+-                let action: &Q = key.borrow();
+-                for (query, sum) in actions.iter().zip(&mut row) {
+-                    if query == action {
+-                        *sum += scaled;
+-                    }
+-                }
+-            }
+-            for sum in &mut row {
+-                *sum /= mass;
+-            }
+-            return Some(row);
++        let scale = WeightScale::new(weights)?;
++        let divisor = scale.peak.1;
++        if self.policy.len() <= 16 || actions.len() <= 2 {
++            return Some(
++                actions
++                    .iter()
++                    .map(|a| {
++                        let sum = self
++                            .policy
++                            .iter()
++                            .filter(|(b, _)| a == b)
++                            .map(|(_, p)| p / divisor)
++                            .sum::<f64>();
++                        sum / scale.mass
++                    })
++                    .collect(),
++            );
+         }
+         let mut sums = std::collections::HashMap::with_capacity(self.policy.len());
+-        for (key, scaled) in slots {
+-            *sums.entry(key).or_insert(0.) += scaled;
++        for (a, p) in &self.policy {
++            *sums.entry(a).or_insert(0.) += p / divisor;
+         }
+@@ -198,3 +178,3 @@
+                 .iter()
+-                .map(|a| sums.get(a).map_or(0., |sum| sum / mass))
++                .map(|a| sums.get(a).copied().unwrap_or(0.) / scale.mass)
+                 .collect(),

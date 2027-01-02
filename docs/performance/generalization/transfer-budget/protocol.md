@@ -1,0 +1,11 @@
+# Model calls, transferred skills and immediate falls
+
+The [replication](../replication/) contains eight seeds where 32 visits with the corridor skill scored below one visit. Reproduce these histories unchanged. They motivated the following experiment. Keep those histories separate from every new seed.
+
+Freeze one recommendation per live state on deterministic CliffWalking. Use all 37 states, primitive commands alone or with the same skill library from source seeds 0–15. Keep the sampled search and its 24-step horizon. Use two fresh panels with 128 seeds each, starting at 2277001 and 2387001. Draw one search seed per physical state in ascending order from each panel seed. Share it across menus, budgets and interventions. Reuse the frozen decision at each revisit.
+
+Spend exactly 96 or 768 calls to the one-step model at **each state**. Count every primitive step inside a skill. Finish as many full simulations as possible. Spend any remainder on the last simulation but discard that simulation if it cannot finish. A partial trajectory must never vote as if it had reached the horizon. Record completed visits and discarded calls. Source discovery is shared prior work. Exclude policy scoring and source fitting from the decision budget.
+
+For the guarded arm, reserve one call per legal root command to check its first primitive transition. Use the ordinary highest-visit recommendation unless that move would fall. In that case, apply the same readout to the safe visited moves, falling back to the first safe command if necessary. Do not check later steps or edit simulated rewards. Keep the recommendation before the veto as a diagnostic to separate the effect of displaced search from that of the veto. Only the guarded and full-search arms have equal total cost.
+
+Score each policy over 64 primitive steps with no discount, stopping on entry to the goal and resetting on a fall with the usual penalty. Weight all live starting states equally in the primary score. Also report reset separately, goal frequency, falls and counts of positive, tied and negative seed differences. Compute standard errors across seeds. Compare transfer with primitives at each fixed budget, and the guarded policy with full search on each menu. Preserve both panels and every loss. Do not tune the rule on these results or change the library defaults.

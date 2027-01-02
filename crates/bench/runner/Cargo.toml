@@ -1,0 +1,12 @@
+[package]
+name = "arbolearn-bench"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Games, evaluators, and tools that measure the search library; not part of it"
+
+[dependencies]
+arbolearn = { path = "../../.." }
+
+[lints]
+workspace = true

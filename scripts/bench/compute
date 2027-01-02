@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# Collect a study on the local CPU from sources, using the versioned test inputs.
+#
+# usage: bench/compute width|history|stream|risk|transfer|system
+set -euo pipefail
+case ${1-} in
+width | history | stream | risk | transfer | system) ;;
+*)
+  echo "usage: $0 width|history|stream|risk|transfer|system" >&2
+  exit 2
+  ;;
+esac
+if (($# != 1)); then
+  echo "Choose one study at a time" >&2
+  exit 2
+fi
+
+cd -P "$(dirname "$0")/../.."
+mkdir -p archives/lab
+work=$(mktemp -d "$PWD/archives/lab/$1.XXXXXXXX")
+echo "Retaining the sources and new measurements in $work"
+python3 -BS scripts/measurements.py sources --output "$work/source"
+cd "$work/source"
+export CARGO_NET_OFFLINE=true CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}
+export CARGO_TARGET_DIR="$work/target"
+study=bench/compare/compute/$1
+out=$work/records
+mkdir "$out"
+
+case $1 in
+width)
+  python3 -BS "$study/build.py" --work "$work"
+  python3 -BS "$study/benefit/compile.py" --work "$work"
+  python3 -BS "$study/floor/build.py" --work "$work"
+  mkdir "$out/benefit" "$out/floor"
+  for panel in dev validation blind-a blind-b; do
+    python3 -BS "$study/collect.py" --program "$work/width" --workers 3 \
+      --seeds "$study/seeds.json" --panel "$panel" --out "$out/$panel.tsv.gz"
+    python3 -BS "$study/benefit/run.py" --program "$work/benefit-run" --workers 3 \
+      --panel "$panel" --out "$out/benefit/$panel.tsv.gz"
+    if [[ $panel == dev ]]; then
+      python3 -BS "$study/benefit/fit.py" --input "$out/benefit/dev.tsv.gz" | diff -u "$study/benefit/coefficients.tsv" -
+    fi
+  done
+  python3 -BS "$study/replay.py" --panels "$out"
+  python3 -BS "$study/replay.py" --panels "$out/benefit" --benefit
+  python3 -BS "$study/floor/review.py" --jobs >"$work/jobs.tsv"
+  "$work/floor-run" <"$work/jobs.tsv" | gzip -n -5 >"$out/floor/panels.tsv.gz"
+  python3 -BS "$study/floor/repeat.py" --fresh "$out/floor/panels.tsv.gz"
+  ;;
+history)
+  python3 -BS "$study/collect.py" --records "$out/main" --jobs 3
+  python3 -BS "$study/shrink/collect.py" --records "$out/shrink" --jobs 3
+  python3 -BS "$study/review.py" --records "$out/main" --retrained
+  python3 -BS "$study/shrink/review.py" --records "$out/shrink" --retrained
+  ;;
+stream)
+  python3 -BS "$study/build.py" "$work/primary"
+  python3 -BS "$study/guard/prepare.py" "$work/guard"
+  for panel in development validation a b; do
+    python3 -BS "$study/collect.py" "$work/primary/worker" "$out/main" "$panel" --jobs 2
+    python3 -BS "$study/guard/train.py" "$work/guard/worker" "$out/guard" "$panel" --jobs 3
+  done
+  python3 -BS "$study/review.py" --records "$out/main" --retrained --write "$work/results" |
+    diff -u "$study/summary.tsv" -
+  python3 -BS "$study/integer.py" "$work/integer"
+  python3 -BS "$study/ties.py" --records "$out" --worker "$work/integer/worker" --retrained |
+    diff -u "$study/checks/ties.tsv" -
+  python3 -BS "$study/guard/review.py" --records "$out/guard" --retrained --write "$work/protected" |
+    diff -u "$study/guard/summary.tsv" -
+  ;;
+risk)
+  python3 -BS "$study/sample.py" --records "$out/main"
+  python3 -BS "$study/reuse/fresh.py" --records "$out/reuse"
+  python3 -BS "$study/review.py" --records "$out/main" --forward
+  python3 -BS "$study/reuse/audit.py" --records "$out/reuse" --forward
+  ;;
+transfer)
+  python3 -BS "$study/collect.py" --records "$out/main"
+  python3 -BS "$study/trust/repeat.py" --records "$out/trust"
+  python3 -BS "$study/review.py" --records "$out/main"
+  python3 -BS "$study/trust/audit.py" --records "$out/trust"
+  ;;
+system)
+  python3 -BS "$study/stage.py" "$work/build" --build >"$work/build.sha256"
+  diff -u "$study/build.sha256" "$work/build.sha256"
+  RAYON_NUM_THREADS=1 "$work/build/system-runner" compute:: --test-threads=1
+  for panel in develop validation; do
+    python3 -BS "$work/build/collect.py" "$work/build" "$panel" --seeds "$study/seeds.txt" --records "$out"
+  done
+  echo "Local calibration only. Pair both architectures as specified in $study/reproduce.md before proceeding."
+  ;;
+esac

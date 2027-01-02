@@ -1,0 +1,206 @@
+diff --git a/burn/src/_network.rs b/burn/src/_network.rs
+index 40a7c6cebbffae9141794ca03390941ef9dfd5a8..bfb777503110fa0a78a3f34edbb742623a43971d 100644
+--- a/burn/src/_network.rs
++++ b/burn/src/_network.rs
+@@ -10,6 +10,7 @@ use mcts::rng::Rng;
+ #[cfg(any(feature = "cpu-fast", test))]
+ pub(crate) mod activation;
+ pub(crate) mod dense;
++pub(crate) mod heads;
+ #[cfg(feature = "cube-linear")]
+ pub(crate) mod rectifier;
+
+@@ -34,6 +35,28 @@ pub trait Network: Module {
+     fn outputs(&self) -> usize;
+     fn forward(&self, input: Tensor<2>) -> Tensor<2>;
+
++    /// Predict policy scores for the first rows and values for the last rows.
++    /// Each requested shape is `[rows, outputs]`. The two row ranges cover
++    /// the input and may overlap. The two widths sum to `self.outputs()`.
++    ///
++    /// The default splits one call to [`Network::forward`]. A network with
++    /// separate projections can instead select rows after its shared trunk.
++    /// Keep the same column order, values and gradients on the requested rows.
++    ///
++    /// # Errors
++    ///
++    /// Return [`Error::Dimensions`] for an empty dimension, an incorrect input
++    /// width or incompatible head shapes. The default returns [`Error::Output`]
++    /// if the joined output has an unexpected shape or element type.
++    fn forward_heads(
++        &self,
++        input: Tensor<2>,
++        policy: [usize; 2],
++        value: [usize; 2],
++    ) -> Result<(Tensor<2>, Tensor<2>), Error> {
++        heads::joined(self, input, policy, value)
++    }
++
+     /// Number of dedicated value outputs, if fixed by the architecture. The policy learner checks this split when attaching a model. A single linear layer can leave the split up to the learner.
+     fn value_outputs(&self) -> Option<usize> {
+         None
+diff --git a/burn/src/_residual/tests.rs b/burn/src/_residual/tests.rs
+index d711e80db5ee8fddb64499289f8df3d9bba65086..402bc971a94ed922d08e31ed6ab4aaab105c256f 100644
+--- a/burn/src/_residual/tests.rs
++++ b/burn/src/_residual/tests.rs
+@@ -1,3 +1,5 @@
++mod heads;
++
+ use super::*;
+ use crate::planning::{Position, Target};
+ use crate::{Checkpoint, PolicyValue, default_device};
+diff --git a/burn/src/_residual.rs b/burn/src/_residual.rs
+index d62bbbbb9fdeb2e2a9963470efbca80a30e21cbf..71e8b69e52ec4f78b4e9ed43bb09c4e4c13b78c8 100644
+--- a/burn/src/_residual.rs
++++ b/burn/src/_residual.rs
+@@ -2,7 +2,7 @@
+
+ #[cfg(feature = "cube-linear")]
+ use crate::_network::rectifier::relu;
+-use crate::_network::{check_width, read};
++use crate::_network::{check_width, dense, heads, read};
+ use crate::{Device, Error, Network};
+ use burn::module::{Module, Param};
+ use burn::nn::{Linear, PaddingConfig2d, conv::Conv2d};
+@@ -253,6 +253,29 @@ impl Network for ResidualNet {
+     }
+
+     fn forward(&self, input: Tensor<2>) -> Tensor<2> {
++        let features = self.features(input);
++        let (policy, value) = self.project(features.clone(), features);
++        Tensor::cat(vec![policy, value], 1)
++    }
++
++    fn forward_heads(
++        &self,
++        input: Tensor<2>,
++        policy: [usize; 2],
++        value: [usize; 2],
++    ) -> Result<(Tensor<2>, Tensor<2>), Error> {
++        // Learners may assign a different column split to a generic network.
++        if policy[1] != self.config.actions || value[1] != self.config.values {
++            return heads::joined(self, input, policy, value);
++        }
++        let rows = heads::Rows::check(self, &input, policy, value)?;
++        let (p, v) = rows.select(self.features(input));
++        Ok(self.project(p, v))
++    }
++}
++
++impl ResidualNet {
++    fn features(&self, input: Tensor<2>) -> Tensor<2> {
+         let [n, _] = input.dims();
+         let [rows, cols, channels] = self.config.image;
+         let grid = input
+@@ -263,12 +286,14 @@ impl Network for ResidualNet {
+             let hidden = relu(spatial(&block.first, x.clone()));
+             x = relu(x + spatial(&block.second, hidden) * RESIDUAL_SCALE);
+         }
+-        let flat = x
+-            .permute([0, 2, 3, 1])
+-            .reshape([n, rows * cols * self.config.width]);
+-        let logits = crate::_network::dense::linear(&self.policy, flat.clone(), self.reduce);
+-        let values = crate::_network::dense::linear(&self.value, flat, self.reduce).tanh();
+-        Tensor::cat(vec![logits, values], 1)
++        x.permute([0, 2, 3, 1])
++            .reshape([n, rows * cols * self.config.width])
++    }
++
++    fn project(&self, policy: Tensor<2>, value: Tensor<2>) -> (Tensor<2>, Tensor<2>) {
++        let logits = dense::linear(&self.policy, policy, self.reduce);
++        let values = dense::linear(&self.value, value, self.reduce).tanh();
++        (logits, values)
+     }
+ }
+
+diff --git a/burn/src/planning/_batch.rs b/burn/src/planning/_batch.rs
+index db37178fa3d87fee7d52b381459f31110babc461..75efdb45a33cbf87cf0f602e262fdf83971f3b5d 100644
+--- a/burn/src/planning/_batch.rs
++++ b/burn/src/planning/_batch.rs
+@@ -2,7 +2,7 @@
+
+ use super::{Device, Error, Network};
+ use crate::_loss::{mean, mean_cross_entropy};
+-use crate::_network::{forward, matrix};
++use crate::_network::{heads, matrix};
+ use burn::tensor::{Bool, Tensor, TensorData};
+
+ #[derive(Clone)]
+@@ -87,21 +87,23 @@ impl Inputs {
+
+ impl Batch {
+     pub fn loss(self, model: &impl Network) -> Result<Tensor<1>, Error> {
+-        let [n, actions] = self.policy.dims();
+-        let [_, players] = self.values.dims();
+-        let all = forward(model, self.inputs.observations)?;
+-        // Joint targets share one observation. Separate samples put the policy positions first and the value positions second. A single forward pass covers both, including on each replica.
+-        let (policy, value) = if all.dims()[0] == n {
+-            (all.clone(), all)
++        let [n, players] = self.values.dims();
++        let observations = self.inputs.observations;
++        let rows = observations.dims()[0];
++        let mixed = self.root_values.is_some();
++        // In mixed batches the critic also needs all root features.
++        let v = if mixed { rows } else { n };
++        let (logits, values) =
++            heads::predict(model, observations, self.policy.dims(), [v, players])?;
++        let (values, extra) = if let Some((labels, weight)) = self.root_values {
++            let roots = values.clone().narrow(0, 0, n);
++            (
++                values.narrow(0, n, n),
++                Some((mean((roots - labels).square()), weight)),
++            )
+         } else {
+-            (all.clone().narrow(0, 0, n), all.narrow(0, n, n))
++            (values, None)
+         };
+-        let extra = self.root_values.map(|(labels, weight)| {
+-            let roots = policy.clone().narrow(1, actions, players);
+-            (mean((roots - labels).square()), weight)
+-        });
+-        let logits = policy.narrow(1, 0, actions);
+-        let values = value.narrow(1, actions, players);
+         let policy_loss = mean_cross_entropy(logits, self.policy, self.inputs.illegal);
+         let mse = mean((values - self.values).square());
+         let value_loss = match extra {
+diff --git a/burn/src/ppo/_batch.rs b/burn/src/ppo/_batch.rs
+index 74398967f8896eb4bc3e4de02ac121e8c1fee2c2..0d8a7dacf8c8da4aec7f559ff06a4d1d956eb3e8 100644
+--- a/burn/src/ppo/_batch.rs
++++ b/burn/src/ppo/_batch.rs
+@@ -215,10 +215,7 @@ pub(super) struct Batch<R> {
+
+ impl<R: Ratio> Batch<R> {
+     pub fn loss(self, model: &impl Network, config: PpoConfig) -> Result<Tensor<1>, Error> {
+-        let all = forward(model, self.states)?;
+-        let width = model.outputs() - 1;
+-        let scores = all.clone().narrow(1, 0, width);
+-        let values = all.narrow(1, width, 1);
++        let (scores, values) = crate::_network::heads::actor_critic(model, self.states)?;
+         let ratio = self.ratio.evaluate(scores, config);
+         let objective = clipped(ratio, self.advantages, config.clip);
+         let critic = mean((values - self.targets).square());
+diff --git a/burn/src/ppo/_distill.rs b/burn/src/ppo/_distill.rs
+index e9dfe4e30d0210c6247e6cd2330d79f20d00b16a..195351a0b2f9e0884314ee8fbf7fd8adebaa3fa3 100644
+--- a/burn/src/ppo/_distill.rs
++++ b/burn/src/ppo/_distill.rs
+@@ -2,7 +2,7 @@
+
+ use super::{ActorCritic, CategoricalPpo, Device, Error, Network, Ppo, PpoConfig, Rng, Update};
+ use crate::_loss::{mean, mean_cross_entropy};
+-use crate::_network::{check_features, forward, matrix};
++use crate::_network::{check_features, matrix};
+ use crate::planning::{POLICY_TOLERANCE, append_policy};
+ use burn::tensor::{Bool, Tensor, TensorData};
+ use mcts::rl::{Discrete, Transition, training::Learner};
+@@ -151,10 +151,7 @@ struct Batch {
+
+ impl Batch {
+     fn loss(self, model: &impl Network, config: PpoConfig) -> Result<Tensor<1>, Error> {
+-        let all = forward(model, self.states)?;
+-        let width = model.outputs() - 1;
+-        let scores = all.clone().narrow(1, 0, width);
+-        let values = all.narrow(1, width, 1);
++        let (scores, values) = crate::_network::heads::actor_critic(model, self.states)?;
+         let actor = match self.illegal {
+             Some(mask) => mean_cross_entropy(scores, self.policy, mask),
+             None => mean(

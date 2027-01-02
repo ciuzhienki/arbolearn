@@ -1,0 +1,9 @@
+[vars]
+coverage_floor = 90
+bench_coverage_floor = 85
+
+# The template reports the root package. Check the other workspace member against its own floor.
+[tasks."coverage:bench"]
+description = "Check Rust line coverage of arbolearn-bench from the last test:rust run"
+depends = ["coverage:rust"]
+run = "cargo llvm-cov report --package arbolearn-bench --fail-under-lines {{ vars.bench_coverage_floor }}"

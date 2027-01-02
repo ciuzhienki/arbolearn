@@ -1,0 +1,11 @@
+# region TEMPLATE MANAGED
+# endregion
+
+# Preserve the array layouts covered by the CPU study fingerprints.
+[[rule]]
+include = ["crates/burn/Cargo.toml", "crates/device/Cargo.toml"]
+
+[rule.formatting]
+array_auto_expand = false
+array_auto_collapse = false
+indent_string = "    "

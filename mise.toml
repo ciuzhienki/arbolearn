@@ -1,0 +1,35 @@
+# region TEMPLATE MANAGED
+# Project tools and tasks. `.config/mise/conf.d/` holds some template defaults; matching task names here override them.
+# Name tasks `<action>:<target>`, or `<action>` alone if it has no target. Each group (`fmt`, `lint`, `check`, `build`, `test`, `coverage`) runs all `<group>:*` tasks; use another `<action>` to opt out.
+# Keep a task to plain commands that run in Bash, five lines at most, which lint:tasks checks, and move logic to a script `scripts/<name>`, replacing `:` with `/` (e.g., `lint:size` -> `scripts/lint/size`).
+# endregion
+
+[tasks."fmt:rust"]
+run = "scripts/fmt/rust . crates/burn crates/device crates/device/python crates/bench/compare"
+
+# Comparison
+[tasks."bench:compare"]
+description = "Save an Othello comparison under archives/lab/othello/, or use -s for a scratch run. mise run bench:compare -- [-c <commit>] [-l <library>]... [-n <endgames>] [-k <core>] [-p timing|strength] [-s]"
+run = "scripts/bench/compare"
+
+[tasks."test:study"]
+description = "Test paired comparisons on generated inputs"
+run = "python3 -B -S crates/bench/compare/python/test_report.py"
+
+[tasks."review:study"]
+description = "Rebuild paired comparisons from the local measurement cache"
+# The review runs in a temporary checkout with the original bench/ layout.
+run = "python3 -BS scripts/measurements.py run --group othello -- python3 -BS bench/compare/python/test_report.py --archive"
+
+# Measurements
+[tasks."test:archive"]
+description = "Test archive tools and algorithms without downloading measurements"
+run = "scripts/test/archive"
+
+[tasks."review:archive"]
+description = "Verify cached experiment archives and replay comparisons without training"
+run = "scripts/test/archive --full"
+
+[tasks."lint:measurements"]
+description = "Check experimental data, provenance, and file sizes offline"
+run = "scripts/lint/measurements"

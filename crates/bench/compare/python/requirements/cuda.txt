@@ -1,0 +1,3 @@
+-r cpu.txt
+# Use the same JAX version as the CPU comparison.
+jax[cuda12]

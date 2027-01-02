@@ -1,0 +1,80 @@
+--- a/burn/Cargo.toml
++++ b/burn/Cargo.toml
+@@ -32,7 +32,7 @@
+ # First-maximum root readout on eager CubeCL tensors.
+ cube-root = ["cuda-interop"]
+ # Share one dense projection node with Flex and fuse bias with optional ReLU.
+-cube-linear = ["cuda-interop", "dep:burn-autodiff"]
++cube-linear = ["cuda-interop", "dep:burn-autodiff", "dep:cubek-reduce"]
+ # Opt-in vendor F32 matrix products using the current CubeCL CUDA stream.
+ cube-blas = ["cube-linear", "cuda-fast"]
+ # Experimental F32 projection epilogues on the vendor service.
+@@ -54,6 +54,7 @@
+ ]
+ 
+ [dependencies]
++cubek-reduce = { version = "=0.3.1", optional = true, default-features = false }
+ burn = { version = "0.22.1", default-features = false, features = ["std", "optim"] }
+ burn-pack = "0.22.1"
+ # Row objectives attach one first derivative to Burn's existing graph.
+--- a/burn/Cargo.lock
++++ b/burn/Cargo.lock
+@@ -3877,6 +3877,7 @@
+  "cubecl-common",
+  "cubecl-environment",
+  "cubecl-server",
++ "cubek-reduce",
+  "cudarc",
+  "gemm",
+  "libloading 0.8.9",
+--- a/burn/src/_network/dense/cube.rs
++++ b/burn/src/_network/dense/cube.rs
+@@ -22,7 +22,48 @@
+     {
+         return Cuda::float_reshape(dy, [width].into());
+     }
++    if let &[rows, width] = dy.shape().as_slice()
++        && rows > 1
++        && width > 0
++        && let Some(raw) = Cuda::eager(dy.clone())
++        && raw.dtype == DType::F32
++        && !raw.meta.is_tiled()
++        && raw.is_contiguous()
++        && let Some(sum) = plane_sum(raw)
++    {
++        return Cuda::float_reshape(sum, [width].into());
++    }
+     Cuda::linear_bias_backward(dy)
++}
++
++// The only change is the scheduling of a reduction over examples.
++// Keep the library's layout checks, precision and output allocation.
++fn plane_sum(dy: burn_cubecl::tensor::CubeTensor) -> Option<Matrix> {
++    use burn_cubecl::kernel::reduce::{KernelReduceStrategy, reduce_dim};
++    use cubek_reduce::{
++        ReduceStrategy,
++        components::instructions::ReduceOperationConfig,
++        launch::{RoutineStrategy, VectorizationStrategy},
++        routines::{BlueprintStrategy, plane::PlaneStrategy},
++    };
++    let strategy = ReduceStrategy {
++        routine: RoutineStrategy::Plane(BlueprintStrategy::Inferred(PlaneStrategy {
++            independent: true,
++        })),
++        vectorization: VectorizationStrategy {
++            parallel_output_vectorization: false,
++        },
++        autotune_level: Default::default(),
++    };
++    reduce_dim(
++        dy,
++        None,
++        0,
++        KernelReduceStrategy::Specific(strategy),
++        ReduceOperationConfig::Sum,
++    )
++    .ok()
++    .map(Cuda::import)
+ }
+ 
+ pub(super) fn affine<const RELU: bool>(x: Matrix, w: Matrix, bias: Matrix) -> Matrix {

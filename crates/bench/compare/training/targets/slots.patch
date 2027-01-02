@@ -1,0 +1,304 @@
+diff --git a/crates/burn/bench/q_control/graph.rs b/crates/burn/bench/q_control/graph.rs
+index 6a1a9d2..94bf027 100644
+--- a/crates/burn/bench/q_control/graph.rs
++++ b/crates/burn/bench/q_control/graph.rs
+@@ -48,6 +48,8 @@ pub struct FixedReplay {
+     _batches: Vec<PreparedBatch>,
+     #[cfg(feature = "cube-lt")]
+     _joint: Vec<Option<Tensor<2>>>,
++    #[cfg(all(feature = "cube-lt", feature = "cube-root"))]
++    _reuse: Vec<Option<super::_batch::joint::Rows>>,
+     complete: bool,
+ }
+ 
+@@ -89,14 +91,33 @@ impl FixedReplay {
+         } else {
+             Vec::new()
+         };
++        #[cfg(all(feature = "cube-lt", feature = "cube-root"))]
++        let reuse = super::_batch::joint::Rows::prepare(&inputs, config.sync_every, device)?;
+         let make = || -> Result<Training, Error> {
+             // The immutable initial state pins the input buffers across replays.
+             let learner = initial.clone();
+             let batches = inputs.iter().collect::<Vec<_>>();
++            #[cfg(all(feature = "cube-lt", feature = "cube-root"))]
++            let mut cache = std::collections::BTreeMap::new();
+             let (learner, reports, pending) = learner.submit(
+                 &batches,
+                 crate::_adam::new_fit(),
+                 |_i, data, online, target| {
++                    #[cfg(all(feature = "cube-lt", feature = "cube-root"))]
++                    {
++                        if matches!(target, super::_batch::Target::Synchronized(_)) {
++                            cache.clear();
++                        }
++                        if let Some(rows) = &reuse[_i] {
++                            return rows.loss(
++                                data,
++                                online,
++                                target,
++                                joint.get(_i).and_then(Option::as_ref),
++                                &mut cache,
++                            );
++                        }
++                    }
+                     #[cfg(feature = "cube-lt")]
+                     if let Some(Some(all)) = joint.get(_i) {
+                         return data.joint_loss(online, target, all);
+@@ -114,6 +135,8 @@ impl FixedReplay {
+             _batches: inputs,
+             #[cfg(feature = "cube-lt")]
+             _joint: joint,
++            #[cfg(all(feature = "cube-lt", feature = "cube-root"))]
++            _reuse: reuse,
+             complete: false,
+         })
+     }
+diff --git a/crates/burn/bench/q_control/joint.rs b/crates/burn/bench/q_control/joint.rs
+index 9c59917..59a647f 100644
+--- a/crates/burn/bench/q_control/joint.rs
++++ b/crates/burn/bench/q_control/joint.rs
+@@ -192,3 +192,142 @@ fn suffix_scores_use_legal_order_and_skip_the_training_prefix() -> Result<(), Er
+     assert!(first_maximum_at(&target, None, &orders, None, 1).is_none());
+     Ok(())
+ }
++
++// A frozen payoff row depends on its features only. The legal order
++// and the selector still belong to the step consuming it.
++#[cfg(feature = "cube-root")]
++pub(in crate::dqn) struct Rows {
++    first: usize,
++    input: Option<Tensor<2>>,
++    indices: Tensor<2, burn::tensor::Int>,
++}
++
++#[cfg(feature = "cube-root")]
++impl Rows {
++    pub(in crate::dqn) fn prepare(
++        steps: &[crate::dqn::PreparedBatch],
++        period: u64,
++        device: &Device,
++    ) -> Result<Vec<Option<Self>>, Error> {
++        use burn::tensor::TensorData;
++        use std::collections::BTreeMap;
++        let width = usize::try_from(period).unwrap_or(usize::MAX);
++        let mut answer: Vec<_> = steps.iter().map(|_| None).collect();
++        if width < 2 {
++            return Ok(answer);
++        }
++        for (index, window) in steps.chunks(width).enumerate() {
++            let mut groups = BTreeMap::<_, Vec<_>>::new();
++            for (position, batch) in window.iter().enumerate() {
++                let data = batch.data.single().ok_or(Error::Dimensions)?;
++                if let Some(next) = &data.successors
++                    && matches!(next.support, super::Support::Order(_))
++                    && matches!(next.root, Readout::Weighted(crate::dqn::RootRule::Argmax))
++                    && !next.next.is_autodiff()
++                {
++                    groups
++                        .entry(next.next.dims())
++                        .or_default()
++                        .push((index * width + position, &next.next));
++                }
++            }
++            for ([m, cols], group) in groups {
++                if group.len() < 2 || m > i32::MAX as usize {
++                    continue;
++                }
++                let mut unique = BTreeMap::new();
++                let mut packed = Vec::new();
++                let mut maps = Vec::new();
++                for (_, tensor) in &group {
++                    let values = crate::_network::read((*tensor).clone())?;
++                    let mut ids = Vec::with_capacity(m);
++                    for features in values.chunks_exact(cols) {
++                        let signature = features.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
++                        let id = unique.len();
++                        let row = unique.entry(signature).or_insert_with(|| {
++                            packed.extend_from_slice(features);
++                            id
++                        });
++                        ids.push(*row);
++                    }
++                    if unique.len() > m {
++                        break;
++                    }
++                    maps.push(ids);
++                }
++                if maps.len() != group.len() {
++                    continue;
++                }
++                packed.resize(count::<f32>(m, cols)?, 0.);
++                let mut input = Some(crate::_network::matrix(packed, cols, device));
++                let first = group[0].0;
++                for ((pos, _), indices) in group.into_iter().zip(maps) {
++                    let ids = indices.into_iter().map(|x| x as i32).collect::<Vec<_>>();
++                    answer[pos] = Some(Self {
++                        first,
++                        input: input.take(),
++                        indices: Tensor::from_data(TensorData::new(ids, [m, 1]), device),
++                    });
++                }
++            }
++        }
++        Ok(answer)
++    }
++
++    pub(in crate::dqn) fn loss(
++        &self,
++        data: &Batch,
++        online: &crate::Mlp,
++        target: Target<'_, crate::Mlp>,
++        joint: Option<&Tensor<2>>,
++        cache: &mut std::collections::BTreeMap<usize, Tensor<2>>,
++    ) -> Result<Tensor<1>, Error> {
++        use burn::module::Module;
++        let live = data.successors.as_ref().ok_or(Error::Output)?;
++        let super::Support::Order(ranks) = &live.support else {
++            return Err(Error::Output);
++        };
++        let (frozen, copied) = match target {
++            Target::Independent(net) => (net, false),
++            Target::Synchronized(net) => (net, true),
++        };
++        if let Some(rows) = &self.input {
++            cache.insert(self.first, forward(frozen, rows.clone())?);
++        }
++        let table = cache.get(&self.first).ok_or(Error::Output)?;
++        let (scores, selector, start) = if let Some(rows) = joint {
++            let n = data.actions.current.dims()[0];
++            let (scores, selector) = online.forward_block(rows, n).ok_or(Error::Output)?;
++            if copied
++                || live.selector != Rule::Double
++                || !scores.is_tracked()
++                || selector.is_autodiff()
++            {
++                return Err(Error::Output);
++            }
++            (Some(scores), Some(selector), n)
++        } else if !copied && live.selector == Rule::Double {
++            (None, Some(forward(&online.valid(), live.next.clone())?), 0)
++        } else {
++            (None, None, 0)
++        };
++        let edges = crate::_backup::Edges {
++            reward: &data.base,
++            discount: &live.weights,
++            restore: live.restore.as_ref(),
++        };
++        let targets = crate::_cube::root::first_mapped(
++            table,
++            selector.as_ref(),
++            ranks,
++            Some(edges),
++            start,
++            Some(&self.indices),
++        )
++        .ok_or(Error::Output)?;
++        match scores {
++            Some(y) => data.actions.score_loss(y, targets, None),
++            None => data.actions.loss(online, targets, None),
++        }
++    }
++}
+diff --git a/crates/burn/src/_cube/root.rs b/crates/burn/src/_cube/root.rs
+index f6b9516..ec2ae98 100644
+--- a/crates/burn/src/_cube/root.rs
++++ b/crates/burn/src/_cube/root.rs
+@@ -21,6 +21,7 @@ fn first_kernel(
+     order: LinearView<'_, i32>,
+     edge: Sequence<LinearView<'_, f32>>,
+     restore: Sequence<LinearView<'_, i32>>,
++    remap: Sequence<LinearView<'_, i32>>,
+     out: &mut [f32],
+     #[comptime] separate: bool,
+ ) {
+@@ -53,6 +54,18 @@ fn first_kernel(
+         }
+         let start = child * width as usize;
+         let end = start + width as usize;
++        let payoff_start = if comptime!(remap.len() == 1) {
++            let table = remap.index(0usize).read_checked(child) as usize;
++            if table >= roots as usize {
++                if UNIT_POS_PLANE == 0 {
++                    out[row] = f32::reinterpret(0x7fc00000u32);
++                }
++                terminate!();
++            }
++            table * width as usize
++        } else {
++            start
++        };
+         let lane = UNIT_POS_PLANE;
+         let mut i = start + lane as usize;
+         let mut best = (-f32::MAX).runtime();
+@@ -62,7 +75,7 @@ fn first_kernel(
+         while i < end {
+             let rank = order.read_checked(i);
+             if rank != i32::MAX {
+-                let y = critic.read_checked(i);
++                let y = critic.read_checked(payoff_start + (i - start));
+                 let x = if comptime!(separate) {
+                     selector.read_checked(i + selector_offset as usize)
+                 } else {
+@@ -115,6 +128,17 @@ pub(crate) fn first_maximum_at(
+     order: &BurnTensor<2, Int>,
+     edges: Option<Edges<'_>>,
+     start: usize,
++) -> Option<BurnTensor<2>> {
++    first_mapped(target, online, order, edges, start, None)
++}
++
++pub(crate) fn first_mapped(
++    target: &BurnTensor<2>,
++    online: Option<&BurnTensor<2>>,
++    order: &BurnTensor<2, Int>,
++    edges: Option<Edges<'_>>,
++    start: usize,
++    remap: Option<&BurnTensor<2, Int>>,
+ ) -> Option<BurnTensor<2>> {
+     let [roots, columns] = target.dims();
+     let end = start.checked_add(roots)?;
+@@ -150,6 +174,21 @@ pub(crate) fn first_maximum_at(
+     }
+     let mut link = SequenceArg::new();
+     let mut restore = SequenceArg::new();
++    let mut lookup = SequenceArg::new();
++    if let Some(ids) = remap {
++        if ids.dims()!=[roots,1]{
++            return None;
++        }
++        let ids = Cuda::indices(ids.clone().try_into_primitive::<Cuda>().ok()?)?;
++        if ids.dtype != DType::I32
++            || ids.device != target.device
++            || ids.meta.is_tiled()
++            || ids.handle.size() > u64::from(u32::MAX)
++        {
++            return None;
++        }
++        lookup.push(ids.into_linear_view());
++    }
+     if let Some(edges) = edges {
+         for tensor in [edges.reward, edges.discount] {
+             let column = raw(tensor)?;
+@@ -192,6 +231,7 @@ pub(crate) fn first_maximum_at(
+         order.into_linear_view(),
+         link,
+         restore,
++        lookup,
+         out.clone().into_buffer_arg(),
+         separate,
+     );
+diff --git a/crates/burn/src/dqn/_batch.rs b/crates/burn/src/dqn/_batch.rs
+index bdaf191..1865db1 100644
+--- a/crates/burn/src/dqn/_batch.rs
++++ b/crates/burn/src/dqn/_batch.rs
+@@ -355,7 +355,7 @@ impl Replay {
+ 
+ #[cfg(all(feature = "profile-graph", feature = "cube-lt"))]
+ #[path = "../../bench/q_control/joint.rs"]
+-mod joint;
++pub(super) mod joint;
+ 
+ #[cfg(feature = "profile-rolling")]
+ #[path = "../../bench/q_control/rolling/batch.rs"]

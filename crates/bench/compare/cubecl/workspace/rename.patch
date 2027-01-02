@@ -1,0 +1,398 @@
+--- a/burn/bench/q_control.rs
++++ b/burn/bench/q_control.rs
+@@ -23,4 +23,5 @@
+ mod timing;
+
++use burn::tensor::{Tensor, TensorData};
+ use mcts::root::Rule;
+ use mcts_burn::Network;
+@@ -29,5 +30,4 @@
+     dqn::{PreparedBatch, Update},
+ };
+-use burn::tensor::{Tensor, TensorData};
+ use problem::Problem;
+ use protocol::{Boundary, Engine, Inference, Method, Request, Spec, emit};
+@@ -91,9 +91,6 @@
+             mode => {
+                 let capture = mode != Inference::Reuse;
+-                let run = mcts_burn::profile::Predictor::new(
+-                    &_model.export()?,
+-                    host.clone(),
+-                    capture,
+-                )?;
++                let run =
++                    mcts_burn::profile::Predictor::new(&_model.export()?, host.clone(), capture)?;
+                 Self::Buffered {
+                     run: Box::new(std::cell::RefCell::new(run)),
+--- a/burn/bench/q_control/graph.rs
++++ b/burn/bench/q_control/graph.rs
+@@ -3,6 +3,6 @@
+ use super::{Dqn, DqnConfig, PreparedBatch, Update};
+ use crate::{_capture::Recording, Device, Error, Mlp, MlpWeights};
++use burn::tensor::Tensor;
+ use mcts::rl::Discrete;
+-use burn::tensor::Tensor;
+
+ /// Benchmark contract for a fresh fit. Only host copies of a completed
+@@ -252,9 +252,9 @@
+         dqn::{Dqn, DqnConfig, profile::FixedReplay},
+     };
++    use burn::{module::Module, tensor::Tensor};
+     use mcts::{
+         rl::{Discrete, Step, Transition},
+         root::Rule::Argmax,
+     };
+-    use burn::{module::Module, tensor::Tensor};
+
+     let d = Device::cuda(0);
+--- a/burn/bench/q_control/joint.rs
++++ b/burn/bench/q_control/joint.rs
+@@ -100,8 +100,4 @@
+         dqn::{_batch::Batch, DqnConfig},
+     };
+-    use mcts::{
+-        rl::{Discrete, Step, Transition},
+-        root::Rule::Argmax,
+-    };
+     use burn::backend::Cuda;
+     use cubecl::{cuda::CudaRuntime, server::ServerError};
+@@ -109,4 +105,8 @@
+     use cubecl_environment::{backtrace::BackTrace, stream::StreamId};
+     use cubecl_server::{runtime::Runtime, stream::ExecuteScope};
++    use mcts::{
++        rl::{Discrete, Step, Transition},
++        root::Rule::Argmax,
++    };
+
+     type Server = <CudaRuntime as Runtime>::Server;
+--- a/burn/bench/q_control/rolling/inputs.rs
++++ b/burn/bench/q_control/rolling/inputs.rs
+@@ -6,6 +6,6 @@
+     dqn::{DqnConfig, Row, Rule},
+ };
++use burn::tensor::TensorData;
+ use mcts::rl::{Discrete, End, Step};
+-use burn::tensor::TensorData;
+
+ fn rows() -> [Row<[f32; 2], ()>; 3] {
+--- a/burn/bench/q_control/rolling/tests.rs
++++ b/burn/bench/q_control/rolling/tests.rs
+@@ -1,9 +1,9 @@
+ use super::*;
+ use crate::dqn::{Dqn, Rule};
++use cubecl_environment::stream::StreamId;
+ use mcts::{
+     rl::{Discrete, Step, Transition},
+     root::Rule::Argmax,
+ };
+-use cubecl_environment::stream::StreamId;
+
+ fn same_update(actual: Update, expected: Update) {
+--- a/burn/src/_capture/workspace.rs
++++ b/burn/src/_capture/workspace.rs
+@@ -51,5 +51,5 @@
+     use crate::_cube::Import;
+     use burn::{backend::Cuda, tensor::Tensor};
+-    if !crate::cuda_tests_enabled() {
++    if std::env::var("MCTS_TEST_CUDA").as_deref() != Ok("1") {
+         return Ok(());
+     }
+--- a/burn/src/_checkpoint.rs
++++ b/burn/src/_checkpoint.rs
+@@ -55,11 +55,8 @@
+ /// A snapshot of a learner at an update boundary. Contains the model, Adam state, and any target network and sync counter. The caller owns the environment, feature encoding, replay buffer, and random streams.
+ ///
+-/// Use checkpoints from a trusted run with the same architecture, feature meanings, frozen parameters, and training configuration. Older records without a trainability mask rely on the restore template to choose which parameters train.
+-///
+-/// Burn reconstructs Adam on its default device. Checkpoint creation and restoration reject trained moments outside that device's default floating-point type. Use Burn's module records directly to transfer weights alone.
++/// Use checkpoints from a trusted run with the same architecture, feature meanings, and training configuration. Burn reconstructs Adam on its default device. Saved moments must match both the parameter type and that device's default floating-point type. Use Burn's module records directly to transfer weights alone.
+ #[derive(Clone)]
+ pub struct Checkpoint {
+     spec: Spec,
+-    trainable: Option<String>,
+     updates: u64,
+     weights: Bytes,
+@@ -124,31 +121,4 @@
+ fn weights(model: &impl Module) -> Result<Bytes, RecordError> {
+     Ok(model.clone().into_record().into_bytes()?.shared())
+-}
+-
+-// Burn restores the parameter IDs from the file but takes gradient flags from
+-// the template. Compare in module traversal order, independently of those IDs.
+-fn trainability(model: &impl Module) -> String {
+-    struct Mask(String);
+-    impl burn::module::ModuleVisitor for Mask {
+-        fn visit_float<const D: usize>(
+-            &mut self,
+-            param: &burn::module::Param<burn::tensor::Tensor<D>>,
+-        ) {
+-            self.0.push(if param.is_require_grad() { '1' } else { '0' });
+-        }
+-    }
+-    let mut mask = Mask(String::new());
+-    model.visit(&mut mask);
+-    mask.0
+-}
+-
+-fn check_precision(moments: &[Tensor]) -> Result<(), RecordError> {
+-    if !moments.is_empty() {
+-        let dtype = DType::from(burn::tensor::Device::default().settings().float_dtype);
+-        if moments.iter().any(|m| m.dtype != dtype) {
+-            return Err(invalid("restoring Adam would change the stored precision"));
+-        }
+-    }
+-    Ok(())
+ }
+
+@@ -257,5 +227,10 @@
+     // Burn 0.22 loads moments on Device::default() with its default
+     // precision. Check after materialization so settings are initialized.
+-    check_precision(&moments)?;
++    if !moments.is_empty() {
++        let dtype = DType::from(burn::tensor::Device::default().settings().float_dtype);
++        if moments.iter().any(|m| m.dtype != dtype) {
++            return Err(invalid("restoring Adam would change the stored precision"));
++        }
++    }
+     if optimizer.to_record().len() != moments.len() {
+         return Err(invalid("incomplete Adam state"));
+@@ -275,14 +250,9 @@
+             return Err(invalid("inconsistent learner records"));
+         }
+-        // Inspect the encoded tensor descriptors, including only parameters
+-        // with Adam state. The reader borrows views of the shared byte buffer.
+-        let optimizer = optimizer.into_bytes()?.shared();
+-        check_precision(&Reader::from_bytes(optimizer.clone())?.into_tensors()?)?;
+         Ok(Self {
+             spec,
+-            trainable: Some(trainability(model)),
+             updates,
+             weights: weights(model)?,
+-            optimizer,
++            optimizer: optimizer.into_bytes()?.shared(),
+             target: target.map(weights).transpose()?,
+         })
+@@ -301,7 +271,4 @@
+             .with_metadata("learner", self.spec.kind.name())
+             .with_scalar("updates", self.updates.into());
+-        if let Some(mask) = &self.trainable {
+-            writer = writer.with_metadata("trainable", mask);
+-        }
+         for (k, v) in &self.spec.settings {
+             writer = writer.with_scalar(k, *v);
+@@ -356,5 +323,4 @@
+                 .ok_or_else(|| invalid("missing learner"))?,
+         )?;
+-        let trainable = metadata.get("trainable").cloned();
+         let mut settings = reader.scalars().clone();
+         let updates = settings
+@@ -382,5 +348,4 @@
+         Ok(Self {
+             spec: Spec { kind, settings },
+-            trainable,
+             updates,
+             weights,
+@@ -399,11 +364,4 @@
+                 "learner, network dimensions, or training settings differ",
+             ));
+-        }
+-        if self
+-            .trainable
+-            .as_ref()
+-            .is_some_and(|mask| *mask != trainability(model))
+-        {
+-            return Err(invalid("frozen parameters differ from the checkpoint"));
+         }
+         let online = model
+--- a/burn/src/_checkpoint/tests.rs
++++ b/burn/src/_checkpoint/tests.rs
+@@ -349,18 +349,4 @@
+
+ #[test]
+-fn records_without_trainability_metadata_remain_readable() -> Result<(), Box<dyn std::error::Error>>
+-{
+-    let mut original = trained(77)?;
+-    let mut record = original.checkpoint()?;
+-    record.trainable = None;
+-    let mut resumed = trained(23)?;
+-    resumed.restore(&Checkpoint::from_bytes(record.to_bytes()?)?)?;
+-    let item = row(0.5, 0, 1.);
+-    assert_eq!(resumed.update(&[&item])?, original.update(&[&item])?);
+-    assert_eq!(resumed.model().export()?, original.model().export()?);
+-    Ok(())
+-}
+-
+-#[test]
+ fn serialized_moments_respect_their_precision_and_sign() -> Result<(), RecordError> {
+     use burn::tensor::{bf16, f16};
+--- a/burn/src/_cube/convolution/tests.rs
++++ b/burn/src/_cube/convolution/tests.rs
+@@ -9,5 +9,5 @@
+
+ fn device() -> Option<Device> {
+-    if !crate::cuda_tests_enabled() {
++    if std::env::var("MCTS_TEST_CUDA").as_deref() != Ok("1") {
+         return None;
+     }
+--- a/burn/src/_network/rectifier.rs
++++ b/burn/src/_network/rectifier.rs
+@@ -195,5 +195,5 @@
+     #[test]
+     fn forward_and_adjoint_match_burn_on_permuted_feature_maps() {
+-        if !crate::cuda_tests_enabled() {
++        if std::env::var("MCTS_TEST_CUDA").as_deref() != Ok("1") {
+             return;
+         }
+--- a/burn/src/dqn.rs
++++ b/burn/src/dqn.rs
+@@ -6,8 +6,8 @@
+ pub use crate::ScorePolicy as QPolicy;
+ use crate::{Device, Error, Network};
++use burn::optim::ModuleOptimizer;
+ use mcts::rl::control::{Behavior, DecisionRule, Error as DataError};
+ use mcts::rl::{Discrete, Transition};
+ use mcts::root::Rule as RootRule;
+-use burn::optim::ModuleOptimizer;
+
+ mod _batch;
+@@ -324,5 +324,5 @@
+     /// # Errors
+     ///
+-    /// Reports encoding errors and Adam moments that cannot be restored at their saved precision.
++    /// Reports any failure while encoding a Burn record.
+     pub fn checkpoint(&self) -> Result<crate::Checkpoint, crate::RecordError> {
+         crate::Checkpoint::capture(
+--- a/burn/src/dqn/_batch.rs
++++ b/burn/src/dqn/_batch.rs
+@@ -8,7 +8,7 @@
+ use crate::_network::{append, forward, matrix};
+ use crate::{Device, Error, Network};
++use burn::tensor::{Bool, Int, Tensor, TensorData};
+ use mcts::rl::control::Error as DataError;
+ use mcts::root::BranchRule;
+-use burn::tensor::{Bool, Int, Tensor, TensorData};
+
+ fn count<T>(rows: usize, width: usize) -> Result<usize, Error> {
+--- a/burn/src/dqn/_tests/_rules.rs
++++ b/burn/src/dqn/_tests/_rules.rs
+@@ -205,6 +205,6 @@
+ fn ordered_heads_match_depth_one_roots_across_warp_boundaries() -> Result<(), Error> {
+     use super::super::_batch::Support;
++    use burn::tensor::{Int, TensorData};
+     use mcts::root::masked_argmax;
+-    use burn::tensor::{Int, TensorData};
+     let dev = device();
+     for width in [1usize, 3, 31, 32, 33, 67, 257] {
+--- a/burn/src/latent.rs
++++ b/burn/src/latent.rs
+@@ -9,4 +9,7 @@
+ use crate::{Checkpoint, Device, Error, RecordError};
+ use _batch::Targets;
++use burn::module::Module;
++use burn::nn::Linear;
++use burn::optim::ModuleOptimizer;
+ pub use mcts::rl::latent::{Shape, Turn, Weights};
+ use mcts::rl::{
+@@ -16,7 +19,4 @@
+ use mcts::rng::Rng;
+ use mcts::utility::Utility;
+-use burn::module::Module;
+-use burn::nn::Linear;
+-use burn::optim::ModuleOptimizer;
+
+ mod _batch;
+--- a/burn/src/lib.rs
++++ b/burn/src/lib.rs
+@@ -43,7 +43,7 @@
+ //! ```
+
+-use mcts::rl::control;
+ #[cfg(feature = "cuda")]
+ use llvm_sys as _;
++use mcts::rl::control;
+
+ pub use burn::tensor::Device;
+@@ -231,41 +231,2 @@
+
+ impl std::error::Error for Error {}
+-
+-#[cfg(all(
+-    test,
+-    feature = "cuda",
+-    any(feature = "cpu", feature = "cuda-graph", feature = "cube-linear")
+-))]
+-fn cuda_tests_enabled() -> bool {
+-    cuda_test_setting(|name| std::env::var_os(name))
+-}
+-
+-#[cfg(test)]
+-fn cuda_test_setting(read: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+-    read("MCTS_TEST_CUDA")
+-        .or_else(|| read("MCTS_TEST_CUDA"))
+-        .as_deref()
+-        == Some(std::ffi::OsStr::new("1"))
+-}
+-
+-#[test]
+-fn cuda_test_setting_prefers_the_new_variable_when_set() {
+-    for (current, legacy, enabled) in [
+-        (Some("1"), Some("0"), true),
+-        (Some("0"), Some("1"), false),
+-        (Some(""), Some("1"), false),
+-        (None, Some("1"), true),
+-        (None, Some("0"), false),
+-        (None, None, false),
+-    ] {
+-        assert_eq!(
+-            cuda_test_setting(|name| match name {
+-                "MCTS_TEST_CUDA" => current.map(Into::into),
+-                "MCTS_TEST_CUDA" => legacy.map(Into::into),
+-                _ => None,
+-            }),
+-            enabled,
+-            "current = {current:?}, legacy = {legacy:?}",
+-        );
+-    }
+-}
+--- a/burn/src/planning.rs
++++ b/burn/src/planning.rs
+@@ -6,6 +6,6 @@
+ use crate::_network::{check_rate, check_width};
+ use crate::{Device, Error, Network};
++use burn::optim::ModuleOptimizer;
+ use mcts::rl::training::Learner;
+-use burn::optim::ModuleOptimizer;
+
+ mod _batch;
+--- a/burn/src/ppo.rs
++++ b/burn/src/ppo.rs
+@@ -12,7 +12,7 @@
+ use crate::_network::{check_rate, check_width};
+ use crate::{Device, Error, Network};
++use burn::optim::ModuleOptimizer;
+ use mcts::rl::returns::ReturnPlan;
+ use mcts::rng::Rng;
+-use burn::optim::ModuleOptimizer;
+ use std::sync::Arc;
+
+--- a/burn/src/supervised.rs
++++ b/burn/src/supervised.rs
+@@ -24,8 +24,8 @@
+ use crate::_parallel::{Devices, Partition};
+ use crate::{Checkpoint, Device, Error, Network, RecordError};
+-use mcts::learning::Learner;
+ use burn::optim::ModuleOptimizer;
+ use burn::tensor::Tensor;
+ use heads::Heads;
++use mcts::learning::Learner;
+
+ mod heads;
+--- a/burn/src/supervised/tests.rs
++++ b/burn/src/supervised/tests.rs
+@@ -409,5 +409,5 @@
+ #[test]
+ fn cuda_matches_flex_across_prepared_batches_and_an_adam_restart() -> TestResult {
+-    if !crate::cuda_tests_enabled() {
++    if std::env::var("MCTS_TEST_CUDA").as_deref() != Ok("1") {
+         return Ok(());
+     }

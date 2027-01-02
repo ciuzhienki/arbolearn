@@ -1,0 +1,444 @@
+diff --git a/burn/src/_capture.rs b/burn/src/_capture.rs
+--- a/burn/src/_capture.rs
++++ b/burn/src/_capture.rs
+@@ -235,5 +235,7 @@
+ /// The captured weights do not change when training continues.
+ ///
+-/// `rows` sets the graph capacity. Longer requests split in order. Row-independent networks transfer only live rows in a short final block. Other networks repeat valid rows and discard the extra outputs. A capture and all its clones share buffers on one thread.
++/// `rows` fixes the number of live inputs per forward pass. Longer requests
++/// split in order. Shorter ones repeat valid rows, then discard their extra
++/// outputs. A capture and all its clones share buffers on one thread.
+ pub trait PrepareCudaGraph {
+     /// The same evaluator or policy with a recorded network.
+@@ -257,7 +259,4 @@
+ // No user-defined forward or shared, mutable tensor can enter the capture.
+ pub(crate) trait Snapshot: Network {
+-    // A live output must be independent of every other input row, even when an earlier batch left a NaN or infinity in the unused suffix.
+-    const INDEPENDENT_ROWS: bool = false;
+-
+     fn snapshot(&self, device: &Device) -> Result<Self, Error>;
+ }
+@@ -308,23 +307,15 @@
+     }
+
+-    pub(crate) fn score(&self, data: Vec<f32>, _: &Device) -> Result<Vec<f32>, Error>
+-    where
+-        M: Snapshot,
+-    {
+-        if data.is_empty() || self.inputs == 0 || !data.len().is_multiple_of(self.inputs) {
++    pub(crate) fn score(&self, data: Vec<f32>, _: &Device) -> Result<Vec<f32>, Error> {
++        if data.len() != self.rows * self.inputs {
+             return Err(Error::Dimensions);
+         }
+-        let rows = data.len() / self.inputs;
+-        let data = TensorData::new(data, [rows, self.inputs]);
++        let data = TensorData::new(data, [self.rows, self.inputs]);
+         let mut runner = self
+             .runner
+             .try_borrow_mut()
+             .map_err(|_| Error::Cuda("re-entering a captured predictor"))?;
+-        let output = if rows == self.rows {
+-            runner.predict(Some(data))?
+-        } else {
+-            runner.predict_prefix(data)?
+-        };
+-        if !crate::_network::all_finite(&output) {
++        let output = runner.predict(Some(data))?;
++        if !output.iter().all(|v| v.is_finite()) {
+             return Err(Error::Output);
+         }
+diff --git a/burn/src/_capture/predict.rs b/burn/src/_capture/predict.rs
+--- a/burn/src/_capture/predict.rs
++++ b/burn/src/_capture/predict.rs
+@@ -7,5 +7,5 @@
+ use burn::{
+     backend::{Cuda, DType},
+-    tensor::{Tensor, TensorData, Transaction},
++    tensor::{Tensor, TensorData},
+ };
+ use burn_cubecl::tensor::CubeTensor;
+@@ -83,5 +83,5 @@
+             let batch = inputs.clone();
+             Some(Recording::new(&device, move || {
+-                crate::_network::forward(snapshot, batch.clone())
++                Ok(snapshot.forward(batch.clone()))
+             })?)
+         } else {
+@@ -98,52 +98,21 @@
+
+     pub fn predict(&mut self, refresh: Option<TensorData>) -> Result<Vec<f32>, Error> {
+-        self.run(refresh, None)
+-    }
+-
+-    // Only a private graph with independent rows can leave part of the previous input in place.
+-    pub(super) fn predict_prefix(&mut self, data: TensorData) -> Result<Vec<f32>, Error>
+-    where
+-        M: super::Snapshot,
+-    {
+-        let &[rows, _] = data.shape().as_slice() else {
+-            return Err(Error::Dimensions);
+-        };
+-        if !M::INDEPENDENT_ROWS
+-            || self.graph.is_none()
+-            || !(1..self.inputs.dims()[0]).contains(&rows)
+-        {
+-            return Err(Error::Dimensions);
+-        }
+-        self.run(Some(data), Some(rows))
+-    }
+-
+-    fn run(
+-        &mut self,
+-        refresh: Option<TensorData>,
+-        prefix: Option<usize>,
+-    ) -> Result<Vec<f32>, Error> {
+         if let Some(graph) = &self.graph {
+             graph.check_stream()?;
+-            return graph.stream.executes(|| self.forward(refresh, prefix));
+-        }
+-        self.forward(refresh, prefix)
+-    }
+-
+-    fn forward(
+-        &mut self,
+-        refresh: Option<TensorData>,
+-        prefix: Option<usize>,
+-    ) -> Result<Vec<f32>, Error> {
++            return graph.stream.executes(|| self.forward(refresh));
++        }
++        self.forward(refresh)
++    }
++
++    fn forward(&mut self, refresh: Option<TensorData>) -> Result<Vec<f32>, Error> {
+         if let Some(data) = refresh {
+-            let [capacity, width] = self.inputs.dims();
+-            let rows = prefix.unwrap_or(capacity);
+-            if data.dtype() != DType::F32 || data.shape().as_slice() != [rows, width] {
++            if data.dtype() != DType::F32 || data.shape().as_slice() != self.inputs.dims() {
+                 return Err(Error::Dimensions);
+             }
+-            // Construction checked and initialized the full extent. The client writes exactly the supplied bytes to the same handle.
++            // Same stream, same device pointer, exactly one matrix of new data.
+             let bytes = data.into_bytes();
+-            if self.storage.size_in_used() != (capacity * width * size_of::<f32>()) as u64
+-                || bytes.len() != rows * width * size_of::<f32>()
+-            {
++            // A Handle covers an aligned allocation. Its offsets delimit
++            // the actual matrix, excluding the allocator's trailing padding.
++            if self.storage.size_in_used() != bytes.len() as u64 {
+                 return Err(Error::Dimensions);
+             }
+@@ -151,19 +120,14 @@
+         }
+         let download = |output: Tensor<2>| {
+-            let data = if let Some(rows) = prefix {
+-                let [data]: [TensorData; 1] = Transaction::default()
+-                    .register(output.narrow(0, 0, rows))
+-                    .try_execute()
+-                    .map_err(|_| Error::Output)?
+-                    .try_into()
+-                    .map_err(|_| Error::Output)?;
+-                data
+-            } else {
+-                output.try_into_data().map_err(|_| Error::Output)?
+-            };
+-            data.try_into_vec::<f32>().map_err(|_| Error::Output)
++            output
++                .try_into_data()
++                .map_err(|_| Error::Output)?
++                .try_into_vec::<f32>()
++                .map_err(|_| Error::Output)
+         };
+         if let Some(graph) = &mut self.graph {
+-            // SAFETY: The model and inputs stay private to the recording thread until graph drop. Both reads materialize a nonempty result on the same stream and wait for the whole replay.
++            // SAFETY: This owner and the graph are confined to the recording
++            // thread. The model and input are private, held until graph drop.
++            // download materializes all nonempty data before returning.
+             unsafe {
+                 graph.read_with(
+@@ -185,141 +149,4 @@
+ mod tests {
+     use super::*;
+-
+-    #[test]
+-    fn prefix_refresh_preserves_the_suffix_and_public_shape() -> Result<(), Error> {
+-        use cubecl_environment::stream::StreamId;
+-        let d = Device::cuda(0);
+-        if !crate::_cube::eager_cuda(&d) {
+-            return Ok(());
+-        }
+-        let weights = Mlp::new(3, 5, 7, &d, 91)?.export()?;
+-        let data = |n: usize, value: f32| TensorData::new(vec![value; n * 3], [n, 3]);
+-        let mut runner = Predictor::new(&weights, data(5, 1.), true)?;
+-        let mut previous = runner.predict(None)?;
+-        for invalid in [0, 5, 6] {
+-            assert_eq!(
+-                runner.predict_prefix(data(invalid, 2.)),
+-                Err(Error::Dimensions)
+-            );
+-        }
+-        for invalid in [
+-            TensorData::new(vec![2f32; 4], [1, 4]),
+-            TensorData::new(vec![2i32; 3], [1, 3]),
+-        ] {
+-            assert_eq!(runner.predict_prefix(invalid), Err(Error::Dimensions));
+-        }
+-        assert_eq!(runner.predict(Some(data(1, 2.))), Err(Error::Dimensions));
+-        let other = StreamId::allocate();
+-        if other != StreamId::current() {
+-            assert!(matches!(
+-                other.executes(|| runner.predict_prefix(data(1, 3.))),
+-                Err(Error::Cuda(_))
+-            ));
+-        }
+-        assert_eq!(runner.predict(None)?, previous);
+-        let mut inputs = [1.; 15];
+-        for rows in [1, 3, 2, 4] {
+-            let value = 1. + rows as f32;
+-            let head = runner.predict_prefix(data(rows, value))?;
+-            let full = runner.predict(None)?;
+-            assert_eq!(head, &full[..rows * 7]);
+-            assert_eq!(&full[rows * 7..], &previous[rows * 7..]);
+-            inputs[..rows * 3].fill(value);
+-            assert_eq!(
+-                runner
+-                    .inputs
+-                    .clone()
+-                    .try_into_vec_as::<f32>()
+-                    .map_err(|_| Error::Output)?,
+-                inputs
+-            );
+-            previous = full;
+-        }
+-        Ok(())
+-    }
+-
+-    #[test]
+-    fn only_independent_rows_can_ignore_a_stale_nan() -> Result<(), Error> {
+-        use crate::{_capture::Snapshot, _inference::Inference};
+-        use burn::module::Module;
+-
+-        #[derive(Module, Debug)]
+-        struct Coupled {
+-            dense: Mlp,
+-        }
+-
+-        impl Network for Coupled {
+-            fn inputs(&self) -> usize {
+-                1
+-            }
+-            fn outputs(&self) -> usize {
+-                1
+-            }
+-            fn forward(&self, input: Tensor<2>) -> Tensor<2> {
+-                let x = self.dense.forward(input);
+-                x.clone() + x.sum_dim(0)
+-            }
+-        }
+-
+-        impl Snapshot for Coupled {
+-            fn snapshot(&self, device: &Device) -> Result<Self, Error> {
+-                Ok(Self {
+-                    dense: self.dense.snapshot(device)?,
+-                })
+-            }
+-        }
+-
+-        let d = Device::cuda(0);
+-        if !crate::_cube::eager_cuda(&d) {
+-            return Ok(());
+-        }
+-        // The head computes 0 * relu(2x) + relu(x). The largest finite input gives 0 * infinity and a NaN.
+-        let model = Mlp::from_weights(
+-            &MlpWeights {
+-                inputs: 1,
+-                hidden: 2,
+-                outputs: 1,
+-                data: vec![2., 1., 0., 0., 0., 1., 0.],
+-            },
+-            &d,
+-        )?
+-        .with_reductions();
+-        let direct = Inference::new(&model, &d).capture(0, 3)?;
+-        assert_eq!(direct.scores(vec![1., 2., f32::MAX]), Err(Error::Output));
+-        assert_eq!(direct.scores(vec![3.])?, [3.]);
+-        assert_eq!(direct.scores(vec![4., 5.])?, [4., 5.]);
+-        {
+-            let runner = direct.model.runner.borrow();
+-            let output = runner
+-                .graph
+-                .as_ref()
+-                .unwrap()
+-                .output
+-                .clone()
+-                .try_into_vec_as::<f32>()
+-                .map_err(|_| Error::Output)?;
+-            assert!(output[2].is_nan());
+-        }
+-        assert_eq!(
+-            direct.scores(vec![1., 2., 3., 4., f32::MAX]),
+-            Err(Error::Output)
+-        );
+-        assert_eq!(direct.scores(vec![9.])?, [9.]);
+-        assert_eq!(
+-            direct.scores(vec![6., 7., 8., 2., 4.])?,
+-            [6., 7., 8., 2., 4.]
+-        );
+-        let coupled = Inference::new(&Coupled { dense: model }, &d).capture(0, 3)?;
+-        assert_eq!(
+-            coupled.model.score(vec![2., 4.], &d),
+-            Err(Error::Dimensions)
+-        );
+-        // A tail [2, 4] repeats its first row after [6, 7, 8].
+-        assert_eq!(
+-            coupled.scores(vec![6., 7., 8., 2., 4.])?,
+-            [27., 28., 29., 10., 12.]
+-        );
+-        Ok(())
+-    }
+
+     #[test]
+@@ -397,12 +224,5 @@
+                 .forward(Tensor::from_data(data.clone(), &d))
+                 .into_data();
+-            let rows = if offset == 3 { 2 } else { 1 };
+-            let short = TensorData::new(
+-                data.as_slice::<f32>().unwrap()[..rows * 30].to_vec(),
+-                [rows, 30],
+-            );
+-            let head = graph.predict_prefix(short).unwrap();
+             let now = graph.predict(Some(data)).unwrap();
+-            assert_eq!(head, &now[..rows * 18]);
+             assert_eq!(now.len(), 3 * 18);
+             for (a, b) in now.iter().zip(expected.as_slice::<f32>().unwrap()) {
+diff --git a/burn/src/_inference.rs b/burn/src/_inference.rs
+--- a/burn/src/_inference.rs
++++ b/burn/src/_inference.rs
+@@ -16,8 +16,5 @@
+     Padded(usize),
+     #[cfg(feature = "cuda-graph")]
+-    Captured {
+-        rows: usize,
+-        independent: bool,
+-    },
++    Captured(usize),
+ }
+
+@@ -58,8 +55,5 @@
+         let graph = crate::Captured::new(&self.model, ordinal, rows)?;
+         let mut head = self.prepared(graph, crate::Captured::score);
+-        head.batching = Batching::Captured {
+-            rows,
+-            independent: M::INDEPENDENT_ROWS,
+-        };
++        head.batching = Batching::Captured(rows);
+         head.device = Device::cuda(ordinal);
+         Ok(head)
+@@ -86,5 +80,5 @@
+         )?;
+         #[cfg(feature = "cuda-graph")]
+-        if let Batching::Captured { rows: n, .. } = self.batching {
++        if let Batching::Captured(n) = self.batching {
+             return if rows == n {
+                 Ok(())
+@@ -129,5 +123,5 @@
+             Batching::Padded(n) => n,
+             #[cfg(feature = "cuda-graph")]
+-            Batching::Captured { rows, .. } => rows,
++            Batching::Captured(n) => n,
+         };
+         let size = rows * self.inputs;
+@@ -147,12 +141,4 @@
+     fn block(&self, mut data: Vec<f32>, rows: usize) -> Result<Vec<f32>, Error> {
+         let count = data.len() / self.inputs;
+-        // Other networks can mix rows or be undefined on a zero input.
+-        #[cfg(feature = "cuda-graph")]
+-        let rows = match self.batching {
+-            Batching::Captured {
+-                independent: true, ..
+-            } => count,
+-            _ => rows,
+-        };
+         let size = rows * self.inputs;
+         let required = rows.checked_mul(self.outputs).ok_or(Error::Dimensions)?;
+diff --git a/burn/src/_network.rs b/burn/src/_network.rs
+--- a/burn/src/_network.rs
++++ b/burn/src/_network.rs
+@@ -314,6 +314,4 @@
+ #[cfg(feature = "cuda-graph")]
+ impl crate::_capture::Snapshot for Mlp {
+-    const INDEPENDENT_ROWS: bool = true;
+-
+     fn snapshot(&self, device: &Device) -> Result<Self, Error> {
+         let mut model = Self::from_weights(&self.export()?, device)?;
+@@ -380,9 +378,4 @@
+ }
+
+-// Whole host buffers normally contain finite values. The bitwise fold lets the compiler check several lanes at once.
+-pub(crate) fn all_finite(values: &[f32]) -> bool {
+-    values.iter().fold(true, |ok, x| ok & x.is_finite())
+-}
+-
+ pub(crate) fn read<const D: usize>(output: Tensor<D>) -> Result<Vec<f32>, Error> {
+     let values = output
+@@ -391,5 +384,5 @@
+         .try_into_vec::<f32>()
+         .map_err(|_| Error::Output)?;
+-    if all_finite(&values) {
++    if values.iter().all(|v| v.is_finite()) {
+         Ok(values)
+     } else {
+@@ -427,19 +420,4 @@
+ mod tests {
+     use super::*;
+-    #[test]
+-    fn finite_scan_checks_each_lane_and_the_tail() {
+-        let mut data = [f32::from_bits(1); 129];
+-        data[..4].copy_from_slice(&[f32::MIN, f32::MAX, 0., -0.]);
+-        assert!(all_finite(&[]) && all_finite(&data));
+-        for i in 0..data.len() {
+-            let saved = data[i];
+-            for x in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+-                data[i] = x;
+-                assert!(!all_finite(&data));
+-            }
+-            data[i] = saved;
+-        }
+-    }
+-
+     #[test]
+     fn an_imported_mlp_preserves_biases_and_checks_the_whole_buffer() {
+diff --git a/burn/src/_parallel.rs b/burn/src/_parallel.rs
+--- a/burn/src/_parallel.rs
++++ b/burn/src/_parallel.rs
+@@ -262,5 +262,5 @@
+             let row = row.convert::<f32>();
+             let losses = row.as_slice::<f32>().map_err(|_| Error::Output)?;
+-            if !crate::_network::all_finite(losses) {
++            if !losses.iter().all(|loss| loss.is_finite()) {
+                 return Err(Error::NonFiniteLoss);
+             }
+diff --git a/burn/src/_residual.rs b/burn/src/_residual.rs
+--- a/burn/src/_residual.rs
++++ b/burn/src/_residual.rs
+@@ -3,5 +3,5 @@
+ #[cfg(feature = "cube-linear")]
+ use crate::_network::rectifier::relu;
+-use crate::_network::{all_finite, check_width, dense, heads, read};
++use crate::_network::{check_width, dense, heads, read};
+ use crate::{Device, Error, Network};
+ use burn::module::{Module, Param};
+@@ -39,5 +39,5 @@
+             return Err(Error::Dimensions);
+         }
+-        if !all_finite(weights) {
++        if !weights.iter().fold(true, |ok, x| ok & x.is_finite()) {
+             return Err(Error::Output);
+         }
+@@ -214,6 +214,4 @@
+ #[cfg(feature = "cuda-graph")]
+ impl crate::_capture::Snapshot for ResidualNet {
+-    const INDEPENDENT_ROWS: bool = true;
+-
+     fn snapshot(&self, device: &Device) -> Result<Self, Error> {
+         let mut model = Self::from_weights(self.config, &self.export()?, device)?;

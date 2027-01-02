@@ -1,0 +1,424 @@
+diff --git a/burn/src/_capture/predict.rs b/burn/src/_capture/predict.rs
+index a76d8bf..a6aa490 100644
+--- a/burn/src/_capture/predict.rs
++++ b/burn/src/_capture/predict.rs
+@@ -97,38 +97,81 @@ impl<M: Network> Predictor<M> {
+     }
+ 
+     pub fn predict(&mut self, refresh: Option<TensorData>) -> Result<Vec<f32>, Error> {
++        let rows = self.inputs.dims()[0];
+         if let Some(graph) = &self.graph {
+             graph.check_stream()?;
+-            return graph.stream.executes(|| self.forward(refresh));
++            return graph.stream.executes(|| self.forward(refresh, rows));
+         }
+-        self.forward(refresh)
++        self.forward(refresh, rows)
+     }
+ 
+-    fn forward(&mut self, refresh: Option<TensorData>) -> Result<Vec<f32>, Error> {
++    // Only Captured uses this route, on a graph whose full matrix was
++    // initialized before warmup. The public predictor still requires full data.
++    pub(super) fn predict_prefix(&mut self, data: TensorData) -> Result<Vec<f32>, Error>
++    where
++        M: super::Snapshot,
++    {
++        let graph = self.graph.as_ref().ok_or(Error::Dimensions)?;
++        graph.check_stream()?;
++        let &[rows, _] = data.shape().as_slice() else {
++            return Err(Error::Dimensions);
++        };
++        if !M::INDEPENDENT_ROWS || !(1..self.inputs.dims()[0]).contains(&rows) {
++            return Err(Error::Dimensions);
++        }
++        graph.stream.executes(|| self.forward(Some(data), rows))
++    }
++
++    fn forward(&mut self, refresh: Option<TensorData>, rows: usize) -> Result<Vec<f32>, Error> {
++        let [capacity, width] = self.inputs.dims();
+         if let Some(data) = refresh {
+-            if data.dtype() != DType::F32 || data.shape().as_slice() != self.inputs.dims() {
++            if data.dtype() != DType::F32 || data.shape().as_slice() != [rows, width] {
+                 return Err(Error::Dimensions);
+             }
+-            // Same stream, same device pointer, exactly one matrix of new data.
++            // build checked the full extent and initialized every element.
++            // Client::write uses the byte length, retaining the original handle.
+             let bytes = data.into_bytes();
+-            // A Handle covers an aligned allocation. Its offsets delimit
+-            // the actual matrix, excluding the allocator's trailing padding.
+-            if self.storage.size_in_used() != bytes.len() as u64 {
++            if self.storage.size_in_used() != (capacity * width * size_of::<f32>()) as u64
++                || bytes.len() != rows * width * size_of::<f32>()
++            {
+                 return Err(Error::Dimensions);
+             }
+             self.client.write(&self.storage, bytes);
+         }
+         let download = |output: Tensor<2>| {
+-            output
+-                .try_into_data()
+-                .map_err(|_| Error::Output)?
+-                .try_into_vec::<f32>()
+-                .map_err(|_| Error::Output)
++            let read = |full: Tensor<2>| {
++                full.try_into_data()
++                    .map_err(|_| Error::Output)?
++                    .try_into_vec::<f32>()
++                    .map_err(|_| Error::Output)
++            };
++            if rows == capacity {
++                return read(output);
++            }
++            let [n, cols] = output.dims();
++            if n != capacity || cols == 0 {
++                return Err(Error::Output);
++            }
++            if let Some(copy) = prefix_copy(&self.client, &output, rows)? {
++                let bytes = cubecl_environment::future::reader::read_sync(
++                    self.client.read_one_tensor_async(copy),
++                )
++                .map_err(|_| Error::Output)?;
++                return TensorData::try_from_bytes(bytes, [rows, cols], DType::F32)
++                    .map_err(|_| Error::Output)?
++                    .try_into_vec::<f32>()
++                    .map_err(|_| Error::Output);
++            }
++            // Use ordinary Burn materialization for an unsupported output layout.
++            let mut values = read(output)?;
++            values.truncate(rows.checked_mul(cols).ok_or(Error::Output)?);
++            Ok(values)
+         };
+         if let Some(graph) = &mut self.graph {
+             // SAFETY: This owner and the graph are confined to the recording
+             // thread. The model and input are private, held until graph drop.
+-            // download materializes all nonempty data before returning.
++            // A nonempty download waits for this replay before returning.
++            // Only row-independent snapshots can discard the suffix.
+             unsafe {
+                 graph.read_with(
+                     |launch| {
+@@ -145,10 +188,148 @@ impl<M: Network> Predictor<M> {
+     }
+ }
+ 
++// A narrower copy descriptor leaves the output tensor and its strides
++// unchanged. Tensor::narrow can require a separate device kernel when
++// the suffix byte length is not a multiple of the allocation alignment.
++fn prefix_copy(
++    client: &Client,
++    output: &Tensor<2>,
++    rows: usize,
++) -> Result<Option<cubecl::server::CopyDescriptor>, Error> {
++    let Some(x) = crate::_cube::raw(output) else {
++        return Ok(None);
++    };
++    let strides: &[usize] = x.meta.strides();
++    let &[pitch, 1] = strides else {
++        return Ok(None);
++    };
++    let [capacity, width] = output.dims();
++    if rows == 0
++        || rows > capacity
++        || x.handle.service != client.service_id()
++        || x.handle.stream != cubecl_environment::stream::StreamId::current()
++    {
++        return Err(Error::Output);
++    }
++    crate::_cube::f32_extent(
++        rows,
++        width,
++        pitch,
++        x.handle.size(),
++        x.handle.offset_start.unwrap_or(0),
++        x.handle.offset_end.unwrap_or(0),
++    )
++    .ok_or(Error::Output)?;
++    Ok(Some(cubecl::server::CopyDescriptor::new(
++        x.handle.binding(),
++        [rows, width].into(),
++        x.meta.strides().clone(),
++        size_of::<f32>(),
++    )))
++}
++
+ #[cfg(all(test, not(feature = "cpu")))]
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn prefix_refresh_keeps_private_suffix_and_exact_public_shape() -> Result<(), Error> {
++        use cubecl_environment::stream::StreamId;
++        let d = Device::cuda(0);
++        if !crate::_cube::eager_cuda(&d) {
++            return Ok(());
++        }
++        let weights = Mlp::new(3, 5, 7, &d, 91)?.export()?;
++        let data = |n: usize, value: f32| TensorData::new(vec![value; n * 3], [n, 3]);
++        let mut runner = Predictor::new(&weights, data(3, 1.), true)?;
++        let original = runner.predict(None)?;
++        let output = &runner.graph.as_ref().ok_or(Error::Output)?.output;
++        let copy = prefix_copy(&runner.client, output, 1)?.ok_or(Error::Output)?;
++        assert_eq!(copy.shape.as_slice(), [1, 7]);
++        assert_eq!(copy.elem_size, size_of::<f32>());
++        assert!(prefix_copy(&runner.client, output, 4).is_err());
++        assert_eq!(runner.predict(Some(data(1, 2.))), Err(Error::Dimensions));
++        assert!(matches!(
++            StreamId::allocate().executes(|| runner.predict_prefix(data(1, 3.))),
++            Err(Error::Cuda(_))
++        ));
++        assert_eq!(runner.predict(None)?, original);
++        let head = runner.predict_prefix(data(1, 2.))?;
++        assert_eq!(head.len(), 7);
++        let full = runner.predict(None)?;
++        assert_eq!(full.get(..7), Some(head.as_slice()));
++        assert_eq!(full.get(7..), original.get(7..));
++        assert_eq!(
++            runner
++                .inputs
++                .clone()
++                .try_into_vec_as::<f32>()
++                .map_err(|_| Error::Output)?,
++            [2., 2., 2., 1., 1., 1., 1., 1., 1.]
++        );
++        Ok(())
++    }
++
++    #[test]
++    fn only_row_independent_snapshots_can_shorten_a_transfer() -> Result<(), Error> {
++        use crate::{_capture::Snapshot, _inference::Inference, Captured};
++        use burn::module::Module;
++
++        #[derive(Module, Debug)]
++        struct Coupled {
++            dense: Mlp,
++        }
++
++        impl Network for Coupled {
++            fn inputs(&self) -> usize {
++                1
++            }
++            fn outputs(&self) -> usize {
++                1
++            }
++            fn forward(&self, input: Tensor<2>) -> Tensor<2> {
++                let x = self.dense.forward(input);
++                x.clone() + x.sum_dim(0)
++            }
++        }
++
++        impl Snapshot for Coupled {
++            fn snapshot(&self, device: &Device) -> Result<Self, Error> {
++                Ok(Self {
++                    dense: self.dense.snapshot(device)?,
++                })
++            }
++        }
++
++        let d = Device::cuda(0);
++        if !crate::_cube::eager_cuda(&d) {
++            return Ok(());
++        }
++        let model = Mlp::from_weights(
++            &MlpWeights {
++                inputs: 1,
++                hidden: 1,
++                outputs: 1,
++                data: vec![2., 0., 1., 0.],
++            },
++            &d,
++        )?;
++        let direct = Captured::new(&model, 0, 3)?;
++        assert_eq!(direct.score(vec![1., 2., f32::MAX], &d), Err(Error::Output));
++        assert_eq!(direct.score(vec![3.], &d)?, [6.]);
++        let coupled = Inference::new(&Coupled { dense: model }, &d).capture(0, 3)?;
++        assert_eq!(
++            coupled.model.score(vec![2., 4.], &d),
++            Err(Error::Dimensions)
++        );
++        // A tail [2, 4] is padded with its first row, even after [6, 7, 8].
++        assert_eq!(
++            coupled.scores(vec![6., 7., 8., 2., 4.])?,
++            [54., 56., 58., 20., 24.]
++        );
++        Ok(())
++    }
++
+     #[test]
+     fn a_stream_override_cannot_replace_the_captured_input() -> Result<(), Error> {
+         use cubecl_environment::stream::StreamId;
+diff --git a/burn/src/_capture.rs b/burn/src/_capture.rs
+index 9afb728..d4c3c9b 100644
+--- a/burn/src/_capture.rs
++++ b/burn/src/_capture.rs
+@@ -258,6 +258,10 @@ pub trait PrepareCudaGraph {
+ // Implementations must copy all parameters into a new, private model.
+ // No user-defined forward or shared, mutable tensor can enter the capture.
+ pub(crate) trait Snapshot: Network {
++    // Opt in only if each output row depends exclusively on the same input
++    // row. Partial refresh leaves initialized but stale rows in the suffix.
++    const INDEPENDENT_ROWS: bool = false;
++
+     fn snapshot(&self, device: &Device) -> Result<Self, Error>;
+ }
+ 
+@@ -306,16 +310,27 @@ impl<M: Network> Captured<M> {
+         })
+     }
+ 
+-    pub(crate) fn score(&self, data: Vec<f32>, _: &Device) -> Result<Vec<f32>, Error> {
+-        if data.len() != self.rows * self.inputs {
++    pub(crate) fn score(&self, data: Vec<f32>, _: &Device) -> Result<Vec<f32>, Error>
++    where
++        M: Snapshot,
++    {
++        if data.is_empty() || self.inputs == 0 || !data.len().is_multiple_of(self.inputs) {
+             return Err(Error::Dimensions);
+         }
+-        let data = TensorData::new(data, [self.rows, self.inputs]);
++        let rows = data.len() / self.inputs;
++        if rows > self.rows || (rows < self.rows && !M::INDEPENDENT_ROWS) {
++            return Err(Error::Dimensions);
++        }
++        let data = TensorData::new(data, [rows, self.inputs]);
+         let mut runner = self
+             .runner
+             .try_borrow_mut()
+             .map_err(|_| Error::Cuda("re-entering a captured predictor"))?;
+-        let output = runner.predict(Some(data))?;
++        let output = if rows == self.rows {
++            runner.predict(Some(data))?
++        } else {
++            runner.predict_prefix(data)?
++        };
+         if !output.iter().all(|v| v.is_finite()) {
+             return Err(Error::Output);
+         }
+diff --git a/burn/src/_cube.rs b/burn/src/_cube.rs
+index bd9e6ec..c8aafdc 100644
+--- a/burn/src/_cube.rs
++++ b/burn/src/_cube.rs
+@@ -20,7 +20,8 @@ pub(crate) trait Import: Backend {
+         feature = "cube-adam",
+         feature = "cube-root",
+         feature = "cube-loss",
+-        feature = "cube-linear"
++        feature = "cube-linear",
++        feature = "cuda-graph"
+     ))]
+     fn eager(_tensor: Self::FloatTensorPrimitive) -> Option<CubeTensor> {
+         None
+@@ -53,7 +54,8 @@ impl Import for CubeBackend {
+         feature = "cube-adam",
+         feature = "cube-root",
+         feature = "cube-loss",
+-        feature = "cube-linear"
++        feature = "cube-linear",
++        feature = "cuda-graph"
+     ))]
+     fn eager(tensor: CubeTensor) -> Option<CubeTensor> {
+         Some(tensor)
+@@ -99,6 +101,7 @@ where
+     feature = "cube-adam",
+     feature = "cube-root",
+     feature = "cube-loss",
++    feature = "cuda-graph",
+     all(test, feature = "cube-blas", not(feature = "cpu"))
+ ))]
+ pub(crate) fn raw<const D: usize>(x: &burn::tensor::Tensor<D>) -> Option<CubeTensor> {
+@@ -114,7 +117,7 @@ pub(crate) fn raw<const D: usize>(x: &burn::tensor::Tensor<D>) -> Option<CubeTen
+ // A view may end at the last live element, or contain additional tail
+ // padding. Only the pitch between successive rows contributes to its
+ // minimum extent. Check both offsets before subtracting either from size.
+-#[cfg(any(feature = "cube-blas", feature = "profile-rolling"))]
++#[cfg(any(feature = "cube-blas", feature = "cuda-graph"))]
+ pub(crate) fn f32_extent(
+     rows: usize,
+     cols: usize,
+diff --git a/burn/src/_inference.rs b/burn/src/_inference.rs
+index acd7b8a..9940681 100644
+--- a/burn/src/_inference.rs
++++ b/burn/src/_inference.rs
+@@ -15,7 +15,10 @@ enum Batching {
+     Dynamic,
+     Padded(usize),
+     #[cfg(feature = "cuda-graph")]
+-    Captured(usize),
++    Captured {
++        rows: usize,
++        independent: bool,
++    },
+ }
+ 
+ #[derive(Clone, Debug)]
+@@ -54,7 +57,10 @@ impl<M: crate::_capture::Snapshot> Inference<M> {
+         )?;
+         let graph = crate::Captured::new(&self.model, ordinal, rows)?;
+         let mut head = self.prepared(graph, crate::Captured::score);
+-        head.batching = Batching::Captured(rows);
++        head.batching = Batching::Captured {
++            rows,
++            independent: M::INDEPENDENT_ROWS,
++        };
+         head.device = Device::cuda(ordinal);
+         Ok(head)
+     }
+@@ -79,7 +85,7 @@ impl<M> Inference<M> {
+                 .ok_or(Error::Dimensions)?,
+         )?;
+         #[cfg(feature = "cuda-graph")]
+-        if let Batching::Captured(n) = self.batching {
++        if let Batching::Captured { rows: n, .. } = self.batching {
+             return if rows == n {
+                 Ok(())
+             } else {
+@@ -122,7 +128,7 @@ impl<M> Inference<M> {
+             Batching::Dynamic => count,
+             Batching::Padded(n) => n,
+             #[cfg(feature = "cuda-graph")]
+-            Batching::Captured(n) => n,
++            Batching::Captured { rows, .. } => rows,
+         };
+         let size = rows * self.inputs;
+         if count <= rows {
+@@ -140,6 +146,14 @@ impl<M> Inference<M> {
+ 
+     fn block(&self, mut data: Vec<f32>, rows: usize) -> Result<Vec<f32>, Error> {
+         let count = data.len() / self.inputs;
++        // Other networks can mix rows or be undefined on a zero input.
++        #[cfg(feature = "cuda-graph")]
++        let rows = match self.batching {
++            Batching::Captured {
++                independent: true, ..
++            } => count,
++            _ => rows,
++        };
+         let size = rows * self.inputs;
+         let required = rows.checked_mul(self.outputs).ok_or(Error::Dimensions)?;
+         data.try_reserve_exact(size - data.len())
+diff --git a/burn/src/_network.rs b/burn/src/_network.rs
+index bfb7775..ac7b282 100644
+--- a/burn/src/_network.rs
++++ b/burn/src/_network.rs
+@@ -313,6 +313,8 @@ impl Mlp {
+ 
+ #[cfg(feature = "cuda-graph")]
+ impl crate::_capture::Snapshot for Mlp {
++    const INDEPENDENT_ROWS: bool = true;
++
+     fn snapshot(&self, device: &Device) -> Result<Self, Error> {
+         let mut model = Self::from_weights(&self.export()?, device)?;
+         model.reduce = self.reduce;
+diff --git a/burn/src/_residual.rs b/burn/src/_residual.rs
+index 71e8b69..9ef0f03 100644
+--- a/burn/src/_residual.rs
++++ b/burn/src/_residual.rs
+@@ -213,6 +213,8 @@ impl ResidualNet {
+ 
+ #[cfg(feature = "cuda-graph")]
+ impl crate::_capture::Snapshot for ResidualNet {
++    const INDEPENDENT_ROWS: bool = true;
++
+     fn snapshot(&self, device: &Device) -> Result<Self, Error> {
+         let mut model = Self::from_weights(self.config, &self.export()?, device)?;
+         model.reduce = self.reduce;

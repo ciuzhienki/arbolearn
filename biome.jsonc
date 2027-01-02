@@ -1,0 +1,32 @@
+{
+	"extends": [
+		// region TEMPLATE MANAGED
+		"./.config/biome.base.jsonc"
+		// endregion
+	],
+	// Keep study inputs and generated summaries byte-identical for offline replay.
+	"overrides": [
+		{
+			"includes": [
+				"bench/compare/compute/parallel/*/*.json",
+				"bench/compare/compute/stream/guard/picks.json",
+				"bench/compare/compute/system/single/example.json",
+				"bench/compare/compute/width/**/commitments.json",
+				"bench/compare/compute/width/**/frozen.json",
+				"bench/compare/compute/width/**/registration.json",
+				"bench/compare/compute/width/**/seeds.json",
+				"bench/compare/compute/width/**/clocks.json",
+				"bench/compare/compute/width/respond/lock.json",
+				"bench/compare/compute/width/priors/summary.json",
+				"bench/compare/data/build.json",
+				"bench/compare/data/provenance.json",
+				"bench/compare/data/l4.json",
+				"docs/performance/burn/cpu/stability/manifest.json",
+				"docs/performance/burn/profiling/a16-live-groups/**/*.json",
+				"docs/performance/regression/cpu-search/*/manifest.json",
+				"docs/performance/regression/retained/evidence.json"
+			],
+			"formatter": { "enabled": false }
+		}
+	]
+}

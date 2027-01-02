@@ -1,0 +1,100 @@
+--- a/solo_jax.py
++++ b/solo_jax.py
+@@ -281,15 +281,16 @@
+         data["next_online"], data["next_target"] = snapshot(jax, state, end + 1)
+         data["losses"] = np.concatenate([*blocks, tail])
+         require(len(data["losses"]) == end + 1, "wrong trajectory length")
+-        if trial:
+-            for k, a in data.items():
+-                require(np.array_equal(a, out[k]), f"JAX replay changed {k}")
+-        else:
++        if not trial:
+             out.update({k: a.tolist() for k, a in data.items()})
++        changes = {
++            k: a.tolist() for k, a in data.items() if not np.array_equal(a, out[k])
++        }
+         cold = case["warmup_groups"]
+         warm = times[cold:]
+         out["trials"].append(
+             {
++                "changed": changes,
+                 "warmup_ns": times[:cold],
+                 "times_ns": warm,
+                 "median_ns": median(warm),
+@@ -360,6 +361,12 @@
+     )
+     cli.add_argument("--unroll", type=int, default=1)
+     cli.add_argument(
++        "--default-xla",
++        action="store_true",
++        help="omit the deterministic GPU operation flag",
++    )
++
++    cli.add_argument(
+         "--repeat", type=int, default=1, help="exact repeats within one process"
+     )
+     cli.add_argument(
+@@ -401,13 +408,23 @@
+         )
+     else:
+         os.environ.setdefault("JAX_PLATFORMS", "cuda")
+-        os.environ.setdefault("XLA_FLAGS", "--xla_gpu_deterministic_ops=true")
++        option = "--xla_gpu_deterministic_ops"
++        other = [
++            x
++            for x in os.environ.get("XLA_FLAGS", "").split()
++            if x.partition("=")[0] != option
++        ]
++        flags = other if args.default_xla else [*other, option + "=true"]
++        if flags:
++            os.environ["XLA_FLAGS"] = " ".join(flags)
++        else:
++            os.environ.pop("XLA_FLAGS", None)
+         os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
+         os.environ.setdefault("JAX_ENABLE_X64", "false")
+         require(
+             os.environ["XLA_PYTHON_CLIENT_PREALLOCATE"].lower() == "false"
+-            and "--xla_gpu_deterministic_ops=true" in os.environ["XLA_FLAGS"].split(),
+-            "expected deterministic XLA and no preallocation",
++            and os.environ["JAX_ENABLE_X64"].lower() == "false",
++            "expected f32 and no preallocation",
+         )
+         data = advance(record, case, lr, args.unroll, args.repeat)
+         data.update(
+@@ -417,7 +434,23 @@
+             source_sha256=digest((DRIVER / "control_jax.py").read_bytes()),
+             served=bool(args.program),
+             script_sha256=digest(Path(__file__).read_bytes()),
+-        )
++            xla_mode="default" if args.default_xla else "deterministic",
++            other_xla_flags_sha256=digest(" ".join(other).encode()),
++        )
++    unstable = False
++    for i, t in enumerate(data["trials"]):
++        changes = t.get("changed", {})
++        if changes:
++            require(
++                i > 0
++                and set(changes) <= set(KEYS) | {"losses"}
++                and all(v != data[k] for k, v in changes.items()),
++                "invalid repeat evidence",
++            )
++            unstable = True
++            print("repeat drift", i + 1, sorted(changes))
++            if rust:
++                t["checks"] = compare(rust, data | changes)
+     if rust:
+         data.update(
+             rust_sha256=digest(args.values.read_bytes()),
+@@ -442,9 +475,9 @@
+                 "max_abs",
+                 {k: v["max_abs"] for k, v in r["fields"].items()},
+             )
+-        return int(not all(r["close"] for r in data["checks"].values()))
++        return int(unstable or not all(r["close"] for r in data["checks"].values()))
+     print("No Rust values supplied. Replay sampled and timing unverified.")
+-    return 0
++    return int(unstable)
+ 
+ 
+ if __name__ == "__main__":

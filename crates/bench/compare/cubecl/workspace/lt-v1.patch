@@ -1,0 +1,216 @@
+--- a/burn/src/_capture/workspace.rs
++++ b/burn/src/_capture/workspace.rs
+@@ -28,6 +28,11 @@
+     fn drop(&mut self) {
+         *self.0 = CURRENT.take().flatten();
+     }
++}
++
++#[cfg(feature = "cube-lt")]
++pub(crate) fn active() -> bool {
++    CURRENT.with_borrow(Option::is_some)
+ }
+ 
+ pub(crate) fn request(output: &CubeTensor, bytes: usize) -> Option<BufferBinding> {
+--- a/burn/src/_cube/blas.rs
++++ b/burn/src/_cube/blas.rs
+@@ -130,7 +130,7 @@
+ }
+ 
+ impl Product {
+-    // A rejected epilogue heuristic is the only reason to return false.
++    // A rejected Lt heuristic is the only reason to return false.
+     // Resource or launch failures poison the output via ExecuteScope.
+     fn launch(self, server: &mut Server, id: StreamId) -> bool {
+         let submitted = std::cell::Cell::new(true);
+@@ -152,7 +152,7 @@
+             };
+             submit(p.service, p.stream, p.recording, |blas| {
+                 #[cfg(feature = "cube-lt")]
+-                if let (Some(v), Some(relu)) = (p.extra, activation) {
++                if let Some(relu) = activation {
+                     let Some(handle) = &blas.dense else {
+                         submitted.set(false);
+                         return Ok(());
+@@ -162,7 +162,7 @@
+                         layouts: [a, b, c],
+                         input: p.left,
+                         weight: p.right,
+-                        bias: v,
++                        bias: p.extra.map(|p| p.cast_const()),
+                         out: p.out,
+                         relu,
+                     };
+@@ -217,10 +217,18 @@
+ }
+ 
+ fn product(x: &Matrix, y: &Matrix) -> Option<Matrix> {
+-    project(x, y, None)
+-}
+-
+-fn project(x: &Matrix, y: &Matrix, bias: Option<(&Matrix, bool)>) -> Option<Matrix> {
++    #[cfg(all(feature = "cube-lt", feature = "cuda-graph"))]
++    // Try a verified scratch-free plan in warmup and capture. A launch
++    // error poisons the returned tensor and is never retried as GEMMEx.
++    if crate::_capture::workspace::active()
++        && let Some(out) = project(x, y, None, true)
++    {
++        return Some(out);
++    }
++    project(x, y, None, false)
++}
++
++fn project(x: &Matrix, y: &Matrix, bias: Option<(&Matrix, bool)>, lt: bool) -> Option<Matrix> {
+     let a = Cuda::eager(x.clone())?;
+     let b = Cuda::eager(y.clone())?;
+     let &[m, k] = a.meta.shape().as_slice() else {
+@@ -280,15 +288,13 @@
+         return None;
+     }
+     #[cfg(feature = "cuda-graph")]
+-    let scratch = bias
+-        .is_none()
++    let scratch = (!lt)
+         .then(|| crate::_capture::workspace::request(&c, 4 * 1024 * 1024 + 255))
+         .flatten();
+     #[cfg(not(feature = "cuda-graph"))]
+     let scratch = None;
+-    let (third, activation) = bias
+-        .map(|(v, relu)| (Some(v), Some(relu)))
+-        .unwrap_or_default();
++    let (third, relu) = bias.map(|(v, relu)| (Some(v), relu)).unwrap_or_default();
++    let activation = lt.then_some(relu);
+     let product = Product {
+         dims,
+         layouts: [l, r, dest],
+@@ -319,7 +325,7 @@
+ 
+ #[cfg(feature = "cube-lt")]
+ pub(crate) fn try_affine(x: &Matrix, w: &Matrix, bias: &Matrix, relu: bool) -> Option<Matrix> {
+-    project(x, w, Some((bias, relu)))
++    project(x, w, Some((bias, relu)), true)
+ }
+ 
+ pub(crate) fn matmul(x: Matrix, y: Matrix) -> Matrix {
+--- a/burn/src/_cube/blas/affine.rs
++++ b/burn/src/_cube/blas/affine.rs
+@@ -9,6 +9,7 @@
+         cublasLtHandle_t,
+         cublasLtMatmulDescAttributes_t::{
+             CUBLASLT_MATMUL_DESC_BIAS_POINTER, CUBLASLT_MATMUL_DESC_EPILOGUE,
++            CUBLASLT_MATMUL_DESC_TRANSA, CUBLASLT_MATMUL_DESC_TRANSB,
+         },
+         cublasLtMatmulPreferenceAttributes_t::{
+             CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES,
+@@ -58,7 +59,7 @@
+     pub layouts: [Layout; 3],
+     pub input: *const c_void,
+     pub weight: *const c_void,
+-    pub bias: *const c_void,
++    pub bias: Option<*const c_void>,
+     pub out: *mut c_void,
+     pub relu: bool,
+ }
+@@ -76,7 +77,7 @@
+         handle: &Handle,
+         stream: CUstream,
+     ) -> std::result::Result<bool, ServerError> {
+-        // SAFETY: the caller supplies all four resources in this context.
++        // SAFETY: the caller supplies all resources in this context.
+         unsafe { self.invoke(handle.0.0, stream) }.map_err(|_| error("cuBLASLt dense projection"))
+     }
+ 
+@@ -85,6 +86,9 @@
+             let [m, k, n] = self.dims;
+             let [x, w, y] = self.layouts;
+             let layout = |r: i32, c: i32, stride: Layout| -> Result<_> {
++                // Lt describes the physical matrix before applying the
++                // transpose attribute. Keep the physical leading dimension.
++                let (r, c) = if stride.transposed { (c, r) } else { (r, c) };
+                 Ok(Owned(
+                     result::create_matrix_layout(
+                         CUDA_R_32F,
+@@ -114,18 +118,34 @@
+             // enum, device pointer and u32 alignment fields. Descriptors live
+             // until the last library call, including on heuristic failure.
+             let algorithm = unsafe {
+-                result::set_matmul_desc_attribute(
+-                    desc.0,
+-                    CUBLASLT_MATMUL_DESC_EPILOGUE,
+-                    ptr::from_ref(&kind).cast(),
+-                    size_of_val(&kind),
+-                )?;
+-                result::set_matmul_desc_attribute(
+-                    desc.0,
+-                    CUBLASLT_MATMUL_DESC_BIAS_POINTER,
+-                    ptr::from_ref(&self.bias).cast(),
+-                    size_of_val(&self.bias),
+-                )?;
++                for (attribute, layout) in [
++                    (CUBLASLT_MATMUL_DESC_TRANSA, w),
++                    (CUBLASLT_MATMUL_DESC_TRANSB, x),
++                ] {
++                    if layout.transposed {
++                        let op = cudarc::cublas::sys::cublasOperation_t::CUBLAS_OP_T;
++                        result::set_matmul_desc_attribute(
++                            desc.0,
++                            attribute,
++                            ptr::from_ref(&op).cast(),
++                            size_of_val(&op),
++                        )?;
++                    }
++                }
++                if let Some(bias) = self.bias {
++                    result::set_matmul_desc_attribute(
++                        desc.0,
++                        CUBLASLT_MATMUL_DESC_EPILOGUE,
++                        ptr::from_ref(&kind).cast(),
++                        size_of_val(&kind),
++                    )?;
++                    result::set_matmul_desc_attribute(
++                        desc.0,
++                        CUBLASLT_MATMUL_DESC_BIAS_POINTER,
++                        ptr::from_ref(&bias).cast(),
++                        size_of_val(&bias),
++                    )?;
++                }
+                 for (key, address) in [
+                     (CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES, self.weight),
+                     (CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES, self.input),
+--- a/burn/src/_cube/blas/tests.rs
++++ b/burn/src/_cube/blas/tests.rs
+@@ -242,6 +242,34 @@
+ }
+ 
+ #[cfg(feature = "cube-lt")]
++#[cfg(feature = "cuda-graph")]
++#[test]
++fn recorded_products_keep_each_physical_transpose() -> Result<(), Error> {
++    let d = Device::cuda(0);
++    if !super::super::eager_cuda(&d) {
++        return Ok(());
++    }
++    let l = left(&d);
++    let r = right(&d);
++    let lt = Tensor::from_floats([[1., -1.], [2., 3.], [-3., 0.]], &d).transpose();
++    let rt = Tensor::from_floats([[1., 3., 5.], [2., 4., 6.]], &d).transpose();
++    for x in [&l, &lt] {
++        for y in [&r, &rt] {
++            let mut graph = crate::_capture::Recording::new(&d, || {
++                try_product(x.clone(), y.clone()).ok_or(Error::Dimensions)
++            })?;
++            for _ in 0..2 {
++                // SAFETY: private read-only operands outlive the graph and
++                // the entire output is read before launching again.
++                let out = unsafe { graph.read(|value| download(value.clone())) }?;
++                assert_eq!(out, [-8., -8., 8., 10.]);
++            }
++        }
++    }
++    Ok(())
++}
++
++#[cfg(feature = "cube-lt")]
+ fn dense(x: &Tensor<2>, w: &Tensor<2>, bias: &Tensor<1>, relu: bool) -> Option<Tensor<2>> {
+     let x = x.clone().try_into_primitive::<Cuda>().ok()?;
+     let w = w.clone().try_into_primitive::<Cuda>().ok()?;

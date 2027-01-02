@@ -1,0 +1,137 @@
+--- a/crates/burn-flex/src/ops/bool.rs
++++ b/crates/burn-flex/src/ops/bool.rs
+@@ -590,6 +590,38 @@
+     }
+
+     #[test]
++    fn test_bool_gather_preserves_dtype() {
++        use burn_std::BoolDType;
++
++        let indices = FlexTensor::from_data(TensorData::new(vec![1i32, 0, 0, 1, 1, 1], [3, 2]));
++        let check = |dim, input: FlexTensor, ids: FlexTensor, expected: &[u8]| {
++            let dtype = input.dtype();
++            let shape = ids.layout().shape().clone();
++            let result = Flex::bool_gather(dim, input, ids);
++            assert_eq!(result.dtype(), dtype);
++            assert_eq!(result.layout().shape(), &shape);
++            assert_eq!(result.bytes(), expected);
++        };
++        for store in [BoolDType::Native, BoolDType::U8] {
++            let mask =
++                crate::ops::comparison::make_bool_tensor(vec![1, 1, 0, 1], [2, 2].into(), store);
++            check(0, mask.clone(), indices.clone(), &[0, 1, 1, 1, 0, 1]);
++            check(
++                1,
++                mask.transpose(0, 1),
++                indices.transpose(0, 1),
++                &[0, 1, 0, 1, 1, 1],
++            );
++            check(
++                1,
++                mask.reshape([1, 2, 2].into()),
++                indices.reshape([1, 3, 2].into()),
++                &[0, 1, 1, 1, 0, 1],
++            );
++        }
++    }
++
++    #[test]
+     fn test_bool_into_int_u8() {
+         let t = FlexTensor::from_data(TensorData::from([true, false, true]));
+         let result = Flex::bool_into_int(t, IntDType::U8);
+--- a/crates/burn-flex/src/ops/gather_scatter.rs
++++ b/crates/burn-flex/src/ops/gather_scatter.rs
+@@ -153,6 +153,18 @@
+     raw as usize
+ }
+
++// Gather and select copy storage without converting values. In particular,
++// u8 storage can represent integers or either supported boolean dtype.
++#[inline]
++fn indexed_output<E: Pod + Send + Sync>(
++    source: &FlexTensor,
++    shape: Shape,
++    values: Vec<E>,
++) -> FlexTensor {
++    let bytes = Bytes::from_elems(values);
++    FlexTensor::new(bytes, Layout::contiguous(shape), source.dtype())
++}
++
+ /// Gather values from tensor along a dimension using indices.
+ ///
+ /// For a 2D tensor with dim=1:
+@@ -209,8 +221,7 @@
+             indices_shape[1],
+             dim,
+         );
+-        let bytes = Bytes::from_elems(result);
+-        return FlexTensor::new(bytes, Layout::contiguous(indices_shape.clone()), E::dtype());
++        return indexed_output(&tensor, indices_shape.clone(), result);
+     }
+
+     // General N-D case with pre-allocated coordinates
+@@ -271,8 +282,7 @@
+         })
+         .collect();
+
+-    let bytes = Bytes::from_elems(result);
+-    FlexTensor::new(bytes, Layout::contiguous(indices_shape.clone()), E::dtype())
++    indexed_output(&tensor, indices_shape.clone(), result)
+ }
+
+ /// Optimized 2D gather implementation.
+@@ -652,8 +662,6 @@
+     dim: usize,
+     indices: FlexTensor,
+ ) -> FlexTensor {
+-    // The storage element can differ from the logical dtype for booleans.
+-    let dtype = tensor.dtype();
+     let tensor = tensor.to_contiguous();
+     let indices = indices.to_contiguous();
+
+@@ -692,8 +700,7 @@
+             num_indices,
+             dim,
+         );
+-        let bytes = Bytes::from_elems(result);
+-        return FlexTensor::new(bytes, Layout::contiguous(output_shape), dtype);
++        return indexed_output(&tensor, output_shape, result);
+     }
+
+     // General N-D case
+@@ -771,8 +778,7 @@
+             result
+         };
+
+-        let bytes = Bytes::from_elems(result);
+-        return FlexTensor::new(bytes, Layout::contiguous(output_shape), dtype);
++        return indexed_output(&tensor, output_shape, result);
+     }
+
+     // Use bulk copies for contiguous slices
+@@ -798,8 +804,7 @@
+         }
+     }
+
+-    let bytes = Bytes::from_elems(result);
+-    FlexTensor::new(bytes, Layout::contiguous(output_shape), dtype)
++    indexed_output(&tensor, output_shape, result)
+ }
+
+ /// Optimized 2D select with bulk row copies when dim=0.
+@@ -1562,6 +1567,15 @@
+     }
+
+     #[test]
++    fn test_gather_preserves_dtype_of_numeric_bytes() {
++        let tensor = FlexTensor::from_data(TensorData::from([2u8, 255]));
++        let indices = FlexTensor::from_data(TensorData::from([1i32, 0, 1]));
++        let result = gather::<u8>(tensor, 0, indices);
++        assert_eq!(result.dtype(), DType::U8);
++        assert_eq!(result.bytes(), &[255, 2, 255]);
++    }
++
++    #[test]
+     fn test_select_preserves_dtype_of_numeric_bytes() {
+         // The same u8 kernel also serves ordinary unsigned integers.
+         let tensor = FlexTensor::from_data(TensorData::from([2u8, 255]));

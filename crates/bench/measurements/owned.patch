@@ -1,0 +1,110 @@
+diff --git a/crates/burn/src/_checkpoint.rs b/crates/burn/src/_checkpoint.rs
+index f668d8b..3ba2456 100644
+--- a/crates/burn/src/_checkpoint.rs
++++ b/crates/burn/src/_checkpoint.rs
+@@ -318,13 +318,30 @@ impl Checkpoint {
+         Ok(self.writer().auto_extension(false).write_to_file(path)?)
+     }
+ 
+-    /// Read a checkpoint from the exact file path supplied to [`Self::save`].
++    /// Read a complete snapshot from the exact path supplied to [`Self::save`].
++    /// The buffer holds the whole file in memory. Replacing or removing the
++    /// path after loading leaves the checkpoint and its clones intact.
+     ///
+     /// # Errors
+     ///
+     /// Returns a record error for unreadable files or invalid containers. A learner checks compatibility on restore.
+     pub fn load(path: impl AsRef<Path>) -> Result<Self, RecordError> {
+-        Self::decode(Reader::from_file_exact(path)?)
++        use std::io::{self, Read};
++        // A file-backed Burnpack view reopens its path when first accessed.
++        // Read through one handle so every section belongs to the same save.
++        let io = |e: io::Error| RecordError::Io(e.to_string());
++        let mut file = std::fs::File::open(path).map_err(io)?;
++        let size = file.metadata().map_err(io)?.len();
++        if size > burn_pack::MAX_FILE_SIZE {
++            return Err(invalid("checkpoint exceeds the Burnpack file size limit"));
++        }
++        let size = usize::try_from(size).map_err(|_| invalid("checkpoint too large"))?;
++        let mut data = Vec::new();
++        data.try_reserve_exact(size)
++            .map_err(|e| RecordError::Io(e.to_string()))?;
++        data.resize(size, 0);
++        file.read_exact(&mut data).map_err(io)?;
++        Self::from_bytes(Bytes::from_elems(data))
+     }
+ 
+     /// Serialize the same container to memory.
+@@ -340,8 +357,12 @@ impl Checkpoint {
+     ///
+     /// # Errors
+     ///
+-    /// Rejects an invalid format or incomplete set of records.
++    /// Rejects unreadable bytes, an invalid format or an incomplete set of records.
+     pub fn from_bytes(bytes: Bytes) -> Result<Self, RecordError> {
++        // Read lazy bytes before Burnpack dereferences them.
++        bytes
++            .read(Default::default())
++            .map_err(|e| RecordError::Io(e.to_string()))?;
+         Self::decode(Reader::from_bytes(bytes)?)
+     }
+ 
+diff --git a/crates/burn/src/_checkpoint/tests.rs b/crates/burn/src/_checkpoint/tests.rs
+index e3e97a5..225f059 100644
+--- a/crates/burn/src/_checkpoint/tests.rs
++++ b/crates/burn/src/_checkpoint/tests.rs
+@@ -3,6 +3,20 @@ use super::*;
+ use crate::{Dqn, DqnConfig, Mlp, default_device};
+ use arbolearn::rl::{Discrete, Step, Transition};
+ 
++#[test]
++fn missing_checkpoint_returns_an_error_for_both_sources() {
++    let path = std::env::temp_dir()
++        .join(format!("arbolearn-missing-{}", std::process::id()))
++        .join("checkpoint");
++    assert!(!path.exists());
++    assert!(matches!(Checkpoint::load(&path), Err(RecordError::Io(_))));
++    let bytes = Bytes::from_file(path, 64, 0);
++    assert!(matches!(
++        Checkpoint::from_bytes(bytes),
++        Err(RecordError::Io(_))
++    ));
++}
++
+ #[test]
+ fn version_one_learner_names_and_target_rules_round_trip() -> Result<(), RecordError> {
+     // A version-one envelope can be read before loading its inner Burn records.
+diff --git a/crates/burn/src/dqn/_tests/_checkpoint.rs b/crates/burn/src/dqn/_tests/_checkpoint.rs
+index ae29c58..954505b 100644
+--- a/crates/burn/src/dqn/_tests/_checkpoint.rs
++++ b/crates/burn/src/dqn/_tests/_checkpoint.rs
+@@ -24,11 +24,27 @@ fn check_resume(rule: Rule) {
+     let path = directory.join("checkpoint");
+     source.checkpoint().unwrap().save(&path).unwrap();
+     source.update(&[&row()]).unwrap();
+-    source.checkpoint().unwrap().save(&path).unwrap();
++    let original = source.checkpoint().unwrap();
++    original.save(&path).unwrap();
+     let saved = crate::Checkpoint::load(&path).unwrap();
+-    resumed.restore(&saved).unwrap();
++    let copy = saved.clone();
++    let size = path.metadata().unwrap().len();
++    let bytes = burn_pack::Bytes::from_file(&path, size, 0);
++    let from_buffer = crate::Checkpoint::from_bytes(bytes).unwrap();
++
++    // Rotate the same path before any tensor in the loaded record is used.
++    // A different model at the same step can look perfectly compatible.
++    let mut replacement = create(42);
++    replacement.update(&[&row()]).unwrap();
++    replacement.update(&[&row()]).unwrap();
++    replacement.checkpoint().unwrap().save(&path).unwrap();
++    let result = resumed.restore(&saved);
+     std::fs::remove_file(path).unwrap();
+     std::fs::remove_dir(directory).unwrap();
++    result.unwrap();
++    let expected = original.to_bytes().unwrap();
++    assert_eq!(copy.to_bytes().unwrap(), expected);
++    assert_eq!(from_buffer.to_bytes().unwrap(), expected);
+     assert_eq!(resumed.updates(), 2);
+     let observation = row().observation;
+     let predict = |a: &Dqn<Mlp>| {

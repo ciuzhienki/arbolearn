@@ -1,0 +1,194 @@
+# One fixed policy, many ticket tapes
+
+## Question and limits
+
+Can one block per trajectory deliver the complete path faster than the strongest
+matching GPU control when the model, policy, input tickets and output already
+reside on the device? Fix H = 2,048. The primary workload has 32 fresh tapes
+for one two-state, two-action decision table. One and eight tapes locate
+crossovers. None of these runs measures fitting, solving, policy improvement,
+random number generation or a host round trip.
+
+Every step needs both a state-contingent policy and a transition table, including
+unvisited states. The rewards are deterministic given time, state and action.
+There is no path-dependent stopping rule. An absorbing state must have defined
+remaining actions and rewards. Always deliver all H steps. Tapes with variable
+consumption, policies updated after each observation, hidden history and models
+with more states need different operators.
+
+## Exact delivery
+
+Use little-endian row-major planes, last index contiguous. The [request](wire.py)
+concatenates the following four buffers in order.
+
+| Buffer | Scalar | Shape | Contents |
+| --- | --- | --- | --- |
+| cuts | u32 | 6,H | p0, p1, q00, q01, q10, q11 |
+| reward | f64 | 4,H | r00, r01, r10, r11 |
+| ticket | u32 | 2,B,H | action and transition draws |
+| start | u64 | B | supplied state 0 or 1 |
+
+Set M = 2^31. Each cut lies in [0,M], each ticket in [0,M), each reward is
+finite. Compare the first draw strictly below p_s to obtain action a and the
+second strictly below q_sa to obtain state n. State n starts the next step.
+The [host](host.cpp) and [kernels](forward.cu) copy reward bits directly.
+
+| Output buffer | Scalar | Shape | Contents |
+| --- | --- | --- | --- |
+| trace | u32 | 2,B,H | s + 2a + 4n, then the numerator for the chosen action |
+| earned | f64 | B,H | r_sa at the visited time and state |
+
+The numerator is p_s for action one and M minus p_s for action zero.
+It is strictly positive on every reached action. The last tag includes the
+final state. All 16HB output bytes must match the [independent replay](wire.py),
+including signed zero. There is no reward reduction or terminal payoff.
+Clients can compute those separately with an explicit accumulation order.
+
+For one validated [blocks](../blocks/README.md) model, decode the four rewards
+and four transition probabilities from ten packed coefficients per layer.
+The policy comes from columns four and five, zero based, of the six-column
+decision table. Reject invalid probabilities. Convert to nearest integer after
+multiplying by M, break ties to even. Conversion, ticket generation, allocation,
+upload, compilation and download are separate setup or transfer costs.
+This threshold representation can be reused while the policy and model stay
+fixed. Changing either invalidates the corresponding cuts.
+
+Given independent uniform integer tickets at each time, the reached state is
+independent of the new pair of draws. Reusing that pair across the two possible
+incoming states preserves the law for one supplied initial state. Each binary
+probability changes by at most 2^-32 from rounding. Coupling on shared uniforms
+and summing until the first mismatch bounds path total variation by 2H / 2^32,
+about 9.54e-7. A very small probability may vanish. Exact replay applies to
+the rounded contract only. Given fixed tickets the byte identity needs no
+distribution assumption. Two initial states that share a tape do not give
+independent samples.
+
+## Why the parallel path agrees
+
+For one step compute both possible actions and next states. Write A for the
+next state under input zero and D for the XOR of the two next states. The
+step maps s to A XOR (D AND s). Composition of maps is associative. If D is
+zero, that step forgets all predecessors. To recover a prefix, find its last
+reset and XOR the A bits from there to the end. Prefixes without a reset use
+all their A bits and retain the incoming state. The empty prefix is the
+identity. Earlier time always has a less significant bit.
+
+The block assigns eight contiguous 256-step intervals to eight warps.
+Each warp takes eight ballots for A and eight for reset flags, processing
+32 consecutive steps at once. A lane stores its two actions, two successors
+and two-bit exclusive prefix for each round. The eight warp summaries pass
+through eight shared words and one barrier. Two more ballots per warp
+recover the prefix before that warp. Applying each saved prefix to the warp
+start recovers all visited states. No host iteration or cross-block wait
+is needed. A full warp and the exact launch shapes in [device.py](device.py)
+are essential.
+
+The strongest CPU path can do 64 steps per word. Let P be the exclusive
+prefix XOR of A, obtained by carry-less multiplication by all ones and a
+left shift. In coordinates Y = s XOR P, a pass preserves Y and a reset sets
+the next Y to the current P. Put G = P AND NOT D. At a pass the bits of
+(G OR D) and G are one and zero, so addition propagates its incoming carry.
+At a reset the two bits equal P, forcing the outgoing carry to P. Adding
+these two words and the initial state therefore yields Y XOR D as the low
+64 result bits. XOR with D and P restores the states. The final successor
+seeds the next word. Unsigned addition wraps modulo 2^64.
+
+## Controls and accounting
+
+| Arm | Work delivered |
+| --- | --- |
+| direct | One lane per tape, realized state only |
+| warp | One warp per tape, 64 sequential rounds of 32 exact prefixes |
+| block | One 256-thread block per tape, eight parallel intervals |
+| split | Pack all action and successor masks, then run the block on these masks |
+| time | One lane per tape with native time-major input and output, same model |
+| pack, ready | Separate diagnostics of the two split phases |
+
+Only the first four GPU rows deliver the same native layout for the primary
+endpoint. Compare the time-major control separately in its preferred layout.
+Audit its results after restoring path order. On CPU, compare scalar, carry,
+split and the native across-tape AVX2 path. Also charge ticket and result
+transpositions in the CPU arm called across. The native time controls omit these
+transpositions, giving a stronger reference for callers that can change layout.
+
+A new tape invalidates every affected compressed word. Never compare ready
+alone as a deployable speedup. With unchanged policy and tickets there are
+only two possible paths per tape, so caching complete paths is also possible.
+Split must pay for both launches in the same stream. Check the four packed
+planes against the independent reference, including unreachable states.
+
+The fixed model takes 56H bytes. Starts take 8B, tickets 8HB, outputs 16HB.
+Split additionally stores HB / 2 bytes, with four u32 planes of shape B,H/32
+for a0, a1, n0 and n1. Report live allocations separately from required
+storage. The common path-major harness reserves the compressed scratch space
+even when a given arm does not use it. Time-major bindings do not reserve
+this scratch space. Record static shared, local bytes and register counts
+from the runtime. Do not infer physical memory traffic from logical sizes.
+
+## Proposed decision rule
+
+Freeze the generator, page count, tape commitment, schedule and this rule
+before any hardware timing. Use six distinct model pages with fresh independent
+ticket tapes. Keep the first B tapes of each page for smaller workloads.
+Keep identity, all-flip, frequent-reset and exact-threshold checks separate
+from the primary panel. Do not select tapes by the trajectories they produce.
+
+Reject the engineering claim on any byte mismatch, incomplete launch, driver
+failure or invalid record. Retain failed attempts. Poison and validate all
+output buffers before and after each measured group. Invalidate the cache
+before split. For ready, fill the cache from that exact input before timing.
+Individual untimed checks should invalidate the cache even if the preceding
+case finished successfully. Compare the complete cache after packing and
+the complete trajectory after execution. Rebuild the compact inputs and
+reference output on a CPU using the frozen seeds and source fingerprints.
+Digests at group boundaries cannot detect transient errors in overwritten calls.
+
+Use one context, one stream, disjoint preallocated inputs and outputs.
+Separate setup and first dispatch. Rotate and reverse the order of the four
+matching arms to balance order effects. Measure synchronized single requests
+including submission. Also report grouped device-event intervals and calls
+per group. Grouped intervals may include host supply gaps. Keep a fixed
+launch count per request and include both submissions for split. Report each
+path count separately with medians, tails, relative order, peak allocations
+and telemetry. No intermediate result leaves the device for any arm.
+
+For a suggested primary gate use the ratio of block to the smallest matching
+control median among direct, warp and split in each cycle. Require the median
+ratio at most 0.75 on at least five of six 32-tape pages, and at most 0.75
+in each relative order against the leading control. Use synchronized
+individual delivery as the primary endpoint. A failure there leaves any
+device-event benefit a throughput observation. Compare the strongest native
+CPU and GPU layout costs separately before recommending this to users who
+can choose data order. Host-facing recommendations require measured transfer
+charges. No inference about training speed or decision quality follows.
+
+## Local verification
+
+Run in this directory with the sibling blocks/kernel import path available.
+The simulator uses Linux user contexts and needs no GPU. The faster CPU
+control needs x86-64 with AVX2 and PCLMUL. Use one physical core.
+
+```bash
+w=$(mktemp -d)
+flags="-std=c++17 -O3 -ffp-contract=off -Wall -Wextra -Werror"
+g++ $flags -mavx2 -mpclmul host.cpp -o "$w/host"
+g++ $flags -Wno-unknown-pragmas simulate.cpp -o "$w/simulate"
+python3 -BS check.py "$w/host" "$w/simulate"
+```
+
+With no binary arguments, check.py runs only the Python controls and checks
+binding sizes and copies on mock memory. With binaries, it tests every
+eight-step sequence of Boolean maps and both starts for the carry path.
+The simulator executes the six kernel entry points from the same source,
+including warp votes, the final-lane shuffle and the barrier. Compare both
+outputs and all packed words on nine synthetic fixtures. This check does
+not replace hardware dispatch, race checks or thermal measurements.
+
+Run the host executable with B as its only argument. Pipe in a complete
+request and read the exact output bytes from standard output. Two optional
+positive integers select timing cycles and repetitions. Each cycle covers
+all cyclic method orders once. Standard error then contains tab-separated
+rows giving rotation, slot, method, repetitions and elapsed nanoseconds
+for the whole group. The host checks every arm against scalar replay.
+The simulator accepts B and optionally --cache to append the raw ballot
+masks to its standard output.

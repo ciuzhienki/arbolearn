@@ -1,0 +1,76 @@
+diff --git a/crates/burn/Cargo.toml b/crates/burn/Cargo.toml
+index 3363635f..c2328984 100644
+--- a/crates/burn/Cargo.toml
++++ b/crates/burn/Cargo.toml
+@@ -30,6 +30,8 @@ cuda-graph = ["cuda-fast", "cuda-interop"]
+ resident = ["cuda-interop", "search", "dep:arbolearn-device"]
+ # One optimizer step per parameter on supported eager f32 tensors.
+ cube-adam = ["cuda-interop"]
++# Widen host bias corrections in specialized Adam paths. Moments stay f32.
++adam-bias-f64 = []
+ # First-maximum root readout on eager CubeCL tensors.
+ cube-root = ["cuda-interop"]
+ # Share one dense projection node with Flex and fuse bias with optional ReLU.
+diff --git a/crates/burn/bench/metadata.rs b/crates/burn/bench/metadata.rs
+index 7d2fa3df..d314dc8a 100644
+--- a/crates/burn/bench/metadata.rs
++++ b/crates/burn/bench/metadata.rs
+@@ -33,6 +33,7 @@ pub fn build(_device: &Device) -> Value {
+         "weighted_slope": cfg!(feature="cube-loss"),
+         "cuda_fast": cfg!(feature="cuda-fast"),
+         "cube_adam": cfg!(feature="cube-adam"),
++        "adam_bias_f64": cfg!(feature="adam-bias-f64"),
+         "joint_rows": cfg!(all(feature="profile-graph",feature="cube-lt")),
+         "grouped_adam": cfg!(all(feature="profile-graph",feature="cube-adam")),
+         "split_adam_kernels": cfg!(feature="cube-adam"),
+diff --git a/crates/burn/src/_adam.rs b/crates/burn/src/_adam.rs
+index 8830a562..ba9f7e91 100644
+--- a/crates/burn/src/_adam.rs
++++ b/crates/burn/src/_adam.rs
+@@ -80,10 +80,46 @@ use std::ops::Range;
+ #[cfg(any(feature = "cpu-fast", feature = "cuda-fast", feature = "cube-adam"))]
+ pub(crate) fn correction(step: usize) -> Result<(f32, f32), Error> {
+     let t = i32::try_from(step).map_err(|_| Error::Dimensions)?;
++    if cfg!(feature = "adam-bias-f64") {
++        // Use the same rounded betas as the moments. Subtracting a power
++        // near one amplifies the roundoff from repeated f32 squaring.
++        let bias = (1. - f64::from(BETA2).powi(t)).sqrt();
++        let scale = bias / (1. - f64::from(BETA1).powi(t));
++        return Ok((scale as f32, (f64::from(EPSILON) * bias) as f32));
++    }
+     let bias = (1. - BETA2.powi(t)).sqrt();
+     Ok((bias / (1. - BETA1.powi(t)), EPSILON * bias))
+ }
+ 
++#[cfg(all(
++    test,
++    any(feature = "cpu-fast", feature = "cuda-fast", feature = "cube-adam")
++))]
++#[test]
++fn correction_keeps_the_configured_betas_and_epsilon() -> Result<(), Error> {
++    let (mut first, mut second) = (1., 1.);
++    for t in 1..=128 {
++        first *= f64::from(BETA1);
++        second *= f64::from(BETA2);
++        let expected = if cfg!(feature = "adam-bias-f64") {
++            // Independent products check the initial steps where cancellation is worst.
++            let bias = (1_f64 - second).sqrt();
++            (
++                (bias / (1. - first)) as f32,
++                (f64::from(EPSILON) * bias) as f32,
++            )
++        } else {
++            let bias = (1. - BETA2.powi(t)).sqrt();
++            (bias / (1. - BETA1.powi(t)), EPSILON * bias)
++        };
++        assert_eq!(correction(t as usize)?, expected, "step {t}");
++    }
++    let last = i32::MAX as usize;
++    assert_eq!(correction(last)?, (1., EPSILON));
++    assert!(matches!(correction(last + 1), Err(Error::Dimensions)));
++    Ok(())
++}
++
+ #[cfg(feature = "cpu-fast")]
+ #[derive(Clone, Copy)]
+ pub(super) struct Step {

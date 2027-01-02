@@ -1,0 +1,9 @@
+# CPU Replay Cost Including Setup
+
+Use the same three tasks, replay, training parameters, model seeds and host settings as the [original profile](protocol.md). Measure the total cost of 1, 2 and 4 independent fits on the same replay. Rebuild prepares a plan per fit. Reuse prepares one plan for the group. Both paths run the same code for one fit, which serves as a timing control.
+
+Warm up each size and path on model seed 4497000. For trials 1 through 12, start with seed 4497000 plus the trial number and take consecutive seeds, wrapping from 4497012 to 4497001. Use the same initial models for both paths and take the same prefix for each smaller group. Rotate the sizes (1, 2, 4) left by the trial number modulo three. At zero-based position i in this order, measure reuse first if trial + i is odd and rebuild first otherwise. Each size has six pairs in each order.
+
+Time complete groups, including conversion to CPU replay, action grouping, optimizer initialization for each fit, training, export and plan destruction. Within the timer, measure and sum the replay conversion and action grouping times. Generate the problem and initial model weights beforehand. Compare results and write records outside the timer. Check the two paths for identical update steps, target copies, loss bits and final online and target weight bits within a host. Match each final loss against its original seed on both hosts.
+
+Save one CSV row per measured group with fields `setup,task,trial,fits,path,preparation_ns,total_ns,steps_per_fit` followed by one final loss bit pattern per fit. Report the median preparation and total times for each path, the median paired ratio of total rebuild to total reuse time, and the count of faster reuse groups. The groups share seeds. Summarize each host separately and use descriptive comparisons only.

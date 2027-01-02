@@ -1,0 +1,86 @@
+# region TEMPLATE MANAGED
+[global]
+flavor = "pandoc"
+# The title of the front matter counts as the heading of level 1. Lowering every other one could merge two levels, so a person moves them.
+unfixable = ["MD025"]
+# endregion
+
+# region TEMPLATE MANAGED
+# A paragraph stays on one line, of any length: the formatter joins the lines of one that is wrapped. Sentences per line would split English but not Chinese, which has no spaces to split at.
+[MD013]
+line-length = 0
+reflow = true
+reflow-mode = "normalize"
+# endregion
+
+[per-file-ignores]
+# Preserve blank lines covered by the registered protocol digests.
+"crates/bench/compare/compute/risk/paths/protocol.md" = ["MD012"]
+"crates/bench/compare/compute/system/churn/protocol.md" = ["MD076"]
+# Reflow would change the measured bytes. See scripts/measurement/test_frozen.py.
+"crates/bench/compare/compute/history/fitted/README.md" = ["MD013"]
+"crates/bench/compare/compute/history/fitted/protocol.md" = ["MD013"]
+"crates/bench/compare/compute/history/lspi/README.md" = ["MD013"]
+"crates/bench/compare/compute/history/lspi/protocol.md" = ["MD013"]
+"crates/bench/compare/compute/parallel/neural/training.md" = ["MD013"]
+"crates/bench/compare/compute/parallel/proposals/protocol.md" = ["MD013"]
+"crates/bench/compare/compute/parallel/replicas/protocol.md" = ["MD013"]
+"crates/bench/compare/compute/parallel/resident/schema.md" = ["MD013"]
+"crates/bench/compare/compute/parallel/waves/world.md" = ["MD013"]
+# Frozen plans and proofs in crates/bench/compare/compute/registered.sha256.
+"crates/bench/compare/compute/parallel/feedback/batch/coupled/learn/comparators.md" = [
+  "MD001",
+]
+"crates/bench/compare/compute/parallel/feedback/batch/coupled/learn/games/costs.md" = [
+  "MD001",
+]
+"crates/bench/compare/compute/parallel/feedback/batch/coupled/learn/games/learning.md" = [
+  "MD001",
+]
+"crates/bench/compare/compute/parallel/feedback/batch/coupled/learn/games/panels.md" = [
+  "MD001",
+]
+"crates/bench/compare/compute/parallel/feedback/batch/coupled/learn/precision-plan.md" = [
+  "MD001",
+]
+"crates/bench/compare/compute/parallel/feedback/batch/gradient.md" = [
+  "MD001",
+  "MD013",
+]
+"crates/bench/compare/compute/parallel/feedback/batch/guide/plan.md" = ["MD001"]
+"crates/bench/compare/compute/parallel/feedback/batch/linear.md" = [
+  "MD001",
+  "MD013",
+]
+"crates/bench/compare/compute/parallel/feedback/batch/linear_plan.md" = [
+  "MD013",
+]
+"crates/bench/compare/compute/parallel/feedback/batch/ordered.md" = [
+  "MD001",
+  "MD013",
+]
+"crates/bench/compare/compute/parallel/feedback/batch/plan.md" = [
+  "MD001",
+  "MD013",
+]
+"crates/bench/compare/compute/parallel/feedback/batch/scan.md" = [
+  "MD001",
+  "MD013",
+]
+"crates/bench/compare/compute/parallel/feedback/batch/single/numeric-plan.md" = [
+  "MD001",
+]
+"crates/bench/compare/compute/parallel/feedback/batch/single/plan.md" = [
+  "MD001",
+]
+"crates/bench/compare/compute/parallel/feedback/batch/single/swap-plan.md" = [
+  "MD001",
+]
+"crates/bench/compare/compute/parallel/feedback/protocol.md" = ["MD001"]
+"crates/bench/compare/compute/width/screening/default/protocol.md" = ["MD001"]
+"crates/bench/compare/compute/width/screening/default/revision/protocol.md" = [
+  "MD001",
+]
+"crates/bench/compare/compute/width/screening/permanent/plan.md" = ["MD001"]
+"crates/bench/compare/compute/width/screening/permanent/proof.md" = ["MD001"]
+"crates/bench/compare/compute/width/screening/protocol.md" = ["MD001"]

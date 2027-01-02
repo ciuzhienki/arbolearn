@@ -1,0 +1,80 @@
+--- a/src/layout.rs
++++ b/src/layout.rs
+@@ -1,5 +1,8 @@
+ use alloc::vec;
+ use alloc::vec::Vec;
+-use burn_std::{Shape, Slice};
++use burn_std::{Shape, Slice, SmallVec};
++
++// Match Shape's inline rank. Higher ranks still use heap storage.
++type SignedStrides = SmallVec<[isize; 5]>;
+ 
+ /// Layout describes how to interpret a linear buffer as an N-dimensional tensor.
+@@ -11,5 +14,5 @@
+     shape: Shape,
+     /// Strides in elements. Negative strides enable zero-copy flip.
+-    strides: Vec<isize>,
++    strides: SignedStrides,
+     start_offset: usize,
+ }
+@@ -53,8 +56,11 @@
+     /// Create a new contiguous layout (row-major/C-order).
+     pub fn contiguous(shape: Shape) -> Self {
+-        let strides: Vec<isize> = contiguous_strides_usize(&shape)
+-            .into_iter()
+-            .map(|s| s as isize)
+-            .collect();
++        // Keep the products in usize, as in contiguous_strides_usize.
++        let mut strides = SignedStrides::from_elem(1, shape.num_dims());
++        let mut stride = 1usize;
++        for axis in (1..shape.num_dims()).rev() {
++            stride *= shape[axis];
++            strides[axis - 1] = stride as isize;
++        }
+ 
+         Self {
+@@ -70,5 +76,5 @@
+         Self {
+             shape,
+-            strides,
++            strides: SignedStrides::from_vec(strides),
+             start_offset,
+         }
+@@ -169,5 +175,5 @@
+ 
+         let new_dims: Vec<usize> = axes.iter().map(|&i| self.shape[i]).collect();
+-        let new_strides: Vec<isize> = axes.iter().map(|&i| self.strides[i]).collect();
++        let new_strides: SignedStrides = axes.iter().map(|&i| self.strides[i]).collect();
+ 
+         Self {
+@@ -572,4 +578,30 @@
+     }
+ 
++    #[test]
++    fn test_signed_strides_across_inline_capacity() {
++        let capacity = SignedStrides::new().inline_size();
++        for rank in [0, 1, capacity, capacity + 1] {
++            let shape = Shape::from(vec![2usize; rank]);
++            let expected = contiguous_strides_usize(&shape)
++                .into_iter()
++                .map(|s| s as isize)
++                .collect();
++            let layout = Layout::contiguous(shape.clone());
++            assert_eq!(layout, Layout::new(shape, expected, 0));
++            assert_eq!(layout.strides.spilled(), rank > capacity);
++            if rank > 0 {
++                let axes = (0..rank).rev().collect::<Vec<_>>();
++                let view = layout.flip(&[0]).permute(&axes);
++                assert_eq!(view.start_offset(), 1 << (rank - 1));
++                assert_eq!(view.flip(&[rank - 1]).permute(&axes), layout);
++            }
++        }
++
++        let empty = Layout::contiguous(Shape::from([2, 0, 3]));
++        assert_eq!(empty.strides(), &[0, 3, 1]);
++        let view = Layout::new(Shape::from([2, 3]), vec![0, -1], 2);
++        assert_eq!(view.clone().index(&[1, 2]), 0);
++    }
++
+     #[test]
+     fn test_transpose() {

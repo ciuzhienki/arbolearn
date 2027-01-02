@@ -1,0 +1,44 @@
+--- a/src/runtime/memory_management.rs
++++ b/src/runtime/memory_management.rs
+@@ -1,10 +1,6 @@
+-use crate::{
+-    NodeId,
+-    collections::{HashMap, HashSet},
+-    graph::Parent,
+-    tensor::NodeRefCount,
+-};
++use crate::{NodeId, graph::Parent, tensor::NodeRefCount};
+ use alloc::{borrow::ToOwned, vec, vec::Vec};
++use hashbrown::{HashMap, HashSet};
+
+ use burn_std::sync::Arc;
+
+--- a/src/graph/traversal.rs
++++ b/src/graph/traversal.rs
+@@ -1,10 +1,7 @@
+ use super::{Step, StepBoxed};
+-use crate::{
+-    NodeId,
+-    collections::{HashMap, HashSet},
+-    graph::Parent,
+-};
++use crate::{NodeId, graph::Parent};
+ use alloc::{vec, vec::Vec};
++use hashbrown::{HashMap, HashSet};
+
+ /// Breadth for search algorithm.
+ pub struct GraphTraversal;
+--- a/src/runtime/server.rs
++++ b/src/runtime/server.rs
+@@ -29,8 +29,9 @@
+
+ #[derive(Default)]
+ pub struct AutodiffServer {
+-    steps: HashMap<NodeId, StepBoxed>,
+-    actions_builder: HashMap<NodeId, CheckpointerBuilder>,
++    // Graph-local IDs use the same tables in std and no_std.
++    steps: hashbrown::HashMap<NodeId, StepBoxed>,
++    actions_builder: hashbrown::HashMap<NodeId, CheckpointerBuilder>,
+     memory_management: GraphMemoryManagement,
+ }
+

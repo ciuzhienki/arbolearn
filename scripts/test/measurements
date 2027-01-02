@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# Test the catalog and experiment methods without archived observations or network access.
+#
+# usage: test/measurements [--full]
+set -euo pipefail
+cd -P "$(dirname "$0")/../.."
+python3 -BS scripts/measurements.py check
+python3 -BS -m unittest discover -t scripts -s scripts/measurement
+python3 -BS -m unittest discover -s crates/bench/compare/budget
+python3 -BS crates/bench/compare/partition/test_report.py
+if (($# == 0)); then
+  echo "Checking algorithms on synthetic inputs. Use --full for all historical tests."
+  exec scripts/test/parallel
+fi
+[[ $# == 1 && $1 == --full ]] || exit 2
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+python3 -BS scripts/measurements.py sources --output "$work/base"
+python3 -BS scripts/measurements.py sources --legacy --output "$work/legacy"
+python3 -BS scripts/measurements.py sources --pre-split --output "$work/collector"
+(
+  cd "$work/collector"
+  python3 -BS -m unittest scripts.measurement.test_checkout.StudySources.test_a_study_selects_only_the_revisions_it_measured
+)
+# The conditioning checks import their siblings from the measured directory.
+python3 -BS - "$work/legacy" <<'PY'
+import sys
+from pathlib import Path
+from scripts.measurement.layout import CONDITIONING, restore_checks
+
+tree = Path(sys.argv[1])
+paths = {p.relative_to(tree) for p in (tree / CONDITIONING).rglob("*") if p.is_file()}
+restore_checks(tree, paths)
+PY
+cd "$work/legacy"
+# Exhaustive finite outcomes are cheap to regenerate without research data.
+python3 -BS bench/compare/compute/history/bounded/bounded.py
+python3 -BS bench/compare/compute/history/bounded/crossover.py
+python3 -BS bench/compare/compute/risk/strata/review.py
+# Some tests check the measured library as well as the synthetic cases.
+# Export the shared sources once and reconstruct the individual measured revisions.
+d=bench/compare/compute/parallel
+locked=bench/compare/compute/width/defaults/test_review.py
+hook=$d/hostgraph/test_hostgraph.py
+sessions=$d/sessions/test_sessions.py
+tail=$d/tailbatch/test_tail.py
+# Reconstruct the three fixed-teacher examples from the shipping source and both patches.
+python3 -BS "$d/labels/build.py" "$work/teacher" --stage-only
+python3 -BS - "$work" <<'PY'
+import sys
+from pathlib import Path
+from scripts.measurement.checkout import CATALOG, apply_checked, study_revision, verify_inventory
+from scripts.measurement.snapshot import snapshot
+
+work = Path(sys.argv[1])
+for study in ("defaults", "tailbatch", "propagation", "endpoints", "centering", "projection", "discoveries", "spread"):
+    snapshot(work / "base", work / study, study)
+parallel = Path("bench/compare/compute/parallel")
+for study in ("endpoints", "centering", "projection"):
+    verify_inventory(work / study, parallel / "endpoints/library.sha256")
+    verify_inventory(work / study, parallel / study / "sources.sha256")
+for name in ("library", "sources"):
+    verify_inventory(work / "discoveries", parallel / "discoveries" / f"{name}.sha256")
+# Both versions of the projection reader must be reconstructible under a parent checkout.
+tree = work / "projection"
+reader = parallel / "projection"
+for forward, name in ((False, "collector"), (True, "sources")):
+    apply_checked(tree, reader / "reader.patch",
+                  "ea876e8ac3d0b82ccbdf71fe864729db1dbfbddc363143834768bee732dfa030", forward)
+    verify_inventory(tree, reader / f"{name}.sha256")
+# Exercise the nested Cargo inventory without fitting the student.
+base = work / "base"
+study_revision(base, verify_inventory(base, CATALOG / "gradients.sha256"))
+PY
+# Build the three exact driver trees from their measured sources, without CUDA.
+study=$work/propagation/$d/propagation
+python3 -BS "$study/compact/build_scalar.py" "$work/staged" --original --stage-only
+python3 -BS "$study/compact/build_scalar.py" "$work/scalar" --stage-only
+python3 -BS "$study/stress/compare.py" --build "$work/stress" --stage-only
+study=$work/spread/$d/spread
+python3 -BS "$study/stage.py" "$work/rows" --stage-only
+python3 -BS "$study/resolution/run.py" "$work/rows" --stage-only
+(cd "$work/defaults" && python3 -BS "$locked")
+for file in "$hook" "$sessions" "$tail"; do
+  (cd "$work/tailbatch" && python3 -BS "$file")
+done
+
+# Share a single worker build between all readers of the same study.
+export OVERLAP_BIN="$work/overlap"
+rustc --edition=2021 -O -C overflow-checks=yes -Dwarnings "$d/overlap/main.rs" -o "$OVERLAP_BIN"
+rustc --edition=2024 -Dwarnings -Coverflow-checks=yes "$d/amortized/worker.rs" -o "$work/prices"
+python3 -BS "$d/amortized/test_worker.py" --worker "$work/prices"
+python3 -BS "$d/incumbent/build.py" --worker "$work/warm"
+python3 -BS "$d/incumbent/test_worker.py" --worker "$work/warm"
+python3 -BS "$d/incumbent/test_cycle.py" --worker "$work/warm"
+
+# Keep each study's imports local. Never discover tests inside downloaded records.
+find bench/compare/compute -name records -prune -o -name 'test_*.py' -type f \
+  ! -path "$locked" ! -path "$hook" ! -path "$sessions" ! -path "$tail" \
+  ! -path "$d/amortized/test_worker.py" \
+  ! -path "$d/incumbent/test_worker.py" ! -path "$d/incumbent/test_cycle.py" -print0 |
+  LC_ALL=C sort -z | xargs -0 -n 1 python3 -BS

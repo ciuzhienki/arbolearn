@@ -1,0 +1,23 @@
+# Learn Both Scores from Just One List
+
+A single exact posterior request can also supply an unbiased log-score gradient for a fixed student and teacher. Both models are evaluated **only at the requested actions**. No normalizer, second list, or replay of unobserved proposals is needed. This is a signed error signal for fitting a fixed target. Reusing a list after updating the student would require another argument.
+
+* [Mark a student position](marks.md) and draw the teacher on the strict suffix. The weight cancels the cost of reserving at least one later proposal. The marked endpoints have the product law. This gives a squared error guarantee of order `KL(π ‖ u)/(1−s)`. An unbounded contrast with the right mean can fail even this order.
+* [Average over the record](record.md) to remove the acceptance coins, skipped repeats, and unknown list length. The conditional calculation takes O(D²) work for D paid slots, or O(BD) for a different balanced kernel over B occupied binary ratio intervals. Both need O(D) space.
+* [Small counterexamples](limits.md) separate this guarantee from the optimal binary constant. [Choosing the first role](swap.md) repairs the split example, with a proof for one rare action against any finite number of common actions at the floor. It does not improve risk pointwise. Averaging over the set costs exponential work.
+
+This improves the available information contract relative to the [known student method](../../one.md). For at least two lists prefer the sharper [complete or ordered calculations](../README.md) when feasible. These are research references. We have no evidence for improving a trained model or replacing a planner decision with the single-list calculation.
+
+For uniformly scored students the [local constant](constant/flat.md) improves on the binary benchmark by a factor of (1+s)/2. It is sharp over finite menus for the shared ticket process and discovery orders. [Exact matrix checks](constant/flat-results.md) include a failed variance identity and a binary example outside these assumptions.
+
+## Checks and Evidence
+
+[Study plan](plan.md), [order correction](swap-plan.md), [numerical plan](numeric-plan.md), and [replay](reproduce.md). All 112,590 paid records on the reused grid of 8,100 menus passed the independent ticket calculation. All 598,590 marked coordinates agreed in exact arithmetic. On 7,620 positive-risk menus, conditioning on terminal-first order improved every raw risk, with median ratio 0.90232. Further set conditioning improved 7,500, with median ratio 0.98773. Against the earlier set estimator with a known student the new set calculation won 5,698 and lost 542, with worst ratio 1.267 or less. The two methods have different information.
+
+The raw ratio to the binary lower constant exceeded one on 231 grid cases. Both conditioned calculations stayed below one there, yet each fails on [targeted inputs](limits.md). At s = 0.0001, predicting which role should be first reduced the split ratio from 1.020738 to 0.999900. At s = 0.001 it went from 1.019881 to 0.999000. The correction passed all checks against two independent absorbing processes. On the nonzero grid it decreased 945 risks and increased 4,335 compared with the set estimator that kept the original role order. The largest ratio was 8.165. Against the known-student estimator it won 3,929 and lost 2,497 with worst ratio 7.877 or less. Among 24 numerical counterexample searches, all final candidates were below one after rational replay. The largest was between 0.999999999943975 and 0.999999999943976. This is a failed attempt to disprove a bound. The sharp constant on arbitrary menus is open.
+
+[Direct and separated ordered calculations](numeric.py) agreed exactly for all reused records plus 1,920 records on 30 new four-action menus. The ordered formula versus the symmetric one improved 3,859 risks and increased 3,585 on the reused grid. The range of positive-risk ratios was 0.998406 to 1.000932, rounded. For the new menus the counts were 11 and 17, within 0.99983 to 1.00005. Omitting the residual biased 7,444 reused means and 28 new ones. A [two-action example](test_single.py) gives exact coordinate bias 49/16691184. These are checks of finite identities with deliberately small and reused menus.
+
+### Resolving Tiny Contrasts
+
+Both CPUs produced identical bytes on 114,694 records including 184 additional stress cases. [Numerical details](precision.md) describe why a good absolute tolerance can still lose information. A local center restored 16 missing coordinates and cut residuals at exact zeros from 237 to three. Larger first moments cost more work. Keep both workers to test this trade-off. No timing acceptance was attempted.

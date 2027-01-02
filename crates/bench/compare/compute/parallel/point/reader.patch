@@ -1,0 +1,155 @@
+--- a/crates/device/src/kernel/revalue.rs
++++ b/crates/device/src/kernel/revalue.rs
+@@ -111,13 +111,15 @@
+     mode: u32,
+     parameter: f64,
+     k: u32,
+-) -> f64 {
++    publish: bool,
++) -> (f64, usize) {
+     let chance = !d.columns && tree[node + 3 * d.n] != 0;
+     let actor = decision_actor(d, tree, node);
+     let mut n = 0u32;
+     let mut best = policy::lowest();
+     let mut ties = 0u32;
+     let mut mass = 0.0_f64;
++    let mut winner = 0usize;
+     let start = weights_start(d, node);
+     for a in 0..d.a {
+         let child = edge(d, tree, node, a);
+@@ -133,18 +135,38 @@
+                 };
+                 data[start + a * d.stride] = count;
+                 mass += count;
++                winner = child;
+             } else {
+                 let x = data[payoff(d, child, actor)];
+                 if x >= best {
+                     ties = if x == best { ties + 1 } else { 1u32 };
+                     best = x;
++                    if ties == 1 {
++                        winner = child;
++                    }
+                 }
+             }
+         }
+     }
++    // An interior decision need not publish probabilities. A unique
++    // supported child, the first maximum under Argmax, or an unshared
++    // greedy maximum lets every player take exactly the same child.
++    let mut point = 0usize;
++    if !publish
++        && !chance
++        && (mode != 3 || k > 0)
++        && (n == 1
++            || mode == 4
++            || (ties == 1 && ((mode == 1 && parameter == 0.) || (mode == 3 && k == 1))))
++    {
++        point = winner;
++    }
+     if !chance && n > 0 && mode != 0 {
+         if mode == 3 && k > n {
+             mass = -1.;
++            point = 0;
++        } else if point != 0 {
++            mass = 1.;
+         } else {
+             let mut floor = best;
+             let mut share = 1.0_f64;
+@@ -196,7 +218,7 @@
+             }
+         }
+     }
+-    mass
++    (mass, point)
+ }
+ 
+ pub(crate) fn actors<'a>(params: &[u32], tree: &'a [u32]) -> &'a [u32] {
+--- a/crates/device/src/kernel/revalue/pass.rs
++++ b/crates/device/src/kernel/revalue/pass.rs
+@@ -74,6 +74,7 @@
+                 own.prior_limit
+             };
+             let mut mass = 0.0_f64;
++            let mut point = 0usize;
+             let mut amount = 0.0_f64;
+             let mut doubled = false;
+             // A single visit cannot have expanded children.
+@@ -101,7 +102,10 @@
+                         break;
+                     }
+                 } else {
+-                    mass = weights(slots, tree, data, node, mode & 7u32, parameter, k);
++                    let (sum, child) =
++                        weights(slots, tree, data, node, mode & 7u32, parameter, k, false);
++                    mass = sum;
++                    point = child;
+                 }
+                 if mass < 0. {
+                     failure = 1;
+@@ -110,6 +114,7 @@
+             }
+             let choice = prior::Choice {
+                 mass,
++                point,
+                 amount,
+                 doubled,
+                 transfer: mode & 7u32 == 7u32,
+@@ -244,7 +249,7 @@
+     policy: &mut [f64],
+     value: &mut [f64],
+ ) -> u32 {
+-    let mass = weights(d, tree, data, lane, root_mode, root_parameter, root_k);
++    let (mass, _) = weights(d, tree, data, lane, root_mode, root_parameter, root_k, true);
+     finish(
+         d,
+         lane,
+--- a/crates/device/src/kernel/revalue/prior.rs
++++ b/crates/device/src/kernel/revalue/prior.rs
+@@ -172,6 +172,7 @@
+ #[derive(Clone, Copy)]
+ pub(super) struct Choice {
+     pub mass: f64,
++    pub point: usize,
+     pub amount: f64,
+     pub doubled: bool,
+     pub transfer: bool,
+@@ -182,6 +183,7 @@
+ pub(super) fn ordinary(mass: f64, counted: bool) -> Choice {
+     Choice {
+         mass,
++        point: 0,
+         amount: 0.,
+         doubled: false,
+         transfer: false,
+@@ -219,6 +221,7 @@
+     };
+     Choice {
+         mass,
++        point: 0,
+         amount,
+         doubled,
+         transfer,
+@@ -235,7 +238,13 @@
+     player: usize,
+     choice: Choice,
+ ) -> f64 {
+-    let raw = expected(d, tree, data, node, player, choice.mass, choice.counted);
++    // expected restores the first supported value for constant payoffs,
++    // including the sign of zero. With a point mass this is exactly Q.
++    let raw = if choice.point != 0 {
++        data[payoff(d, choice.point, player)]
++    } else {
++        expected(d, tree, data, node, player, choice.mass, choice.counted)
++    };
+     let mut result = raw;
+     if choice.amount > 0. {
+         let actor = decision_actor(d, tree, node) == player;
+@@ -444,6 +453,7 @@
+     }
+     Choice {
+         mass,
++        point: 0,
+         amount,
+         doubled,
+         transfer: kind == 7u32,

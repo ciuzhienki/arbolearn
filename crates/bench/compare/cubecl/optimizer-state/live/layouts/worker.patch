@@ -1,0 +1,73 @@
+--- a/bench/compare/training/control_jax.py
++++ b/bench/compare/training/control_jax.py
+@@ -150,7 +150,8 @@
+     if width is not None and width != spec["steps"]:
+ 
+         def owned_start(weights):
+-            # start repeats the input weights and zeros. Materialize each leaf once per timed fit so even the first scan can consume it.
++            # start repeats the input weights and zeros. Materialize each
++            # leaf once per timed fit so even the first scan can consume it.
+             return jax.tree.map(jnp.copy, start(weights))
+ 
+         def advance(state, rows):
+@@ -173,7 +174,8 @@
+                         raise ValueError("non-finite training loss")
+                 losses.append(values)
+             if defer:
+-                # Fetch the separate outputs together. Stack only on the host in fit_function and keep the optimizer on device.
++                # Fetch the separate outputs together. Stack only on the
++                # host in fit_function and keep the optimizer on device.
+                 losses = jax.device_get(losses)
+                 jax.block_until_ready(state)
+                 if not all(np.isfinite(host).all() for host in losses):
+@@ -184,7 +186,8 @@
+         compiled = jax.jit(step)
+ 
+         def train(weights, batches):
+-            # A compiled *update* at each host call. Match Burn's per-step completion and host loss read, even at the tail.
++            # A compiled *update* at each host call. Match Burn's
++            # per-step completion and host loss read, even at the tail.
+             state = initialize(weights)
+             losses = []
+             for batch in batches:
+@@ -199,7 +202,9 @@
+ 
+         @jax.jit
+         def train(weights, batches):
+-            # Like a recorded graph, this specializes on each live row count and the target refresh schedule. Inputs stay dynamic. No transfer or host barrier separates the compiled updates.
++            # Like a recorded graph, this specializes on each live row count
++            # and the target refresh schedule. Inputs stay dynamic. No
++            # transfer or host barrier separates the compiled updates.
+             state = start(weights)
+             losses = []
+             for i, batch in enumerate(batches, start=1):
+@@ -210,7 +215,8 @@
+ 
+         @jax.jit
+         def train(weights, batches):
+-            # A single group has no pause. Compile initialization with the scan and return all state, as in a complete fit.
++            # A single group has no pause. Compile initialization with the
++            # scan and return all state, just as for an ungrouped fit.
+             rows = batches[0] if width else batches
+             return jax.lax.scan(step, start(weights), rows, unroll=unroll)
+ 
+@@ -229,7 +235,8 @@
+ 
+ 
+ def packed_trainer(train, weights):
+-    # Match the CUDA schedule's one upload and three downloads. Split input parameters and concatenate each output model inside the JIT.
++    # Match the CUDA schedule's one upload and three downloads. Split
++    # input parameters and concatenate each output model inside the JIT.
+     (inputs, hidden), actions = weights[0].shape, weights[-1].size
+ 
+     @jax.jit
+@@ -331,7 +338,8 @@
+         discount = column("discount", np.float32)
+         compact = record.get("jax_compact", False)
+         if by_step:
+-            # Different shapes are permitted at this boundary. The warmup runs the entire replay, including every encountered shape.
++            # Different shapes are permitted at this boundary. The warmup
++            # runs the entire replay, including every encountered shape.
+             def step(i):
+                 s = slice(i, i + 1)
+                 fields = successors(

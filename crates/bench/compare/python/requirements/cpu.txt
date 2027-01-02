@@ -1,0 +1,5 @@
+# Python dependency versions for the Othello comparison.
+mctx==0.0.71
+Pgx==2.6.0
+jax==0.12.1
+open_spiel==2.0.2

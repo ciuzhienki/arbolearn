@@ -1,0 +1,120 @@
+--- a/crates/cubecl-common/src/device/handle/channel.rs
++++ b/crates/cubecl-common/src/device/handle/channel.rs
+@@ -838,21 +838,6 @@
+     /// late it notices a shutdown, never how late it runs work.
+     const PARK_STEP_SERVER: Duration = Duration::from_micros(150);
+ 
+-    /// The client has the buffer to fill plus we add a factor of two to account for the double
+-    /// buffering approach.
+-    const CLIENT_BUDGET_FACTOR: u32 = CHANNEL_MAX_TASK as u32 * 2u32;
+-
+-    /// Number of `spin_loop` iterations on the client before yielding when the
+-    /// queue is full. Longer than the server budget because a producer stall is
+-    /// expected to resolve quickly (the server only needs to swap buffers).
+-    const SPIN_BUDGET_CLIENT: u32 = SPIN_BUDGET_SERVER * CLIENT_BUDGET_FACTOR;
+-    /// Number of `thread::yield_now` calls on the client after the spin budget
+-    /// is exhausted, before dropping to sleeping.
+-    const YIELD_BUDGET_CLIENT: u32 = YIELD_BUDGET_SERVER * CLIENT_BUDGET_FACTOR;
+-    /// Sleep duration on the client once both budgets are exhausted. Kept short
+-    /// to avoid stalling the producer's critical path.
+-    const SLEEP_STEP_CLIENT: Duration = Duration::from_micros(75);
+-
+     /// The client-side handle used to enqueue tasks.
+     pub struct DeviceClient {
+         state: Arc<State>,
+@@ -909,23 +894,21 @@
+         pub fn enqueue<F: FnOnce() + Send + 'static>(&self, func: F) -> Result<(), CallError> {
+             let mut idle_count: u32 = 0;
+             loop {
+-                let index = self.state.available_index.fetch_add(1, Ordering::Acquire) as usize;
+-                if index >= CHANNEL_MAX_TASK {
+-                    // The queue is full; back off until the server flushes/swaps buffers.
+-                    if idle_count < SPIN_BUDGET_CLIENT {
+-                        spin_loop();
+-                    } else if idle_count < SPIN_BUDGET_CLIENT + YIELD_BUDGET_CLIENT {
+-                        std::thread::yield_now();
+-                    } else {
+-                        std::thread::sleep(SLEEP_STEP_CLIENT);
++                if (self.state.available_index.load(Ordering::Relaxed) as usize) < CHANNEL_MAX_TASK
++                {
++                    let index = self.state.available_index.fetch_add(1, Ordering::Acquire) as usize;
++                    if index < CHANNEL_MAX_TASK {
++                        self.state.init_task_at(index, func);
++                        self.state.enqueued(1);
++                        return Ok(());
+                     }
+-                    idle_count = idle_count.saturating_add(1);
+-                    continue;
+                 }
+-
+-                self.state.init_task_at(index, func);
+-                self.state.enqueued(1);
+-                return Ok(());
++                if idle_count < self.state.client_spins {
++                    spin_loop();
++                } else {
++                    self.state.wait_for_slot();
++                }
++                idle_count = idle_count.saturating_add(1);
+             }
+         }
+ 
+@@ -952,11 +935,28 @@
+         server: OnceLock<Thread>,
+         /// Whether the server is parked, or about to be ([`Server::park`]).
+         parked: AtomicBool,
++        // Spinning cannot help a consumer sharing our only CPU.
++        client_spins: u32,
++        waiting: AtomicU32,
++        swap_lock: std::sync::Mutex<()>,
++        swapped: std::sync::Condvar,
+         /// The runner id (for debugging purposes).
+         runner_id: RunnerId,
+     }
+ 
+     impl State {
++        fn wait_for_slot(&self) {
++            let mut guard = self.swap_lock.lock().unwrap_or_else(|e| e.into_inner());
++            // Either the server observes this registration after its reset
++            // or this client observes a free slot. The lock closes the
++            // window between observing a full queue and going to sleep.
++            self.waiting.fetch_add(1, Ordering::SeqCst);
++            while self.available_index.load(Ordering::SeqCst) as usize >= CHANNEL_MAX_TASK {
++                guard = self.swapped.wait(guard).unwrap_or_else(|e| e.into_inner());
++            }
++            self.waiting.fetch_sub(1, Ordering::SeqCst);
++        }
++
+         /// Fills the rest of the current queue with no-op tasks so a partially
+         /// filled buffer reaches [`CHANNEL_MAX_TASK`] and the server swaps it in.
+         ///
+@@ -1058,6 +1058,14 @@
+                 shutdown: AtomicBool::new(false),
+                 server: OnceLock::new(),
+                 parked: AtomicBool::new(false),
++                client_spins: if std::thread::available_parallelism().is_ok_and(|n| n.get() == 1) {
++                    0
++                } else {
++                    SPIN_BUDGET_SERVER
++                },
++                waiting: AtomicU32::new(0),
++                swap_lock: std::sync::Mutex::new(()),
++                swapped: std::sync::Condvar::new(),
+                 runner_id,
+             });
+ 
+@@ -1197,6 +1205,14 @@
+             //
+             // It is very important to be the last thing to reset.
+             self.state.available_index.store(0, Ordering::SeqCst);
++            if self.state.waiting.load(Ordering::SeqCst) != 0 {
++                let _guard = self
++                    .state
++                    .swap_lock
++                    .lock()
++                    .unwrap_or_else(|e| e.into_inner());
++                self.state.swapped.notify_all();
++            }
+         }
+     }
+ }

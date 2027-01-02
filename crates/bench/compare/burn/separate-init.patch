@@ -1,0 +1,140 @@
+--- a/bench/compare/training/control_jax.py
++++ b/bench/compare/training/control_jax.py
+@@ -10,7 +10,6 @@
+ import jax.numpy as jnp
+ import numpy as np
+ from control_config import configure_jax, group_controls, resident_input, supports_pause
+-from control_groups import check_residency, deferred_losses, split_groups
+ from control_profiling import host_profile, profiler
+ 
+ 
+@@ -74,6 +73,7 @@
+ 
+ 
+ def updates(spec, *, checked, powi, controls=False):
++    """The same start and update functions drive timing and trajectory analysis."""
+     method = spec["method"]
+     rate, sync = spec["rate"], spec["sync"]
+     # Rust accepts u64 periods. Keep unreachable refreshes out of the
+@@ -140,15 +140,12 @@
+ 
+ def trainer(spec, *, unroll=1, checked=False, static=False, powi=False, controls=False):
+     width = spec.get("group_steps")
+-    defer = deferred_losses(spec, static=static)
+     if controls and (width is None or not powi):
+         raise ValueError("controls need grouped training and f32 Adam corrections")
+     start, step = updates(spec, checked=checked, powi=powi, controls=controls)
+-    if width is not None and (
+-        static or unroll > width or spec.get("boundary", "fit") != "fit"
+-    ):
+-        raise ValueError("grouped training needs a scan per group")
+-    if width is not None and width != spec["steps"]:
++    if width is not None:
++        if static or unroll > width or spec.get("boundary", "fit") != "fit":
++            raise ValueError("grouped training needs a scan per group")
+ 
+         def owned_start(weights):
+             # start repeats the input weights and zeros. Materialize each
+@@ -158,7 +155,8 @@
+         def advance(state, rows):
+             return jax.lax.scan(step, state, rows, unroll=unroll)
+ 
+-        # Avoid forwarded targets when static or copied at every step.
++        # Use the same scan at every width, including one group. Avoid
++        # forwarded targets when static or copied at every step.
+         donate = 1 < spec["sync"] <= spec["steps"]
+         initialize = jax.jit(owned_start if donate else start)
+         run = jax.jit(advance, donate_argnums=(0,)) if donate else jax.jit(advance)
+@@ -168,19 +166,11 @@
+             losses = []
+             for group in batches:
+                 state, values = run(state, group)
+-                if not defer:
+-                    values = np.asarray(values)
+-                    jax.block_until_ready(state)
+-                    if not np.isfinite(values).all():
+-                        raise ValueError("non-finite training loss")
+-                losses.append(values)
+-            if defer:
+-                # Fetch the separate outputs together. Stack only on the
+-                # host in fit_function and keep the optimizer on device.
+-                losses = jax.device_get(losses)
++                host = np.asarray(values)
+                 jax.block_until_ready(state)
+-                if not all(np.isfinite(host).all() for host in losses):
++                if not np.isfinite(host).all():
+                     raise ValueError("non-finite training loss")
++                losses.append(host)
+             return state, losses
+     elif spec.get("boundary", "fit") == "step":
+         initialize = jax.jit(start)
+@@ -216,10 +206,9 @@
+ 
+         @jax.jit
+         def train(weights, batches):
+-            # A single group has no pause. Compile initialization with the
+-            # scan and return all state, just as for an ungrouped fit.
+-            rows = batches[0] if width else batches
+-            return jax.lax.scan(step, start(weights), rows, unroll=unroll)
++            # Return all state so XLA cannot drop the last target refresh
++            # or optimizer writes. Only the loss vector crosses to the host.
++            return jax.lax.scan(step, start(weights), batches, unroll=unroll)
+ 
+     return train
+ 
+@@ -298,7 +287,6 @@
+ 
+ 
+ def prepare(record):
+-    check_residency(record)
+     data = record["problem"]
+     spec = data["spec"]
+     rows, width = spec["steps"], spec["batch"]
+@@ -363,7 +351,14 @@
+             else (batches, schedule)
+         )
+     if (group := spec.get("group_steps")) is not None:
+-        batches = split_groups(batches, rows, group, by_step)
++        if type(group) is not int or group < 1 or rows % group or by_step:
++            raise ValueError("expected equal groups of resident training batches")
++        # Slice all leaves on the host, including the optional global Adam
++        # schedule. The timed loop iterates resident groups without slicing.
++        batches = tuple(
++            jax.tree.map(lambda x, start=i: x[start : start + group], batches)
++            for i in range(0, rows, group)
++        )
+     live = np.asarray(data["live"])
+     evaluation = x[live]
+     legal = [data["legal"][s] for s in live]
+@@ -400,7 +395,6 @@
+             "setup_ns": time.perf_counter_ns() - start,
+             "jax": jax.__version__,
+             "jax_controls": record.get("jax_controls", False),
+-            "defer_losses": record["problem"]["spec"].get("defer_losses", False),
+             "backend": jax.default_backend(),
+             "jax_cpu_async": (
+                 jax.config.values.get("jax_cpu_enable_async_dispatch")
+@@ -412,6 +406,7 @@
+     for line in sys.stdin:
+         request = json.loads(line)
+         if request == "hlo":
++            # Keep the shape and optimizer arguments identical to a real fit.
+             # Only a whole resident fit maps directly to this executable.
+             if (
+                 host_weights is not None
+@@ -442,8 +437,13 @@
+                 "peak_pool_bytes",
+                 "num_allocs",
+             )
+-            snapshot = {k: stats[k] for k in keys if k in stats} if stats else None
+-            emit({"allocator": snapshot})
++            emit(
++                {
++                    "allocator": {k: stats[k] for k in keys if k in stats}
++                    if stats
++                    else None
++                }
++            )
+             continue
+         ((operation, count),) = request.items()
+         stop = sample = None

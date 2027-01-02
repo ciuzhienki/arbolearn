@@ -1,0 +1,324 @@
+--- a/examples/posterior/main.rs
++++ b/examples/posterior/main.rs
+@@ -38,9 +38,18 @@
+     let m: Vec<_> = q.iter().copied().map(multiplier).collect();
+ 
+     let value = plan.value(&m, &q)?;
+-    let slots = plan.finish(&m, &mut next)?;
++    let gain = plan.improvement(&m, &q)?;
++    let redistribution = plan.redistribute(&prior, &m)?;
++    let mut other = Rng::new(17);
++    let (before, after) = redistribution
++        .play(&mut || other.next_u64())
++        .ok_or("invalid redraw")?;
++    let proposals = plan.paired(&m, &mut next)?;
+     let mut draws = Vec::new();
+-    for i in slots {
++    let mut paired = 0.;
++    for pair in &proposals {
++        let i = pair.winner();
++        paired += 0.25 * pair.gain(&q).ok_or("missing score")?;
+         draws.push((
+             *paid.get(i).ok_or("missing action")?,
+             *q.get(i).ok_or("missing score")?,
+@@ -53,13 +62,28 @@
+     );
+     println!("Scored samples {draws:?}");
+     println!("Estimated posterior mean {value:.6}");
++    println!("Estimated score gain over the prior {gain:.6}, using only the pairs {paired:.6}");
++    let first = proposals.first().ok_or("no pair")?;
++    let mut trial = rng.clone();
++    let play = first.play(&mut || trial.next_u64());
++    println!(
++        "Coupled posterior from {} to {}",
++        paid.get(first.first()).ok_or("missing reference")?,
++        paid.get(play).ok_or("missing action")?
++    );
++    println!("Redistributing only paid mass from {before} to {after}");
+     #[cfg(all(feature = "rl", feature = "search"))]
+-    check_planner(&draws, value, &rng)?;
++    check_planner(&draws, value, gain, &rng)?;
+     Ok(())
+ }
+ 
+ #[cfg(all(feature = "rl", feature = "search"))]
+-fn check_planner(draws: &[(usize, f64)], value: f64, expected: &Rng) -> Result<(), Box<dyn Error>> {
++fn check_planner(
++    draws: &[(usize, f64)],
++    value: f64,
++    gain: f64,
++    expected: &Rng,
++) -> Result<(), Box<dyn Error>> {
+     use arbolearn::rl::control::Collector;
+     use arbolearn::rl::planning::{ActionValues, Measured, Planner};
+     use arbolearn::rl::{Discrete, Policy};
+@@ -78,7 +102,7 @@
+     let decision = actor.act(&obs, &mut rng)?;
+     let info = &decision.info.targets;
+     let actual = info.draws.map(|s| (s.action, s.score));
+-    if draws != actual || value != info.training.value || *expected != rng {
++    if draws != actual || value != info.training.value || gain != info.gain || *expected != rng {
+         return Err("mismatched one-step policy".into());
+     }
+     let counts = planner.evaluator.counts();
+--- a/examples/posterior/sampler.rs
++++ b/examples/posterior/sampler.rs
+@@ -3,6 +3,11 @@
+ 
+ #[path = "behavior.rs"]
+ pub mod behavior;
++#[path = "sampler/coupling.rs"]
++mod coupling;
++pub use coupling::{Pair, Redistribution};
++#[path = "sampler/improvement.rs"]
++mod improvement;
+ #[path = "sampler/index.rs"]
+ mod index;
+ #[cfg(test)]
+@@ -313,6 +318,10 @@
+         multipliers: &[u64],
+         next: &mut impl FnMut() -> u64,
+     ) -> Result<Vec<usize>, &'static str> {
++        self.resolve(multipliers, next, |_, winner| Some(winner))
++    }
++
++    fn check_multipliers(&self, multipliers: &[u64]) -> Result<(), &'static str> {
+         if multipliers.len() != self.needs.len()
+             || multipliers
+                 .iter()
+@@ -320,6 +329,16 @@
+         {
+             return Err("invalid paid multipliers");
+         }
++        Ok(())
++    }
++
++    fn resolve<T>(
++        &self,
++        multipliers: &[u64],
++        next: &mut impl FnMut() -> u64,
++        mut output: impl FnMut(usize, usize) -> Option<T>,
++    ) -> Result<Vec<T>, &'static str> {
++        self.check_multipliers(multipliers)?;
+         self.rows
+             .iter()
+             .map(|row| {
+@@ -332,6 +351,7 @@
+                     product(self.total, self.high),
+                     &mut |limit| below(next, limit),
+                 )
++                .and_then(|won| output(*row.first()?, won))
+                 .ok_or("incomplete list")
+             })
+             .collect()
+--- a/examples/posterior/sampler/value.rs
++++ b/examples/posterior/sampler/value.rs
+@@ -221,7 +221,7 @@
+         Ok(trace.target(value))
+     }
+ 
+-    fn check_replies(&self, m: &[u64], scores: &[f64]) -> Result<(), &'static str> {
++    pub(super) fn check_replies(&self, m: &[u64], scores: &[f64]) -> Result<(), &'static str> {
+         if self.rows.len() != 4
+             || m.len() != self.needs.len()
+             || scores.len() != m.len()
+--- a/examples/posterior/service.rs
++++ b/examples/posterior/service.rs
+@@ -3,6 +3,9 @@
+ //! A sampled frequency is not the probability of the played action.
+ 
+ pub use crate::sampler;
++#[path = "service/comparison.rs"]
++mod comparison;
++use comparison::Evidence;
+ #[cfg(test)]
+ #[path = "service/tests.rs"]
+ mod tests;
+@@ -90,10 +93,11 @@
+     }
+ }
+ 
+-/// Use the same model requests to estimate a gradient and record the conditional mass of the first winner.
++/// Estimate a gradient, a change in expected score, and the conditional mass of the chosen action.
+ pub struct ForTraining<T> {
+     teacher: T,
+     exploration: EpsilonGreedy,
++    coupled: bool,
+ }
+ 
+ impl<T> ForTraining<T> {
+@@ -101,7 +105,15 @@
+         Self {
+             teacher,
+             exploration: EpsilonGreedy::GREEDY,
+-        }
++            coupled: false,
++        }
++    }
++
++    /// Couple play to the first prior ticket. This changes the random stream and the information used to record behavior. Uniform exploration can subsequently replace the action.
++    #[must_use]
++    pub fn with_coupling(mut self) -> Self {
++        self.coupled = true;
++        self
+     }
+ 
+     /// Configure exploration here, before wrapping in `Collector::new`. A separate outer mixture may need a base mass below the binary64 range even when the final probability is ordinary.
+@@ -114,9 +126,14 @@
+ 
+ #[derive(Debug)]
+ pub struct Step<A> {
++    /// The four original posterior proposals before coupling or exploration.
+     pub draws: [Sample<A>; 4],
+     pub training: Training,
+-    context: Context<A>,
++    /// First prior ticket for the play proposal.
++    pub reference: Sample<A>,
++    /// Estimate of the posterior score minus the prior score, before any external exploration.
++    pub gain: f64,
++    context: Evidence<A>,
+     exploration: EpsilonGreedy,
+ }
+ 
+@@ -156,18 +173,22 @@
+             .plan
+             .training(&batch.m, &batch.scores)
+             .map_err(|_| PlanError::InvalidPolicy)?;
+-        let context = Context::new(&obs.actions, &batch.plan, &batch.m)
+-            .map_err(|_| PlanError::InvalidPolicy)?;
+         let mut trial = rng.clone();
+-        let draws = batch.draw(&mut trial)?;
++        let choice = batch.compare(
++            &obs.actions,
++            training,
++            self.exploration,
++            self.coupled,
++            &mut trial,
++        )?;
+         let action = if e == 0. {
+-            draws[0].action
++            choice.action
+         } else {
+-            // Sample from the mixture given the realized winner. For replay integrate over that winner with Context instead of recording the probability given the winner.
++            // Draw the mixture after play. The behavior mass integrates over the final play and exploration draws.
+             let scores: Vec<_> = obs
+                 .actions
+                 .iter()
+-                .map(|a| f64::from(*a == draws[0].action))
++                .map(|a| f64::from(*a == choice.action))
+                 .collect();
+             self.exploration
+                 .choose(obs, &scores, &mut trial)
+@@ -177,12 +198,7 @@
+         *rng = trial;
+         Ok(Decision {
+             action,
+-            info: Step {
+-                draws,
+-                training,
+-                context,
+-                exploration: self.exploration,
+-            },
++            info: choice.info,
+         })
+     }
+ }
+@@ -309,15 +325,7 @@
+         let won = plan
+             .finish(&m, &mut || trial.next_u64())
+             .map_err(|_| PlanError::InvalidPolicy)?;
+-        let sample = |&i: &usize| -> Result<_, PlanError> {
+-            let &(action, score) = replies.get(i).ok_or(PlanError::InvalidPolicy)?;
+-            let &multiplier = m.get(i).ok_or(PlanError::InvalidPolicy)?;
+-            Ok(Sample {
+-                action,
+-                multiplier,
+-                score,
+-            })
+-        };
++        let sample = |&i: &usize| scored(&replies, &m, i);
+         let [a, b, c, d] = won.as_slice() else {
+             return Err(PlanError::InvalidPolicy);
+         };
+@@ -326,3 +334,13 @@
+         Ok(draws)
+     }
+ }
++
++fn scored<A: Copy>(replies: &[(A, f64)], m: &[u64], i: usize) -> Result<Sample<A>, PlanError> {
++    let &(action, score) = replies.get(i).ok_or(PlanError::InvalidPolicy)?;
++    let &multiplier = m.get(i).ok_or(PlanError::InvalidPolicy)?;
++    Ok(Sample {
++        action,
++        multiplier,
++        score,
++    })
++}
+--- a/examples/posterior/service/tests.rs
++++ b/examples/posterior/service/tests.rs
+@@ -461,3 +461,65 @@
+         assert_eq!(saved, stream);
+     }
+ }
++
++#[test]
++fn coupled_play_uses_the_same_model_rows_and_records_the_coin() {
++    use arbolearn::rl::control::Collector;
++    let mut changes = 0;
++    let obs = obs();
++    for seed in 0..128 {
++        let run = |coupled: bool, epsilon| {
++            let mut p = planner(Fault::None, 7);
++            p.spec.exclude.clear();
++            let setting = ForTraining::new(Teacher {
++                planner: &mut p,
++                prior,
++                bounds: (1, 9),
++                multiplier: mass,
++            })
++            .with_exploration(EpsilonGreedy::new(epsilon).unwrap());
++            let policy = if coupled {
++                setting.with_coupling()
++            } else {
++                setting
++            };
++            let mut actor = Collector::new(policy);
++            let decision = actor.act(&obs, &mut Rng::new(seed)).unwrap();
++            (decision, p.evaluator.inner.seen)
++        };
++        let (base, expected) = run(false, 0.);
++        let (result, seen) = run(true, 0.);
++        assert_eq!(seen, expected);
++        let info = &result.info.targets;
++        assert_eq!(info.training, base.info.targets.training);
++        assert_eq!(info.draws, base.info.targets.draws);
++        assert_eq!(info.gain, base.info.targets.gain);
++        assert!(info.gain >= 0.);
++        let first = info.reference;
++        let other = info.draws[0];
++        assert!(q(result.action) >= first.score);
++        let up = if other.multiplier > first.multiplier {
++            (9 * (other.multiplier - first.multiplier)) as f64
++                / ((9 - first.multiplier) * other.multiplier) as f64
++        } else {
++            0.
++        };
++        let probability = |a| {
++            if a == first.action {
++                1. - up
++            } else if a == other.action {
++                up
++            } else {
++                0.
++            }
++        };
++        assert!((result.info.probability - probability(result.action)).abs() < 1e-15);
++        changes += usize::from(result.action != first.action);
++        let (mixed, seen) = run(true, 0.25);
++        assert_eq!(seen, expected);
++        let real = 0.75 * probability(mixed.action) + 0.25 / obs.actions.len() as f64;
++        assert!((real - mixed.info.probability).abs() < 1e-15);
++        assert_eq!(info.training, mixed.info.targets.training);
++    }
++    assert!(changes > 0);
++}

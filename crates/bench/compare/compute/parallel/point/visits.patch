@@ -1,0 +1,160 @@
+--- a/crates/device/src/kernel/expectation.rs
++++ b/crates/device/src/kernel/expectation.rs
+@@ -56,6 +56,25 @@
+     result
+ }
+ 
++// Interior visit weights are already present under each linked
++// child. Preserve the column layout for published decision reports.
++#[cfg_attr(feature = "cuda", cube)]
++fn supported(
++    d: Layout,
++    tree: &[u32],
++    data: &[Real],
++    node: usize,
++    a: usize,
++    child: usize,
++    counted: bool,
++) -> f64 {
++    if counted && !d.columns {
++        tree[child + 4 * d.n] as f64
++    } else {
++        weight(d, data, node, a)
++    }
++}
++
+ // A decision report includes unvisited priors and completed action
+ // values. Its distribution has already been normalized by selection.
+ #[cfg_attr(feature = "cuda", cube)]
+@@ -69,6 +88,7 @@
+ // Recover a decision from the stored evidence. A visit rule still
+ // has integer weights here. All other rules use the published policy.
+ #[cfg_attr(feature = "cuda", cube)]
++#[inline(never)]
+ fn exact(
+     d: Layout,
+     tree: &[u32],
+@@ -88,7 +108,7 @@
+         for a in 0..d.a {
+             let child = edge(d, tree, node, a);
+             if child != 0 {
+-                let raw = weight(d, data, node, a);
++                let raw = supported(d, tree, data, node, a, child, counted);
+                 let factor = if counted { raw } else { raw / mass };
+                 let (digit, slot) = precise::term(factor, data[payoff(d, child, p)] as f64, bit);
+                 total += digit;
+@@ -109,6 +129,7 @@
+ // Preserve the first supported zero and exact constants. A cancellation
+ // error can change which move wins when this value reaches its parent.
+ #[cfg_attr(feature = "cuda", cube)]
++#[inline(always)]
+ pub(super) fn expected(
+     d: Layout,
+     tree: &[u32],
+@@ -129,7 +150,7 @@
+         for a in 0..d.a {
+             let child = edge(d, tree, node, a);
+             if child != 0 {
+-                let w = weight(d, data, node, a) / mass;
++                let w = supported(d, tree, data, node, a, child, counted) / mass;
+                 if w > 0. {
+                     let x = data[payoff(d, child, p)] as f64;
+                     if !seen {
+@@ -160,29 +181,45 @@
+     }
+     // Rounded unit mass can overflow a finite convex combination.
+     if value.abs() > f64::MAX {
+-        let mut mean = 0.0_f64;
+-        let mut total = 0.0_f64;
+-        for a in 0..d.a {
+-            let child = edge(d, tree, node, a);
+-            if child != 0 {
+-                let w = weight(d, data, node, a) / mass;
+-                if w > 0. {
+-                    let x = data[payoff(d, child, p)] as f64;
+-                    let f = total.min(w) / (total + w);
+-                    let bigger = if w > total { x } else { mean };
+-                    let smaller = if w > total { mean } else { x };
+-                    mean = if (bigger < 0.) == (smaller < 0.) {
+-                        bigger + (smaller - bigger) * f
+-                    } else {
+-                        bigger * (1. - f) + smaller * f
+-                    };
+-                    total += w;
+-                }
++        value = rescale(d, tree, data, node, p, mass, counted);
++    }
++    value
++}
++
++// Keep the overflow recovery out of the branch specialized for
++// ordinary tree links or a one-step decision report.
++#[cfg_attr(feature = "cuda", cube)]
++#[inline(never)]
++fn rescale(
++    d: Layout,
++    tree: &[u32],
++    data: &[Real],
++    node: usize,
++    p: usize,
++    mass: f64,
++    counted: bool,
++) -> f64 {
++    let mut mean = 0.0_f64;
++    let mut total = 0.0_f64;
++    for a in 0..d.a {
++        let child = edge(d, tree, node, a);
++        if child != 0 {
++            let w = supported(d, tree, data, node, a, child, counted) / mass;
++            if w > 0. {
++                let x = data[payoff(d, child, p)] as f64;
++                let f = total.min(w) / (total + w);
++                let bigger = if w > total { x } else { mean };
++                let smaller = if w > total { mean } else { x };
++                mean = if (bigger < 0.) == (smaller < 0.) {
++                    bigger + (smaller - bigger) * f
++                } else {
++                    bigger * (1. - f) + smaller * f
++                };
++                total += w;
+             }
+         }
+-        value = mean;
+     }
+-    value
++    mean
+ }
+ 
+ #[test]
+--- a/crates/device/src/kernel/revalue.rs
++++ b/crates/device/src/kernel/revalue.rs
+@@ -133,9 +133,18 @@
+                 } else {
+                     tree[child + 4 * d.n] as f64
+                 };
++                if !publish && !d.columns {
++                    // A non-root node with any child spent one visit
++                    // on its own prediction and all others on children.
++                    // A horizon leaf has no links and keeps zero mass.
++                    mass = (tree[node + 4 * d.n] - 1u32) as f64;
++                    if count == mass {
++                        winner = child;
++                    }
++                    break;
++                }
+                 data[start + a * d.stride] = count;
+                 mass += count;
+-                winner = child;
+             } else {
+                 let x = data[payoff(d, child, actor)];
+                 if x >= best {
+--- a/crates/device/src/kernel/revalue/prior.rs
++++ b/crates/device/src/kernel/revalue/prior.rs
+@@ -230,6 +230,7 @@
+ }
+ 
+ #[cfg_attr(feature = "cuda", cube)]
++#[inline(always)]
+ pub(super) fn backup(
+     d: Layout,
+     tree: &[u32],

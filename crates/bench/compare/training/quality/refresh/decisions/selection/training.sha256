@@ -1,0 +1,6 @@
+7019e95099f04a1aeeb8bb1c8b83d6b529d975c0b889df740252c468f742ebfd  crates/burn/bench/q_control.rs
+61facd9ec8b9cea96a82dde592e1b9e69ee6c59016c92af53602218ee2e0aedf  crates/burn/bench/q_control/problem.rs
+a9715a93af2344c1288aae0e25112044e7a02a2c0d6f2116d93de7e37bcaa900  crates/burn/bench/q_control/snapshots.rs
+f297d23734d4d6c21bb15ff71eaeb0d7ea31301148498c80a1a49e57577e96dd  crates/burn/bench/q_control/plan/mod.rs
+624fe04ff9746e6e0579553e43cd2453831e8237554e69379bd716435637fd31  crates/burn/bench/q_control/plan/cpu.rs
+53141fb65852a15f879ea05abe0de59c4eda86ead53cb50ca82462f245ef65e1  crates/burn/bench/q_control/plan/cpu/decision.rs

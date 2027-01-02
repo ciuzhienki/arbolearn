@@ -1,0 +1,173 @@
+--- a/crates/device/src/kernel/halving.rs
++++ b/crates/device/src/kernel/halving.rs
+@@ -211,31 +211,64 @@
+     }
+     let width = live as usize;
+     let position = (visit - start) % live;
++    let partition = d.standard && !d.reconsider && live > 2;
+     if keep == 0 && position == live - 1 {
+-        last(d, row, tree, &*out, width)
+-    } else if keep == 0 && position == 0 && d.standard {
+-        round_leader(d, row, tree, data, &*out, &*scores, reals, width)
++        if partition {
++            out[row + (3 + position as usize) * d.b] as usize
++        } else {
++            last(d, row, tree, &*out, width)
++        }
++    } else if keep == 0 && d.standard && (position == 0 || partition) {
++        round_leader(
++            d,
++            row,
++            tree,
++            data,
++            out,
++            &*scores,
++            reals,
++            width,
++            position as usize,
++            partition,
++        )
+     } else {
+-        rank(d, row, tree, data, out, scores, reals, width, keep)
++        let winner = rank(d, row, tree, data, out, scores, reals, width, keep);
++        if partition && keep > 2 {
++            // The cut picked the first winner of the narrower round.
++            for i in 1..keep as usize {
++                let index = row + (3 + i) * d.b;
++                if out[index] as usize == winner {
++                    out[index] = out[row + 3 * d.b];
++                    out[row + 3 * d.b] = winner as u32;
++                    break;
++                }
++            }
++        }
++        winner
+     }
+ }
+ 
+-// At the start of a complete round every live candidate has the same
+-// positive count. A standard transform needs only this count and the
+-// cached row scale. Without a cut nobody reads the per-action scores.
+-// Read each active Q directly and leave the output scratch untouched.
++// Keep this round's winners first. The first entry has the maximum count even at the start of a round when all counts are equal.
++// Only the suffix can win. Use the latest scale and break ties by original slot. Two candidates need no middle visit.
+ #[cfg_attr(feature = "cuda", cube)]
+ fn round_leader(
+     d: Dims,
+     row: usize,
+     tree: &[u32],
+     data: &[Real],
+-    out: &[u32],
++    out: &mut [u32],
+     scores: &[Real],
+     reals: &[Real],
+     width: usize,
++    position: usize,
++    partition: bool,
+ ) -> usize {
+-    let first = candidate(d, row, out, width, 0usize);
++    let front = row + 3 * d.b;
++    let first = if partition {
++        out[front] as usize
++    } else {
++        candidate(d, row, &*out, width, 0usize)
++    };
+     let count = visits(d, tree, row, first);
+     let (units, scale) = policy::transform(d, row, scores, zero(), zero(), count);
+     let slope = scale * units;
+@@ -244,8 +277,14 @@
+     let mut winner = d.a;
+     let mut best = policy::lowest();
+     let mut weight = policy::lowest();
+-    for i in 0..width {
+-        let a = candidate(d, row, out, width, i);
++    let mut selected = position;
++    for i in position..width {
++        // A full list can also be permuted. Its index need not be its slot.
++        let a = if partition {
++            out[front + i * d.b] as usize
++        } else {
++            candidate(d, row, &*out, width, i)
++        };
+         let prior = prob(d, data, row, a);
+         if prior > 0. {
+             let q = data[link(d, tree, row, a) + offset];
+@@ -255,11 +294,16 @@
+                 d, row, row, tree, data, reals, slope, score, prior, a, best, weight, winner,
+             ) {
+                 winner = a;
++                selected = i;
+                 best = score;
+                 weight = prior;
+             }
+         }
+     }
++    if partition && selected != position {
++        out[front + selected * d.b] = out[front + position * d.b];
++        out[front + position * d.b] = winner as u32;
++    }
+     winner
+ }
+ 
+@@ -365,3 +409,61 @@
+     }
+     compact(d, row, tree, out, width, most);
+ }
++
++// A full menu can have a different physical order after a swap.
++// A cut to three actions must also place its winner before the suffix.
++#[test]
++fn rounds_keep_the_slot_tie_and_use_the_latest_scale() {
++    for (width, budget, end, keep) in [(3, 12, 6, 2), (4, 16, 8, 2), (8, 11, 8, 3)] {
++        let n = width + 1;
++        let mut params = vec![1, width, 1, n, 2, 0, 1, u32::MAX, 1, n, n, 0, n];
++        params.extend([0, budget, width, end, keep]);
++        let d = dims(&params);
++        let mut tree = vec![0; (6 + d.a) * d.n];
++        let mut data = vec![zero(); (4 + d.a) * d.n];
++        let mut out = vec![0; 6 + 2 * d.a];
++        let mut scores = vec![zero(); 5 + 3 * d.a];
++        for a in 0..d.a {
++            tree[6 * d.n + a * d.n] = (a + 1) as u32;
++            tree[a + 1 + 4 * d.n] = 1;
++            data[4 * d.n + a * d.n] = if width == 3 {
++                [16., 2., 1.][a] / 19.
++            } else {
++                1. / count_as_real(width)
++            };
++            out[3 + a] = a as u32;
++            out[3 + d.a + a] = 1;
++        }
++        data[d.a + 3 * d.n] = 1.;
++        scores[0] = 1.;
++        scores[1] = 1.;
++        scores[2] = count_as_real(width);
++        let expected: &[usize] = match width {
++            3 => &[0, 1, 2],
++            4 => &[3, 0, 1, 2],
++            _ => &[7, 0, 1],
++        };
++        for (i, &a) in expected.iter().enumerate() {
++            backup::refresh_scale(d, 0, &mut scores);
++            let chosen = allocate(
++                d,
++                0,
++                &params,
++                &[],
++                &tree,
++                &data,
++                &mut out,
++                &mut scores,
++                width,
++                width + i as u32,
++            );
++            assert_eq!(chosen, a);
++            tree[a + 1 + 4 * d.n] += 1;
++            if width == 3 && i == 0 {
++                // At the old scale 2 would beat 1. A new residual reverses them.
++                scores[1] += 100.;
++                scores[2] += 1.;
++            }
++        }
++    }
++}

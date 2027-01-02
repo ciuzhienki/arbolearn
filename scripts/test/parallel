@@ -1,0 +1,375 @@
+#!/usr/bin/env bash
+# Check parallel planners with Rust and the Python standard library on one CPU.
+#
+# usage: test/parallel [--tables|--archive]
+set -euo pipefail
+cd -P "$(dirname "$0")/../.."
+if (($# > 1)) || [[ $# == 1 && $1 != --archive && $1 != --tables ]]; then
+  echo "usage: $0 [--tables|--archive]" >&2
+  exit 2
+fi
+if (($# == 0)); then
+  echo "Checking synthetic cases only. Use --tables for frozen comparisons."
+  for test in \
+    recursive/test_rmcts twice/test_twice particles/test_parents chance/test_chance \
+    continuous/test_control neural/test_oracle potential/test_potential antithetic/test_antithetic \
+    warp/test_warp storage/test_storage requests/test_requests coalesce/test_coalesce \
+    endplay/test_shapes resident/test_transition affinity/test_placement transport/test_boards \
+    transport/test_cost wavefront/test_topology feedback/checks/test_oracle feedback/checks/test_one \
+    feedback/batch/test_batch feedback/batch/single/test_single feedback/batch/erase/test_erase \
+    feedback/batch/coupled/test_coupled feedback/batch/coupled/learn/test_floats \
+    feedback/batch/coupled/learn/games/test_features feedback/batch/coupled/learn/games/test_effects \
+    point/test_review; do
+    python3 -BS "crates/bench/compare/compute/parallel/$test.py"
+  done
+  for test in revisions/test_rows screening/test_review; do
+    python3 -BS "crates/bench/compare/compute/width/$test.py"
+  done
+  exit
+fi
+if [[ $1 == --archive && ${ARBOLEARN_REVIEW_TREE-} != "$PWD" ]]; then
+  exec python3 -BS scripts/measurements.py run \
+    --group compute-fronts --group compute-waves -- scripts/test/parallel --archive
+fi
+
+d=bench/compare/compute/parallel
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+if [[ $1 == --tables ]]; then
+  python3 -BS scripts/measurements.py sources --study compute-tailbatch --output "$work/graph"
+  python3 -BS scripts/measurements.py sources --legacy --output "$work/legacy"
+  cd "$work/legacy"
+  set --
+fi
+builder=$d/segments/build.py
+library=$PWD
+graph=$work/graph/$d
+if (($#)); then
+  python3 -BS "$d/readout/report.py" --fronts "$d/fronts/records" --waves "$d/waves/records"
+  # The allocator and the three graph workers used different library revisions.
+  python3 -BS -c '
+import sys
+from pathlib import Path
+from scripts.measurement.snapshot import snapshot
+work = Path(sys.argv[1])
+snapshot(Path.cwd(), work / "measured", "fronts")
+snapshot(Path.cwd(), work / "graph", "tailbatch")
+' "$work"
+  builder=$work/measured/$builder
+  library=$work/measured
+fi
+
+export RUST_TEST_THREADS=1
+python3 -BS "$builder" --work "$work"
+python3 -BS "$d/segments/oracle.py" "$work/segments"
+python3 -BS "$d/continuous/fixtures.py" --worker "$work/segments"
+# Reuse the same instrumented library. These tests require neither trained weights nor Burn.
+rustc --edition=2024 --test "$d/endplay/worker.rs" --extern "arbolearn=$work/libarbolearn.rlib" -o "$work/endplay"
+"$work/endplay"
+python3 -BS -m unittest discover -s "$d/endplay/training" -p 'test*.py'
+python3 -BS "$d/test_startup.py"
+for study in endplay prefix resident envelope menus splice affinity portable transport factor endings; do
+  python3 -BS -m unittest discover -s "$d/$study" -p 'test*.py'
+done
+rustc --edition=2024 --test -Dwarnings "$d/factor/test_packed.rs" -o "$work/packed-test"
+"$work/packed-test" --test-threads=1
+rustc --edition=2024 -Dwarnings "$d/factor/packed.rs" -o "$work/packed"
+python3 -BS "$d/factor/verify.py" --worker "$work/packed"
+python3 -BS "$d/factor/boundaries.py" --worker "$work/packed"
+python3 -BS "$d/terms/test_terms.py"
+python3 -BS "$d/terms/replay.py" --worker "$work/packed"
+python3 -BS "$d/race/test_race.py"
+python3 -BS "$d/race/test_dispersion.py"
+python3 -BS "$d/race/dispersion.py" >"$work/dispersion.tsv"
+for method in exchange conditional; do
+  python3 -BS "$d/$method/test_$method.py"
+  python3 -BS "$d/$method/compare.py" >"$work/$method.tsv"
+done
+python3 -BS "$d/exchange/compare.py" --summary
+python3 -BS "$d/stratified/test_stratified.py" --audit
+python3 -BS "$d/stratified/exact.py"
+python3 -BS "$d/proposals/test_proposals.py"
+python3 -BS "$d/proposals/compare.py" --group | cmp - "$d/proposals/group.tsv"
+python3 -BS "$d/proposals/reserve.py" --summary
+python3 -BS "$d/replicas/test_replicas.py"
+python3 -BS "$d/replicas/test_edges.py"
+python3 -BS "$d/replicas/compare.py" --verify | cmp - "$d/replicas/choices.tsv"
+python3 -BS -m unittest discover -s "$d/routing"
+rustc --edition=2024 --test -Dwarnings -Coverflow-checks=yes "$d/routing/worker.rs" -o "$work/routing"
+"$work/routing"
+python3 -BS "$d/routing/pooled.py" >"$work/limits.tsv"
+python3 -BS "$graph/hostgraph/test_hostgraph.py"
+python3 -BS "$d/batches/test_screen.py"
+rustc --edition=2024 --test -Dwarnings "$d/batches/test_model.rs" -o "$work/batches-test"
+"$work/batches-test"
+rustc --edition=2024 --test -Dwarnings -O -Coverflow-checks=yes "$d/pricing/test_prices.rs" -o "$work/updates-test"
+"$work/updates-test"
+python3 -BS "$d/pricing/test_records.py"
+rustc --edition=2024 --test -Dwarnings -O -Coverflow-checks=yes "$d/changes/test_changes.rs" -o "$work/changes"
+"$work/changes"
+python3 -BS "$d/changes/test_audit.py"
+python3 -BS "$d/duality/test_law.py"
+python3 -BS "$d/clamp/test_clamp.py"
+python3 -BS "$d/clamp/hard.py" >"$work/hard.tsv"
+python3 -BS -m unittest discover -s "$d/temporal"
+python3 -BS "$d/temporal/screen.py" --check
+python3 -BS "$d/temporal/interval.py" --check
+python3 -BS -m unittest discover -s "$d/brackets"
+python3 -BS "$d/brackets/switch.py"
+python3 -BS -m unittest discover -s "$d/curvature"
+python3 -BS -m unittest discover -s "$d/payoff"
+python3 -BS -m unittest discover -s "$d/matching"
+python3 -BS "$d/matching/check.py"
+python3 -BS "$d/matching/bounds.py"
+python3 -BS -m unittest discover -s "$d/knots"
+python3 -BS "$d/knots/checks.py"
+python3 -BS "$d/knots/folds.py"
+(cd "$d/overlap" && sha256sum --strict --quiet -c source.sha256)
+rustc --edition=2021 --test -Dwarnings -O -C overflow-checks=yes "$d/overlap/main.rs" -o "$work/overlap"
+"$work/overlap" --test-threads=1
+python3 -BS "$d/drawset/check.py"
+python3 -BS -m unittest discover -s "$d/drawset"
+(cd "$d/boards" && sha256sum --strict --quiet -c source.sha256)
+python3 -BS -m unittest discover -s "$d/boards"
+(
+  cd "$d/gradients"
+  sha256sum --strict --quiet -c collection.sha256 scoring.sha256
+  (cd student && sha256sum --strict --quiet -c fit.sha256 holdout.sha256)
+  (cd bounded && sha256sum --strict --quiet -c source.sha256 device.sha256 shared.sha256)
+  (cd device && sha256sum --strict --quiet -c sources.sha256)
+  (cd device/delivery && sha256sum --strict --quiet -c sources.sha256)
+  for group in . student bounded device device/delivery orbits; do
+    python3 -BS -m unittest discover -s "$group"
+  done
+  python3 -BS separation.py
+  # The cross-check builds and runs the Rust tests and the optimized reader.
+  python3 -BS bounded/cross.py
+)
+if [[ -d "$d/conditioning/checks" ]]; then
+  PYTHONPATH="$PWD/$d/conditioning" python3 -BS -m unittest discover -s "$d/conditioning/checks"
+fi
+for group in . exact cuts verification; do
+  python3 -BS -m unittest discover -s "$d/conditioning/$group"
+done
+for reader in reader request cuts/check; do
+  rustc --edition=2024 -Dwarnings -O -C overflow-checks=yes --test "$d/conditioning/$reader.rs" -o "$work/discovery"
+  "$work/discovery" --test-threads=1
+done
+python3 -BS -m unittest discover -s "$d/blocks/kernel"
+python3 -BS "$d/blocks/test_limits.py"
+python3 -BS "$d/blocks/test_evidence.py"
+python3 -BS "$d/spread/test_grid.py"
+python3 -BS "$d/spread/audit/test_recompute.py"
+python3 -BS "$d/bitwise/test_study.py"
+(
+  cd "$d/propagation"
+  for part in . compact accelerator stress check; do
+    (cd "$part" && sha256sum --strict --quiet -c sources.sha256)
+  done
+  for part in . audit oracle; do
+    python3 -BS -m unittest discover -s "$part"
+  done
+)
+python3 -BS "$d/cut/test_review.py"
+python3 -BS "$d/../history/spline/test_screen.py"
+python3 -BS "$d/../history/spline/review.py"
+python3 -BS "$d/../history/polarity/test_witness.py"
+python3 -BS "$d/../history/polarity/witness.py"
+(
+  cd "$d/certify"
+  python3 -BS test_scan.py
+  rustc --edition=2024 -Dwarnings -O --test test_scan.rs -o "$work/test_scan"
+  "$work/test_scan" --test-threads=1
+  rustc --edition=2024 -Dwarnings -O probe.rs -o "$work/probe"
+  python3 -BS check.py "$work/probe"
+)
+python3 -BS "$d/opportunity/test_design.py"
+python3 -BS "$d/opportunity/design.py" >"$work/opportunity.tsv"
+python3 -BS "$d/mesh/test_mesh.py"
+python3 -BS "$d/chains/check.py"
+rustc --edition=2024 --test -Dwarnings "$d/chains/test_four.rs" -o "$work/four"
+"$work/four"
+(
+  cd "$d/horizons"
+  sha256sum --strict --quiet -c development.sha256 selection.sha256 preblind.sha256 reveal.sha256
+  python3 -BS -m unittest discover
+  rustc --edition=2024 --test -Dwarnings --cfg reveal worker.rs -o "$work/models"
+  "$work/models" generator:: holdout::
+  for name in shooting enclose metrics; do
+    rustc --edition=2024 --test -Dwarnings "test_$name.rs" -o "$work/$name"
+    "$work/$name" --skip serial::
+  done
+)
+python3 -BS -m unittest discover -s "$d/relink"
+python3 -BS "$d/relink/screen.py" | cmp - "$d/relink/summary.tsv"
+python3 -BS "$d/relink/audit.py"
+python3 -BS "$d/relink/origin.py" >"$work/origin.tsv"
+python3 -BS "$d/sensitivity/test_visits.py"
+python3 -BS "$d/sensitivity/report.py" --check
+python3 -BS "$d/sensitivity/verify.py"
+python3 -BS "$graph/sessions/test_sessions.py"
+python3 -BS "$graph/tailbatch/test_tail.py"
+python3 -BS "$d/race/compare.py" >"$work/race.tsv"
+python3 -BS "$d/race/compare.py" --continuous >"$work/continuous.tsv"
+python3 -BS "$d/resampling/test_race.py"
+python3 -BS "$d/reciprocal/test_reciprocal.py"
+python3 -BS "$d/twisting/test_twisting.py"
+python3 -BS "$d/control/test_control.py"
+python3 -BS "$d/reuse/test_review.py"
+python3 -BS "$d/reuse/build.py" "$work/reuse" --test
+python3 -BS "$d/amortized/test_prices.py"
+python3 -BS "$d/amortized/test_panels.py"
+rustc --edition=2024 --test -Dwarnings "$d/amortized/worker.rs" -o "$work/prices-test"
+"$work/prices-test"
+rustc --edition=2024 -Dwarnings -Coverflow-checks=yes "$d/amortized/worker.rs" -o "$work/prices"
+python3 -BS "$d/amortized/test_worker.py" --worker "$work/prices"
+python3 -BS "$d/incumbent/test_start.py"
+python3 -BS "$d/incumbent/test_screen.py"
+python3 -BS "$d/incumbent/build.py" --worker "$work/warm"
+python3 -BS "$d/incumbent/test_worker.py" --worker "$work/warm"
+python3 -BS "$d/incumbent/test_cycle.py" --worker "$work/warm"
+python3 -BS "$d/../history/feedback/test_feedback.py"
+python3 -BS "$d/../history/braking/test_braking.py"
+python3 -BS "$d/../history/heads/test_heads.py"
+python3 -BS "$d/../history/heads/test_panel.py"
+python3 -BS "$d/../history/accumulation/test_contraction.py"
+python3 -BS "$d/../history/affine/test_affine.py"
+(
+  cd "$d/../history/tilt"
+  sha256sum --quiet --strict -c source.sha256 minimax.sha256
+  python3 -BS -m unittest discover
+  python3 -BS screen.py | diff -u decisions.tsv -
+)
+(
+  cd "$d/../history/calibration"
+  sha256sum --quiet --strict -c source.sha256
+  python3 -BS -m unittest discover
+  python3 -BS screen.py | diff -u decisions.tsv -
+)
+(
+  cd "$d/../history/visibility"
+  sha256sum --quiet --strict -c source.sha256
+  python3 -BS test_visibility.py
+  for study in ceiling screen supplement; do
+    python3 -BS "$study.py" >"$work/$study.tsv"
+  done
+)
+(
+  cd "$d/../history/suffix"
+  sha256sum --quiet --strict -c protocol.sha256
+  python3 -BS test_moments.py
+)
+(
+  cd "$d/../history/contrast"
+  python3 -BS test_contrast.py
+  python3 -BS report.py
+)
+(
+  cd "$d/../history/components"
+  sha256sum --quiet --strict -c source.sha256
+  python3 -BS test_components.py
+  python3 -BS test_identity.py
+  python3 -BS report.py
+)
+sha256sum --quiet --strict -c "$d/../width/certify/source.sha256"
+python3 -BS -m unittest discover -s "$d/../width/certify"
+python3 -BS "$d/../width/certify/study.py" --check
+python3 -BS -m unittest discover -s "$d/../width/sums"
+python3 -BS -m unittest discover -s "$d/../system/repeated"
+python3 -BS "$d/../width/resolution/test_resolution.py"
+python3 -BS "$d/../width/propagation/test_screen.py"
+# Simulate the two device reductions with no accelerator or optional library.
+python3 -BS "$d/levels/build.py" --work "$work/levels"
+python3 -BS "$d/levels/compare.py" --worker "$work/levels/levels" --roots 2 --width 35
+python3 -BS "$d/levels/terms/build.py" --work "$work/terms"
+python3 -BS "$d/levels/terms/probe.py" --worker "$work/terms/levels"
+for test in world_test flat_test; do
+  rustc --edition=2024 --test "$d/waves/$test.rs" -o "$work/$test"
+  "$work/$test"
+done
+
+# These tests exercise the CPU implementations of shared inference and batched backups.
+mkdir "$work/full"
+lib=$work/full/libarbolearn.rlib
+rustc --edition=2024 --crate-type rlib --crate-name arbolearn --cfg 'feature="search"' \
+  --cfg 'feature="learning"' --cfg 'feature="rl"' src/lib.rs -o "$lib"
+# The posterior teacher ships as a Cargo example. Check the same sampler
+# against exact probabilities from an unbounded ticket chain.
+for group in . oracle discovery; do
+  python3 -BS -m unittest discover -s "$d/endpoints/$group"
+done
+rustc --edition=2024 -Dwarnings -O -C overflow-checks=yes --test \
+  --cfg 'feature="rl"' --cfg 'feature="search"' --extern "arbolearn=$lib" \
+  examples/posterior/main.rs -o "$work/posterior"
+python3 -BS "$d/endpoints/crosscheck.py" "$work/posterior"
+python3 -BS "$d/centering/oracle/check.py"
+if (($# == 0)); then
+  # The archive queue checks the gradient after restoring the later example revision.
+  python3 -BS "$d/centering/oracle/crosscheck.py" "$work/posterior"
+  python3 -BS "$d/centering/test_analysis.py"
+  rustc --edition=2024 -Dwarnings -O -C overflow-checks=yes --extern "arbolearn=$lib" \
+    "$d/centering/portable.rs" -o "$work/portable-training"
+  python3 -BS "$d/centering/frozen.py" "$work/portable-training"
+  for check in theory/check pairs/check flow/exact stages/exact certify_check test_trial; do
+    python3 -BS "$d/projection/$check.py"
+  done
+  python3 -BS "$d/projection/stages/crosscheck.py" "$work/posterior"
+  rustc --edition=2024 -Dwarnings -O -C overflow-checks=yes --extern "arbolearn=$lib" \
+    "$d/projection/portable.rs" -o "$work/portable-gain"
+  python3 -BS "$d/projection/scope.py" "$work/portable-gain"
+  python3 -BS "$d/discoveries/oracle/check.py"
+  # Only the synthetic probe uses this library. Comparing two revisions is an archive check.
+  rustc --edition=2024 -Dwarnings -O -C overflow-checks=yes --extern "arbolearn=$lib" \
+    -o "$work/portable-index" - <<RS
+#[path = "$d/discoveries/index/portable.rs"]
+mod portable;
+fn main() { portable::probes(); }
+RS
+  "$work/portable-index" >"$work/portable.out"
+  python3 -BS "$d/discoveries/oracle/portable.py" "$work/portable.out"
+fi
+rustc --edition=2024 -Dwarnings -O -C overflow-checks=yes --extern "arbolearn=$lib" \
+  "$d/endpoints/portable.rs" -o "$work/portable-teacher"
+python3 -BS "$d/endpoints/portable.py" --binary "$work/portable-teacher"
+for test in sharing/sharing warp/worker rounds/order; do
+  rustc --edition=2024 --test "$d/$test.rs" --extern "arbolearn=$lib" -o "$work/test"
+  "$work/test"
+done
+
+envs=$work/full/libarbolearn_envs.rlib
+rustc --edition=2024 --crate-type rlib --crate-name arbolearn_envs \
+  --extern "arbolearn=$lib" crates/envs/src/lib.rs -o "$envs"
+rustc --edition=2024 --test "$d/lanes/main.rs" -L "dependency=$work/full" \
+  --extern "arbolearn=$lib" --extern "arbolearn_envs=$envs" -o "$work/lanes"
+"$work/lanes"
+
+python3 -BS "$d/../history/information/test_review.py"
+python3 -BS "$d/../history/information/review.py"
+python3 -BS "$d/../history/holding/test_holding.py"
+fit=$d/../history/holding/fit
+python3 -BS "$fit/test_fit.py"
+rustc --edition=2024 --test -Dwarnings "$fit/worker.rs" -o "$work/fit"
+"$work/fit" --test-threads=1
+python3 -BS "$d/../history/holding/review.py" | diff -u "$d/../history/holding/gate.tsv" -
+python3 -BS "$d/../width/cut/test_cut.py"
+python3 -BS "$d/chance/review.py"
+python3 -BS "$d/paths/oracle.py"
+python3 -BS "$d/continuous/review.py"
+python3 -BS "$d/recursive/tie.py"
+python3 -BS "$d/antithetic/check.py"
+python3 -BS "$d/antithetic/report.py" --check
+python3 -BS "$d/../history/stitch/noise.py"
+python3 -BS "$d/../width/dispersion/run.py" --examples --library "$library"
+(
+  cd "$d/particles"
+  sha256sum --strict --quiet -c inputs.sha256
+  python3 -BS particle_screen.py | diff -u summary.tsv -
+  python3 -BS particle_screen.py --gate | diff -u gate.tsv -
+)
+(
+  cd "$d/potential"
+  sha256sum --strict --quiet -c inputs.sha256
+  python3 -BS count.py | diff -u results.tsv -
+  python3 -BS replay.py
+  python3 -BS signal_check.py | diff -u signal.tsv -
+)

@@ -1,0 +1,327 @@
+#!/usr/bin/env bash
+# Check the parameter tables against the Rust declarations without building any crate.
+#
+# usage: check/parameters [--self-test]
+set -euo pipefail
+if [[ $# -gt 1 || ($# -eq 1 && $1 != --self-test) ]]; then
+  echo "usage: $0 [--self-test]" >&2
+  exit 2
+fi
+cd "$(dirname "$0")/../.."
+shopt -s globstar nullglob
+sources=(src/**/*.rs crates/validation/src/**/*.rs crates/burn/src/**/*.rs crates/device/src/**/*.rs)
+search=docs/design/search-parameters.md
+learning=docs/design/details/learning-parameters.md
+
+# Search settings use the section unless the first label names a registered
+# function. Learning settings use the first label. Read only backticks in
+# the setting column. Put a checked default alone in the third column.
+check_parameters() {
+  LC_ALL=C awk -v search="$1" -v learning="$2" '
+  function fail(message) {
+      print "#" ++errors " E check/parameters: " message > "/dev/stderr"
+  }
+  function watch(file, name, section, literal,    id) {
+      id = file SUBSEP name
+      files[file] = 1
+      scope[id] = section ? section : name
+      if (!section) named[name] = 1
+      if (literal) defaults[id] = 1
+  }
+  function builders(file, name, section) {
+      watch(file, name, section)
+      options[file, name] = 1
+      planner[name] = section
+  }
+  function constant(file, name, owner) {
+      files[file] = 1
+      constants[file, name] = owner
+  }
+  function check_setting(id, name, field,    key) {
+      key = scope[id] SUBSEP field
+      if (!(key in documented)) fail(FILENAME " " (name ? name "." : "") field " missing from " scope[id])
+      if (id in defaults) must_verify[key] = 1
+      seen[id]++
+      listed[key] = 1
+  }
+  BEGIN {
+      discrete = "discrete roots and trees"
+      shared = "shared root, readout and planner"
+      sampled = "sampled search"
+      device = "device search"
+      watch("src/search/_settings.rs", "Spec", discrete)
+      watch("src/search/_settings.rs", "Config", discrete)
+      watch("src/search/_settings.rs", "LowerBound", discrete)
+      watch("src/alloc/_gumbel.rs", "Sigma", discrete)
+      builders("src/search/model.rs", "ModelSearch", discrete)
+      builders("src/rl/planning/_model.rs", "ModelPlanner", discrete)
+      builders("src/rl/planning/proposals/_fixed.rs", "ProposedPlanner", sampled)
+      builders("src/rl/planning/proposals/_policy/_builders.rs", "SampledPlanner", sampled)
+      builders("src/rl/planning/proposals/_policy/_builders.rs", "SampledPolicy", sampled)
+      watch("src/root/_prior/limit.rs", "PriorUpdate", shared)
+      watch("src/root/_tree.rs", "TreePolicy", shared)
+      watch("src/root/_tree/interior.rs", "TreeRule", shared)
+      watch("src/root/_tree/profile.rs", "TreeProfile", shared)
+      watch("src/sampled.rs", "Config", sampled)
+      watch("src/sampled/_tree.rs", "TreeConfig", sampled)
+      watch("src/sampled/_schedule.rs", "RootSchedule", sampled)
+      watch("src/sampled/_schedule/halving/batch.rs", "HalvingBudget", sampled)
+      watch("crates/device/src/lib.rs", "Config", device)
+      watch("crates/device/src/lib.rs", "Root", device)
+      watch("crates/device/src/cuda/batched/live.rs", "CudaLiveShape", device)
+      watch("crates/device/src/targets/projection.rs", "RootReadout", device)
+
+      watch("src/root/_reservation.rs", "Reservation::charge")
+      watch("src/root/_reservation.rs", "Reservation::settle")
+      watch("src/sampled/_work.rs", "WorkRoot::new")
+      watch("src/sampled/_work.rs", "WorkRoot::allocate")
+      watch("src/sampled/_work.rs", "Allocation::observe")
+      watch("src/sampled/_work.rs", "Allocation::settle")
+
+      watch("src/learning/_data.rs", "split")
+      watch("src/learning/_folds.rs", "grouped_folds")
+      watch("src/learning/_data.rs", "train_batches")
+      watch("src/learning/_data.rs", "evaluate")
+      watch("src/learning/_data.rs", "evaluate_batches")
+      watch("src/learning/_classification.rs", "log_loss")
+      watch("src/learning/_classification.rs", "cross_entropy")
+      watch("src/learning/_order.rs", "EpochOrder::flat")
+      watch("src/learning/_order.rs", "EpochOrder::branches")
+      watch("src/learning/_order.rs", "EpochOrder::restore_order")
+      watch("src/learning/_order/cursor.rs", "EpochOrder::cursor")
+      watch("src/learning/_order/cursor.rs", "BatchCursor::try_step")
+      watch("src/learning/_order/cursor.rs", "BatchCursor::from_state")
+      watch("src/learning/_standardizer.rs", "Standardizer::fit")
+      watch("src/learning/_standardizer.rs", "Standardizer::from_moments")
+      watch("src/learning/_kmeans.rs", "KMeans::fit")
+      watch("src/learning/_kmeans.rs", "KMeans::from_clusters")
+      watch("src/learning/_views.rs", "cyclic_views")
+      watch("src/learning/_views.rs", "alternating_views")
+      watch("src/learning/_views.rs", "balanced_views")
+      watch("src/learning.rs", "linear_warmup")
+      watch("src/learning.rs", "cosine_decay")
+      watch("src/learning/linear.rs", "Linear::fit")
+      watch("src/learning/linear/_mask.rs", "Linear::fit_masked")
+      watch("src/learning/linear/_guarded.rs", "Linear::fit_guarded")
+      watch("src/learning/linear/_guarded.rs", "Linear::fit_rms_limited")
+      watch("src/learning/linear/_classification.rs", "Linear::fit_classifier")
+      watch("src/learning/linear/_classification.rs", "Linear::fit_softmax")
+      watch("src/learning/linear/_advantages.rs", "Linear::fit_advantages")
+      watch("src/learning/linear/_policy.rs", "Linear::fit_policy")
+      watch("src/learning/linear/_policy.rs", "Linear::fit_uniform_policy")
+      watch("src/learning/linear/_policy/preferences.rs", "Linear::fit_preferences")
+      watch("src/learning/linear/_policy/win_loss.rs", "Linear::fit_win_loss")
+      watch("src/learning/linear/regulator.rs", "Regulator::new")
+      watch("src/learning/linear/regulator.rs", "Regulator::plan")
+      watch("src/rl/training.rs", "ReplayConfig")
+      watch("src/rl/training/_budget.rs", "ReplayConfig::offline")
+      watch("src/rl/training/_budget.rs", "ReplayConfig::from_budget")
+      watch("src/rl/returns/_reanalyze.rs", "TraceConfig", "", 1)
+      watch("src/rl/evolution.rs", "CemConfig")
+      watch("crates/validation/src/tuning/updates.rs", "Updates")
+      watch("crates/validation/src/tuning/updates.rs", "Updates::start")
+      watch("crates/burn/src/supervised.rs", "Supervised::new")
+      watch("crates/burn/src/supervised.rs", "Supervised::with_heads")
+      watch("crates/burn/src/supervised.rs", "Supervised::set_replicas")
+      watch("crates/burn/src/supervised.rs", "Supervised::fit_prepared")
+      watch("crates/burn/src/supervised.rs", "Supervised::update_with_rate")
+      watch("crates/burn/src/supervised.rs", "Supervised::update_prepared_with_rate")
+      watch("crates/burn/src/supervised.rs", "Predictor::with_batch_size")
+      watch("crates/burn/src/dqn.rs", "DqnConfig", "", 1)
+      watch("crates/burn/src/ppo.rs", "PpoConfig", "", 1)
+      watch("crates/burn/src/latent.rs", "Units", "", 1)
+      watch("crates/burn/src/_residual.rs", "ResidualConfig")
+      watch("crates/burn/src/_residual/cuda/training.rs", "CudaFitOptions", "", 1)
+      watch("crates/burn/src/planning/_average.rs", "TailAverage", "", 1)
+
+      constant("src/root.rs", "POLICY_TOLERANCE", "root")
+      constant("src/learning/_kmeans.rs", "MAX_PASSES", "KMeans")
+      constant("src/learning/linear/_classification.rs", "TOLERANCE", "Linear")
+      constant("src/learning/linear/_classification.rs", "LIMIT", "Linear")
+      constant("src/learning/linear/_classification.rs", "NEWTON_STEPS", "Linear")
+      constant("src/rl/control.rs", "SMALL_ACTIONS", "Discrete")
+      constant("crates/burn/src/planning.rs", "POLICY_TOLERANCE", "PolicyValue")
+      constant("crates/burn/src/_adam.rs", "BETA1", "Adam")
+      constant("crates/burn/src/_adam.rs", "BETA2", "Adam")
+      constant("crates/burn/src/_adam.rs", "EPSILON", "Adam")
+      constant("crates/burn/src/_residual.rs", "RESIDUAL_SCALE", "ResidualNet")
+      constant("crates/validation/src/evidence.rs", "FRACTIONS", "PairedGate")
+  }
+  function compact(value) {
+      gsub(/[[:space:]`]/, "", value)
+      sub(/[.]$/, "", value)
+      return value
+  }
+  function check_value(owner, field, value,    key, expected) {
+      key = owner SUBSEP field
+      expected = compact(value)
+      if (!(key in documented)) {
+          if (!(key in listed)) fail("missing " owner "." field)
+      }
+      else if ("=" documented[key] != "=" expected)
+          fail(owner "." field " has " expected " in " FILENAME " and " documented[key] " in ledger")
+      if (!(key in verified)) values++
+      verified[key] = 1
+  }
+  FILENAME == search || FILENAME == learning {
+      if (/^## /) {
+          section = tolower(substr($0, 4))
+          sub(/, and /, " and ", section)
+      }
+      if (!/^\| /) next
+      split($0, cells, /[|]/)
+      if (cells[3] !~ /^ (Task|Resource|Algorithm|Internal)(, (task|resource|algorithm))* $/) next
+      n = split(cells[2], labels, /`/)
+      grouped = FILENAME == search && !(labels[2] in named)
+      owner = grouped ? section : labels[2]
+      for (i = grouped ? 2 : 4; i < n; i += 2) {
+          key = owner SUBSEP labels[i]
+          if (grouped && split(labels[i], pair, /::/) == 2 && planner[pair[1]] == section && pair[2] ~ /^(new_)?with_/) builder[key] = 1
+          if ((owner in named || key in builder) && key in documented) fail("duplicate " owner "." labels[i])
+          documented[key] = compact(cells[4])
+      }
+      next
+  }
+  FNR == 1 { type = impl = receiver = ""; watched = (FILENAME in files) }
+  /^pub struct / {
+      name = $3
+      sub(/[^a-zA-Z0-9_].*/, "", name)
+      type = FILENAME SUBSEP name
+      if (!(type in scope)) {
+          if (name ~ /Config$/) fail("register " FILENAME " " name " and document its fields")
+          type = ""
+      }
+      next
+  }
+  !watched { next }
+  /^impl Default for / { impl = FILENAME SUBSEP $4; next }
+  # Registered receivers have simple, single-line impl headers.
+  /^impl[< ]/ {
+      receiver = $0
+      sub(/^impl(<[^>]+>)? /, "", receiver)
+      sub(/[< ].*/, "", receiver)
+      next
+  }
+  /^}/ { type = impl = receiver = ""; next }
+  /^pub (const )?fn / || (receiver && /^    pub (const )?fn /) {
+      member = $2 == "fn" ? $3 : $4
+      sub(/[<(].*/, "", member)
+      method = /^pub / ? member : receiver "::" member
+      # Different limits can share the same argument name.
+      id = FILENAME SUBSEP receiver
+      if (id in options && member ~ /^(new_)?with_/) {
+          check_setting(id, "", method)
+          methods++
+          next
+      }
+      # Read named arguments, skipping self. Types may contain commas,
+      # nested tuples and callbacks. Registered functions have no patterns.
+      id = FILENAME SUBSEP method
+      if (!(id in scope)) next
+      signature = $0
+      while (signature !~ /[{]/ && (getline line) > 0) signature = signature " " line
+      sub(/^[^(]*\(/, "", signature)
+      while (match(signature, /(^|,)[[:space:]]*(mut[[:space:]]+)?[a-z_][a-z0-9_]*:[[:space:]]/)) {
+          arg = substr(signature, RSTART, RLENGTH)
+          sub(/^,?[[:space:]]*(mut[[:space:]]+)?/, "", arg)
+          sub(/:.*/, "", arg)
+          check_setting(id, method, arg)
+          arguments++
+          signature = substr(signature, RSTART + RLENGTH)
+      }
+      next
+  }
+  type && (/^    pub [a-z_][a-z_0-9]*:/ || (name == "TailAverage" && /^    [a-z_][a-z_0-9]*:/)) {
+      field = $1 == "pub" ? $2 : $1
+      sub(/:$/, "", field)
+      check_setting(type, name, field)
+      fields++
+      next
+  }
+  (impl in defaults) && /^ +[a-z_][a-z_0-9]*: / {
+      field = $1
+      sub(/:$/, "", field)
+      value = $0
+      sub(/^ +[a-z_][a-z_0-9]*: /, "", value)
+      sub(/,$/, "", value)
+      check_value(scope[impl], field, value)
+      next
+  }
+  /^(pub\(crate\) )?const [A-Z0-9_]+:/ {
+      field = $1 == "const" ? $2 : $3
+      sub(/:$/, "", field)
+      id = FILENAME SUBSEP field
+      if (!(id in constants)) next
+      value = $0
+      sub(/^.* = /, "", value)
+      if (value == "[") {
+          while ((getline line) > 0 && line !~ /^\];/) value = value line
+          gsub(/[.][[:space:]]*\//, "/", value)
+          gsub(/[.],/, ",", value)
+          sub(/,$/, "]", value)
+      }
+      sub(/;$/, "", value)
+      check_value(constants[id], field, value)
+      found[id] = 1
+  }
+  END {
+      for (id in scope) if (!(id in seen)) {
+          split(id, parts, SUBSEP)
+          fail("missing declaration or settings for " parts[1] " " parts[2])
+      }
+      for (id in constants) if (!(id in found)) {
+          split(id, parts, SUBSEP)
+          fail("missing constant " parts[1] " " parts[2])
+      }
+      for (key in documented) {
+          split(key, parts, SUBSEP)
+          if ((parts[1] in named || key in builder) && !(key in listed)) fail("stale " parts[1] "." parts[2])
+      }
+      for (key in must_verify) if (!(key in verified)) {
+          split(key, parts, SUBSEP)
+          fail("missing literal default " parts[1] "." parts[2])
+      }
+      if (errors) exit 1
+      print "Checked " fields " fields, " arguments " arguments, " methods " builders, " values " default values and constants"
+  }' "$1" "$2" "${sources[@]}" "${@:3}"
+}
+
+check_parameters "$search" "$learning"
+if [[ ${1-} == --self-test ]]; then
+  # Exercise the real tables in memory. Require each test to fail for the intended reason.
+  expect_failure() {
+    local output reason=$1
+    shift
+    if output=$(check_parameters "$@" 2>&1) || [[ $output != *"$reason"* ]]; then
+      scripts/log E check/parameters "expected $reason, got $output"
+      exit 1
+    fi
+  }
+  expect_failure 'Config.catch_up_limit' <(sed '/catch_up_limit/d' "$search") "$learning"
+  expect_failure 'ModelPlanner::with_decision_horizon' <(sed '/with_decision_horizon/d' "$search") "$learning"
+  expect_failure 'stale discrete roots and trees.ModelPlanner::with_unused' <(sed '/with_decision_horizon/{p;s/with_decision_horizon/with_unused/;}' "$search") "$learning"
+  expect_failure 'SampledPolicy::with_return_plan' <(sed 's/SampledPolicy::with_return_plan/Other::with_return_plan/' "$search") "$learning"
+  expect_failure 'Reservation::settle.used' <(sed '/Reservation::settle/s/used/absent/' "$search") "$learning"
+  expect_failure 'WorkRoot::allocate.quote' <(sed '/WorkRoot::allocate/s/quote/absent/' "$search") "$learning"
+  expect_failure 'split.held_out' "$search" <(sed '/_data.rs/s/held_out/absent/' "$learning")
+  expect_failure 'evaluate.score' "$search" <(sed '/_data.rs/s/score/absent/' "$learning")
+  expect_failure 'Linear::fit.penalty' "$search" <(sed '/Linear::fit.*linear.rs/s/penalty/absent/' "$learning")
+  expect_failure 'Linear::fit_softmax.penalty' "$search" <(sed '/Linear::fit_softmax/s/penalty/absent/' "$learning")
+  expect_failure 'Linear.TOLERANCE has' "$search" <(sed '/Linear.*TOLERANCE/s/1e-12/1e-8/' "$learning")
+  expect_failure 'Linear.NEWTON_STEPS has' "$search" <(sed '/Linear.*NEWTON_STEPS/s/64/512/' "$learning")
+  expect_failure 'Regulator::new.discount' "$search" <(sed '/Regulator::new/s/discount/absent/' "$learning")
+  expect_failure 'Supervised::new.objective' "$search" <(sed '/Supervised::new/s/objective/absent/' "$learning")
+  expect_failure 'Supervised::update_prepared_with_rate.rate' "$search" <(sed '/Supervised::update_prepared_with_rate/d' "$learning")
+  expect_failure 'Predictor::with_batch_size.rows' "$search" <(sed '/Predictor::with_batch_size/d' "$learning")
+  expect_failure 'ReplayConfig.warmup' "$search" <(sed '/ReplayConfig/s/warmup/missing/' "$learning")
+  expect_failure 'stale ReplayConfig.extra' "$search" <(sed '/ReplayConfig.*warmup/{p;s/warmup/extra/;}' "$learning")
+  expect_failure 'duplicate ReplayConfig.warmup' "$search" <(sed '/ReplayConfig.*warmup/p' "$learning")
+  expect_failure 'ReplayConfig::offline.batch_size' "$search" <(sed '/ReplayConfig::offline/s/batch_size/absent/' "$learning")
+  expect_failure 'ReplayConfig::from_budget.rows' "$search" <(sed '/ReplayConfig::from_budget/s/rows/absent/' "$learning")
+  expect_failure 'Updates::start.max_batch' "$search" <(sed '/Updates::start/s/max_batch/absent/' "$learning")
+  expect_failure 'PpoConfig.clip has' "$search" <(sed '/PpoConfig.*clip/s/0\.2/0.3/' "$learning")
+  expect_failure 'Adam.EPSILON has' "$search" <(sed '/Adam.*EPSILON/s/1e-5/1e-8/' "$learning")
+  expect_failure 'PairedGate.FRACTIONS has' "$search" <(sed '/FRACTIONS/s,7/8,3/4,' "$learning")
+  expect_failure 'UndocumentedConfig' "$search" "$learning" <(echo 'pub struct UndocumentedConfig {}')
+  scripts/log I check/parameters "self-test completed"
+fi

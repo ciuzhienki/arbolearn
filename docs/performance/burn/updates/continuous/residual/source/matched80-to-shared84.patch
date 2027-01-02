@@ -1,0 +1,168 @@
+diff --git a/burn/src/_cube/vendor/cross78.rs b/burn/src/_cube/vendor/ordering.rs
+similarity index 100%
+rename from burn/src/_cube/vendor/cross78.rs
+rename to burn/src/_cube/vendor/ordering.rs
+diff --git a/burn/src/_cube/vendor.rs b/burn/src/_cube/vendor.rs
+index 09f381f257a69eb6cf616cdf71c491c6c1896d31..b0b1a49fdea64ffb0f66ca1ac06dec515949ff63 100644
+--- a/burn/src/_cube/vendor.rs
++++ b/burn/src/_cube/vendor.rs
+@@ -199,4 +199,4 @@ impl Buffers {
+ }
+
+ #[cfg(all(test, not(feature = "cpu")))]
+-mod cross78;
++mod ordering;
+diff --git a/burn/src/_network/dense/cube.rs b/burn/src/_network/dense/cube.rs
+index d462bbfa1caf87047b94e314812912919c0ca62d..6bd372752342957da743d4b14e8196f7b06b5857 100644
+--- a/burn/src/_network/dense/cube.rs
++++ b/burn/src/_network/dense/cube.rs
+@@ -1,82 +1,12 @@
+-//! Single-pass ReLU and its adjoint for eager F32 projections.
++//! Bias handling for eager F32 projections.
+ use crate::_cube::Import;
+ use burn::backend::{
+     Cuda, DType, TensorMetadata,
+     ops::{ActivationOps, FloatTensorOps, ModuleOps},
+     tensor::FloatTensor,
+ };
+-use burn_cubecl::tensor::CubeTensor;
+-use cubecl::{calculate_cube_count_elemwise, prelude::*, std::tensor::layout::linear::LinearView};
+-
+ type Matrix = FloatTensor<Cuda>;
+
+-#[cube(launch)]
+-#[allow(clippy::indexing_slicing)]
+-fn activation(
+-    input: LinearView<'_, f32>,
+-    operand: LinearView<'_, f32>,
+-    out: &mut [f32],
+-    width: u32,
+-    #[comptime] backward: bool,
+-) {
+-    let i = ABSOLUTE_POS;
+-    if i < out.len() {
+-        let x = input.read_checked(i);
+-        // Match Burn's comparison for NaN and negative zero. A mask
+-        // selects zero even if the inactive gradient is nonfinite.
+-        out[i] = if comptime!(backward) {
+-            if x <= 0.0f32 {
+-                0.0f32
+-            } else {
+-                operand.read_checked(i)
+-            }
+-        } else {
+-            let y = x + operand.read_checked(i % width as usize);
+-            if y <= 0.0f32 { 0.0f32 } else { y }
+-        };
+-    }
+-}
+-
+-fn activate<const BACKWARD: bool>(x: &Matrix, operand: &Matrix) -> Option<Matrix> {
+-    let x = Cuda::eager(x.clone())?;
+-    let b = Cuda::eager(operand.clone())?;
+-    let &[rows, width] = x.meta.shape().as_slice() else {
+-        return None;
+-    };
+-    let n = rows.checked_mul(width)?;
+-    let bytes = n.checked_mul(size_of::<f32>())?;
+-    if n == 0
+-        || bytes > u32::MAX as usize
+-        || x.device != b.device
+-        || (BACKWARD && b.meta.shape() != x.meta.shape())
+-        || [&x, &b].iter().any(|t| {
+-            t.dtype != DType::F32 || t.meta.is_tiled() || t.handle.size() > u64::from(u32::MAX)
+-        })
+-    {
+-        return None;
+-    }
+-    let client = x.client.clone();
+-    let output = CubeTensor::new_contiguous(
+-        client.clone(),
+-        x.device.clone(),
+-        x.shape(),
+-        client.empty(bytes),
+-        DType::F32,
+-    );
+-    let dim = CubeDim::new(&client, n);
+-    activation::launch(
+-        &client,
+-        calculate_cube_count_elemwise(&client, n, dim),
+-        dim,
+-        x.into_linear_view(),
+-        b.into_linear_view(),
+-        output.clone().into_buffer_arg(),
+-        u32::try_from(width).ok()?,
+-        BACKWARD,
+-    );
+-    Some(Cuda::import(output))
+-}
+-
+ pub(super) fn bias_gradient(dy: Matrix) -> Matrix {
+     // The sum of one row is that row. A shared bias can accumulate in
+     // place, so keep expanded, tiled and cross-stream views on Burn's
+@@ -95,10 +25,6 @@ pub(super) fn bias_gradient(dy: Matrix) -> Matrix {
+     Cuda::linear_bias_backward(dy)
+ }
+
+-pub(super) fn gradient(out: Matrix, dy: Matrix) -> Matrix {
+-    activate::<true>(&out, &dy).unwrap_or_else(|| Cuda::relu_backward(out, dy))
+-}
+-
+ pub(super) fn affine<const RELU: bool>(x: Matrix, w: Matrix, bias: Matrix) -> Matrix {
+     #[cfg(feature = "cube-lt")]
+     if let Some(result) = crate::_cube::blas::try_affine(&x, &w, &bias, RELU) {
+@@ -108,7 +34,7 @@ pub(super) fn affine<const RELU: bool>(x: Matrix, w: Matrix, bias: Matrix) -> Ma
+     let product = Cuda::float_matmul(x, w);
+     #[cfg(feature = "cube-blas")]
+     let product = crate::_cube::blas::matmul(x, w);
+-    if RELU && let Some(result) = activate::<false>(&product, &bias) {
++    if RELU && let Some(result) = super::super::rectifier::with_bias(&product, &bias) {
+         return result;
+     }
+     let width = bias.shape().num_elements();
+diff --git a/burn/src/_network/dense/project.rs b/burn/src/_network/dense/project.rs
+index e6c7a44268e4e6d85e5c013414bb4d58ea267f0a..3ec86392562cdbdd75c2a6524e9be125214ce7d3 100644
+--- a/burn/src/_network/dense/project.rs
++++ b/burn/src/_network/dense/project.rs
+@@ -49,7 +49,7 @@ impl Products for burn::backend::Cuda {
+         super::cube::bias_gradient(dy)
+     }
+     fn activation_gradient(out: FloatTensor<Self>, dy: FloatTensor<Self>) -> FloatTensor<Self> {
+-        super::cube::gradient(out, dy)
++        super::super::rectifier::gradient(out, dy)
+     }
+     #[cfg(feature = "cube-blas")]
+     fn input_gradient(w: FloatTensor<Self>, dy: FloatTensor<Self>) -> FloatTensor<Self> {
+diff --git a/burn/src/_network.rs b/burn/src/_network.rs
+index 0bb2c858dffd2ff162ad0105c729f9efa652db64..40a7c6cebbffae9141794ca03390941ef9dfd5a8 100644
+--- a/burn/src/_network.rs
++++ b/burn/src/_network.rs
+@@ -10,6 +10,8 @@ use mcts::rng::Rng;
+ #[cfg(any(feature = "cpu-fast", test))]
+ pub(crate) mod activation;
+ pub(crate) mod dense;
++#[cfg(feature = "cube-linear")]
++pub(crate) mod rectifier;
+
+ // Shared NVRTC prelude for the packed residual trainer and MLP benchmark.
+ #[cfg(any(feature = "cuda-fast", test))]
+diff --git a/burn/src/_residual.rs b/burn/src/_residual.rs
+index 01e7e50a9afd47b5c48bd71e3e4b419bc523f81c..d62bbbbb9fdeb2e2a9963470efbca80a30e21cbf 100644
+--- a/burn/src/_residual.rs
++++ b/burn/src/_residual.rs
+@@ -1,10 +1,14 @@
+ //! Spatial policy and value heads for a fixed grid of features.
+
++#[cfg(feature = "cube-linear")]
++use crate::_network::rectifier::relu;
+ use crate::_network::{check_width, read};
+ use crate::{Device, Error, Network};
+ use burn::module::{Module, Param};
+ use burn::nn::{Linear, PaddingConfig2d, conv::Conv2d};
+-use burn::tensor::{Tensor, TensorData, activation::relu};
++#[cfg(not(feature = "cube-linear"))]
++use burn::tensor::activation::relu;
++use burn::tensor::{Tensor, TensorData};
+ use mcts::rng::Rng;
+
+ // Part of the model definition, including the derivative of each block.

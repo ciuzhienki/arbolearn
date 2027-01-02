@@ -1,0 +1,47 @@
+--- a/gate_control.py
++++ b/gate_control.py
+@@ -14,13 +14,20 @@
+ from control_profiling import host_profile, profiler
+ 
+ 
+-def network(weights, inputs):
++def network(weights, inputs, gate=None):
+     w1, b1, w2, b2 = weights
+-    return jax.nn.relu(inputs @ w1 + b1) @ w2 + b2
+-
+-
+-def loss(weights, x, actions, labels):
+-    scores = network(weights, x)
++    z = inputs @ w1 + b1
++    y = jax.nn.relu(z)
++    if gate is not None:
++        # Keep identical finite forward values. Only the derivative can change.
++        fixed = jax.lax.stop_gradient(y)
++        identity = fixed + (z - jax.lax.stop_gradient(z))
++        y = jnp.where(gate == 0, y, jnp.where(gate < 0, fixed, identity))
++    return y @ w2 + b2
++
++
++def loss(weights, x, actions, labels, gate=None):
++    scores = network(weights, x, gate)
+     chosen = jnp.take_along_axis(scores, actions[:, None], axis=1)[:, 0]
+     error = labels - chosen
+     return jnp.where(jnp.abs(error) > 1.0, jnp.abs(error) - 0.5, 0.5 * error**2).mean()
+@@ -112,7 +119,7 @@
+     can_refresh = sync <= spec["steps"]
+     update = adam(spec["rate"], checked=checked, powi=powi, controls=controls)
+ 
+-    def step(state, batch, *, refresh=None):
++    def step(state, batch, *, refresh=None, gate=None):
+         params, target, first, second, n = state
+         batch, schedule = batch if powi else (batch, None)
+         x, actions, *fields = batch
+@@ -120,7 +127,7 @@
+             (labels,) = fields
+         else:
+             labels = bootstrap(method, params, target, *fields)
+-        value, grads = jax.value_and_grad(loss)(params, x, actions, labels)
++        value, grads = jax.value_and_grad(loss)(params, x, actions, labels, gate)
+         state, value = update((params, first, second, n), value, grads, schedule)
+         params, first, second, n = state
+         if controls or (refresh is None and can_refresh):

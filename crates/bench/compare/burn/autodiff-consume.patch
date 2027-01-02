@@ -1,0 +1,204 @@
+diff --git a/src/checkpoint/builder.rs b/src/checkpoint/builder.rs
+--- a/src/checkpoint/builder.rs
++++ b/src/checkpoint/builder.rs
+@@ -197,54 +197,37 @@
+     }
+
+     fn insert_checkpoints(
+-        mut self,
++        self,
+         backward_states_map: &mut HashMap<NodeId, State>,
+         retro_forward_map: &mut HashMap<NodeId, Arc<dyn RetroForward>>,
+-        n_required_map: HashMap<NodeId, usize>,
++        mut n_required_map: HashMap<NodeId, usize>,
+     ) {
+-        // We do not loop over checkpointing actions anymore because they can contain
+-        // duplicates or miss some that are in backup. We loop over the n_required_map
+-        // from which we use the ids to find them again in the checkpointing actions
+-        for (node_id, n_required) in n_required_map {
+-            // We find the checkpointing action for node_id. It's likely in checkpointing_actions
+-            // so we check there first, otherwise it will be in backup.
+-            // Technically it can be there several times but can never be of both types, so we can assume the first we find is fine
+-
+-            let action = match self
+-                .explicit_actions
+-                .iter()
+-                .position(|action| action.id() == node_id)
+-            {
+-                Some(pos) => self.explicit_actions.remove(pos),
+-                None => {
+-                    let pos = self
+-                        .backup_actions
+-                        .iter()
+-                        .position(|action| action.id() == node_id);
+-                    self.backup_actions.remove(pos.unwrap_or_else(|| {
+-                        panic!("Node {:?} is needed but never checkpointed", node_id)
+-                    }))
++        // A required node can occur several times in either list. Claim its
++        // count once, preferring the first explicit action over any backup.
++        // This avoids searching and shifting a vector for every node.
++        for action in self.explicit_actions.into_iter().chain(self.backup_actions) {
++            if n_required_map.is_empty() {
++                return;
++            }
++            let node_id = action.id();
++            let Some(n_required) = n_required_map.remove(&node_id) else {
++                continue;
++            };
++            let state = match action {
++                CheckpointingAction::Computed { state_content, .. } => State::Computed {
++                    state_content,
++                    n_required,
++                },
++                CheckpointingAction::Recompute { retro_forward, .. } => {
++                    retro_forward_map.insert(node_id, retro_forward);
++                    State::Recompute { n_required }
+                 }
+             };
+-
+-            match action {
+-                CheckpointingAction::Computed {
+-                    node_id: _,
+-                    state_content,
+-                } => {
+-                    self.checkpoint_compute(backward_states_map, node_id, state_content, n_required)
+-                }
+-                CheckpointingAction::Recompute {
+-                    node_id: _,
+-                    retro_forward,
+-                } => self.checkpoint_lazy(
+-                    backward_states_map,
+-                    retro_forward_map,
+-                    node_id,
+-                    retro_forward,
+-                    n_required,
+-                ),
+-            };
++            backward_states_map.insert(node_id, state);
++        }
++
++        if let Some(node_id) = n_required_map.keys().next() {
++            panic!("Node {node_id:?} is needed but never checkpointed");
+         }
+     }
+
+@@ -275,32 +258,92 @@
+             }
+         }
+     }
+-
+-    fn checkpoint_compute(
+-        &self,
+-        backward_states_map: &mut HashMap<NodeId, State>,
+-        node_id: NodeId,
+-        state_content: Box<dyn Any + Send>,
+-        n_required: usize,
+-    ) {
+-        backward_states_map.insert(
++}
++
++#[cfg(test)]
++mod consume_tests {
++    use super::*;
++    use alloc::vec;
++
++    fn saved(node_id: NodeId, value: u32) -> CheckpointingAction {
++        CheckpointingAction::Computed {
+             node_id,
+-            State::Computed {
+-                state_content,
+-                n_required,
+-            },
++            state_content: Box::new(value),
++        }
++    }
++
++    #[derive(Debug)]
++    struct Increment(NodeId);
++
++    impl RetroForward for Increment {
++        fn forward(&self, states: &mut BackwardStates, output: NodeId) {
++            let input = states.get_state::<u32>(&self.0);
++            states.save(output, input + 1);
++        }
++    }
++
++    fn increment(node_id: NodeId, input: NodeId) -> CheckpointingAction {
++        CheckpointingAction::Recompute {
++            node_id,
++            retro_forward: Arc::new(Increment(input)),
++        }
++    }
++
++    #[test]
++    fn first_explicit_value_serves_all_requests_before_backups() {
++        let a = NodeId::new();
++        let b = NodeId::new();
++        let builder = CheckpointerBuilder::new(
++            vec![saved(a, 11), saved(b, 23), saved(a, 12)],
++            vec![saved(a, 99), saved(b, 88)],
+         );
+-    }
+-
+-    fn checkpoint_lazy(
+-        &self,
+-        backward_states_map: &mut HashMap<NodeId, State>,
+-        retro_forward_map: &mut HashMap<NodeId, Arc<dyn RetroForward>>,
+-        node_id: NodeId,
+-        retro_forward: Arc<dyn RetroForward>,
+-        n_required: usize,
+-    ) {
+-        retro_forward_map.insert(node_id, retro_forward);
+-        backward_states_map.insert(node_id, State::Recompute { n_required });
+-    }
+-}
++        let mut cp = builder.build(NodeTree::new(HashMap::new()));
++        assert_eq!(cp.retrieve_node_output::<u32>(a), 11);
++        assert_eq!(cp.retrieve_node_output::<u32>(b), 23);
++        assert_eq!(cp.retrieve_node_output::<u32>(a), 11);
++        assert!(cp.is_empty());
++    }
++
++    #[test]
++    fn indirect_recomputation_uses_the_first_backup_once_and_releases_unused_values() {
++        let [base, middle, result] = core::array::from_fn(|_| NodeId::new());
++        let unused = Arc::new(());
++        let builder = CheckpointerBuilder::new(
++            vec![increment(result, middle), increment(result, middle)],
++            vec![
++                CheckpointingAction::Computed {
++                    node_id: NodeId::new(),
++                    state_content: Box::new(unused.clone()),
++                },
++                saved(base, 40),
++                saved(base, 7),
++                increment(middle, base),
++            ],
++        );
++        let mut tree = HashMap::new();
++        tree.insert(result, vec![middle]);
++        tree.insert(middle, vec![base]);
++        let mut cp = builder.build(NodeTree::new(tree));
++        assert_eq!(Arc::strong_count(&unused), 1);
++        assert_eq!(cp.retrieve_node_output::<u32>(result), 42);
++        assert_eq!(cp.retrieve_node_output::<u32>(result), 42);
++        assert!(cp.is_empty());
++    }
++
++    #[test]
++    fn backups_alone_do_not_retain_values() {
++        let builder = CheckpointerBuilder::new(vec![], vec![saved(NodeId::new(), 1)]);
++        assert!(builder.build(NodeTree::new(HashMap::new())).is_empty());
++    }
++
++    #[test]
++    #[should_panic(expected = "is needed but never checkpointed")]
++    fn missing_indirect_dependency_fails_while_building() {
++        let input = NodeId::new();
++        let output = NodeId::new();
++        let builder = CheckpointerBuilder::new(vec![increment(output, input)], vec![]);
++        let mut tree = HashMap::new();
++        tree.insert(output, vec![input]);
++        builder.build(NodeTree::new(tree));
++    }
++}

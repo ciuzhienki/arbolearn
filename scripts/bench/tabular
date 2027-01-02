@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Repeat the grouped fits. The optional independent refit needs NumPy and SciPy.
+#
+# usage: bench/tabular [--audit] --fetch|UCI_DIRECTORY
+set -euo pipefail
+audit=0
+if [[ ${1-} == --audit ]]; then
+  audit=1
+  shift
+fi
+if (($# != 1)) || [[ $1 != --fetch && ! -d $1 ]]; then
+  echo "usage: $0 [--audit] --fetch|UCI_DIRECTORY" >&2
+  exit 2
+fi
+input=$1
+if [[ $input != --fetch ]]; then
+  input=$(cd -P -- "$input" && pwd)
+fi
+cd -P "$(dirname "$0")/../.."
+mkdir -p archives/lab
+work=$(mktemp -d "$PWD/archives/lab/tabular.XXXXXXXX")
+echo "Retaining the fresh scores and folds in $work"
+d=crates/bench/compare/representation/tabular
+# The protocol's relative links moved with the benchmark. Accept only the
+# exact migration pair. The result digest comes from the external record.
+python3 -BS - "$d" "$work" <<'PY'
+from pathlib import Path
+import sys
+from scripts.measurement.catalog import MANIFEST, datasets, regular
+from scripts.measurement.relocation import measured, revisions
+
+study, work = map(Path, sys.argv[1:])
+path = study / "protocol.md"
+want, name = regular(study / "protocol.sha256").read_text().split()
+mapping = revisions(lambda path: regular(path).read_bytes())
+if name != path.name or measured(path.relative_to("crates"), regular(path).read_bytes(), mapping) != want:
+    raise ValueError("changed tabular protocol")
+group = datasets(regular(MANIFEST).read_bytes())["representation-tabular"]
+expected = str(study.relative_to("crates") / "results.csv")
+result, = (entry for entry in group["files"] if entry["path"] == expected)
+(work / "results.sha256").write_text(result["sha256"] + "  results.csv\n")
+PY
+if [[ $input == --fetch ]]; then
+  input="$work/uci"
+  bash "$d/fetch.sh" "$input"
+fi
+# Verify all three original inputs on a repeat with an existing directory too.
+awk '$1 == "fetch_input" {print $4 "  " $3}' "$d/fetch.sh" >"$work/inputs.sha256"
+(cd "$input" && sha256sum --check --strict "$work/inputs.sha256")
+flags=(--locked --offline -p arbolearn --no-default-features --features learning --example tabular)
+cargo test "${flags[@]}"
+cargo run --quiet "${flags[@]}" -- "$input" >"$work/results.csv"
+cargo run --quiet "${flags[@]}" -- "$input" --folds >"$work/folds.csv"
+if ((audit)); then
+  OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+    python3 -B "$d/audit.py" "$input" "$work/folds.csv" "$work/results.csv" --details
+fi
+(cd "$work" && sha256sum --check --strict results.sha256)

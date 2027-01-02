@@ -1,0 +1,314 @@
+--- a/src/rl/mdp/_lookahead.rs
++++ b/src/rl/mdp/_lookahead.rs
+@@ -5,6 +5,7 @@
+ use crate::root::{BranchRule, Rule};
+ 
+ mod _components;
++mod _fixed;
+ mod _plan;
+ mod _priority;
+ mod _rivals;
+@@ -271,10 +272,32 @@
+         limit: usize,
+         rule: R,
+     ) -> Result<Iteration<R>, Error> {
+-        Sweep::new(self, rule)?.solve::<false>(gamma, tolerance, limit)
++        let mut sweep = Sweep::new(self, rule)?;
++        let (values, sweeps, residual) =
++            self.synchronous(gamma, tolerance, limit, |_, values, next| {
++                sweep.apply(values, gamma, next)
++            })?;
++        Ok(Iteration {
++            policy: self.policy(gamma, sweep.readout, values),
++            sweeps,
++            residual,
++        })
+     }
+ 
+     /// Synchronous maximizing updates from zero. Ties use the lower index. Check [`Solution::residual`] for convergence, particularly at a discount of one.
++    ///
++    /// After ten ordinary sweeps this can prove that a winner remains strictly best at every
++    /// later check. Recompute its score and skip its challengers. The final residual check
++    /// and all updates match [`Self::dense_value_iteration`].
++    ///
++    /// Try this only with a discount strictly between zero and one, at least four action slots,
++    /// more stochastic actions than states, room for another update and a last residual times
++    /// the discount above tolerance. A failed proof or low coverage leaves full scans available.
++    ///
++    /// Optional storage costs three indices and three `f64` values per state, at most one eighth
++    /// of the transition table payload. If it cannot be reserved the solve continues with full
++    /// scans. Use [`Self::dense_value_iteration`] to avoid this allocation or
++    /// [`Self::screened_value_iteration`] for a bound that can also apply at unit discount.
+     ///
+     /// # Errors
+     ///
+@@ -285,43 +308,148 @@
+         tolerance: f64,
+         limit: usize,
+     ) -> Result<Solution, Error> {
+-        self.maximize::<false>(gamma, tolerance, limit)
+-    }
+-
+-    /// Compute the same solution as [`Self::value_iteration`], skipping actions whose scores provably cannot win this check.
+-    ///
+-    /// Useful for many updates with wide action sets and persistent gaps. Each check recomputes the leaders. Close contests can require a full scan. The first nine checks always use full scans, and narrow models stay on that path.
+-    ///
+-    /// Screening requests four extra indices and two `f64` values per state. If reservation fails, the solver continues with full scans. Use [`Self::value_iteration`] for short runs or to avoid this allocation.
++        self.maximize(gamma, tolerance, limit, Scans::Automatic)
++    }
++
++    /// Compute [`Self::value_iteration`] with a full scan of every legal action on every check.
+     ///
+     /// # Errors
+     ///
+-    /// Same checks as [`Self::value_iteration`], including non-finite scores of losing actions.
+-    pub fn screened_value_iteration(
++    /// Same checks as [`Self::value_iteration`].
++    pub fn dense_value_iteration(
+         &self,
+         gamma: f64,
+         tolerance: f64,
+         limit: usize,
+     ) -> Result<Solution, Error> {
+-        self.maximize::<true>(gamma, tolerance, limit)
+-    }
+-
+-    fn maximize<const SCREEN: bool>(
++        self.maximize(gamma, tolerance, limit, Scans::Dense)
++    }
++
++    /// Compute the same solution as [`Self::value_iteration`], skipping actions whose scores provably cannot win this check.
++    ///
++    /// Useful for many updates with wide action sets and persistent gaps. Each check recomputes the leaders. Close contests can require a full scan. The first nine checks always use full scans, and narrow models stay on that path.
++    ///
++    /// Screening requests four extra indices and two `f64` values per state. If reservation fails, the solver continues with full scans. Use [`Self::dense_value_iteration`] to avoid this allocation.
++    ///
++    /// # Errors
++    ///
++    /// Same checks as [`Self::value_iteration`], including non-finite scores of losing actions.
++    pub fn screened_value_iteration(
+         &self,
+         gamma: f64,
+         tolerance: f64,
+         limit: usize,
+     ) -> Result<Solution, Error> {
+-        let mut sweep = Sweep::new(self, Rule::Argmax)?;
+-        sweep.choices.resize(self.states(), None);
+-        let result = sweep.solve::<SCREEN>(gamma, tolerance, limit)?;
++        self.maximize(gamma, tolerance, limit, Scans::Screened)
++    }
++
++    fn maximize(
++        &self,
++        gamma: f64,
++        tolerance: f64,
++        limit: usize,
++        scans: Scans,
++    ) -> Result<Solution, Error> {
++        let mut actions = vec![None; self.states()];
++        let mut rivals = None;
++        let mut fixed: Option<_fixed::Fixed> = None;
++        let (values, sweeps, residual) =
++            self.synchronous(gamma, tolerance, limit, |sweeps, values, next| {
++                // The one-step bound starts on the tenth check. A failing check can end early.
++                if scans == Scans::Screened && sweeps == 9 && limit > 9 && gamma > 0. {
++                    rivals = _rivals::Rivals::new(self, values);
++                }
++                if let Some(cache) = &mut rivals {
++                    return cache.apply(self, &mut actions, values, gamma, next);
++                }
++                if let Some(proof) = &mut fixed
++                    && (proof.active || sweeps == proof.check)
++                {
++                    return proof.apply(
++                        self,
++                        &mut actions,
++                        values,
++                        gamma,
++                        next,
++                        sweeps == proof.check,
++                    );
++                }
++
++                let residual = self.full_scan(&mut actions, values, gamma, next)?;
++                // The discounted residual is a cost hint only. It never decides convergence.
++                if scans == Scans::Automatic
++                    && sweeps == _fixed::FIRST - 1
++                    && limit > _fixed::FIRST
++                    && gamma * residual > tolerance
++                {
++                    fixed = _fixed::Fixed::new(self, next, gamma);
++                }
++                Ok(residual)
++            })?;
+         Ok(Solution {
+-            values: result.policy.source.values,
+-            actions: sweep.choices,
+-            sweeps: result.sweeps,
+-            residual: result.residual,
++            values,
++            actions,
++            sweeps,
++            residual,
+         })
+     }
++
++    // Argmax has no parameters or prior to validate. Stream the immutable legal slots once.
++    fn full_scan(
++        &self,
++        actions: &mut [Option<usize>],
++        values: &[f64],
++        gamma: f64,
++        next: &mut [f64],
++    ) -> Result<f64, Error> {
++        let mut residual = 0_f64;
++        for ((row, choice), (q, old)) in self
++            .rows
++            .iter()
++            .zip(actions)
++            .zip(next.iter_mut().zip(values))
++        {
++            *q = if let Some((action, score)) =
++                crate::root::try_first_max(row.expand(None, gamma, values))?
++            {
++                *choice = Some(action);
++                score
++            } else {
++                0.
++            };
++            residual = residual.max((*q - old).abs());
++        }
++        Ok(residual)
++    }
++
++    // Both general rules and greedy scans return the input to the final check.
++    fn synchronous(
++        &self,
++        gamma: f64,
++        tolerance: f64,
++        limit: usize,
++        mut apply: impl FnMut(usize, &[f64], &mut [f64]) -> Result<f64, Error>,
++    ) -> Result<(Vec<f64>, usize, f64), Error> {
++        Sweep::<Rule>::validate(gamma, tolerance, limit)?;
++        let mut values = vec![0.; self.states()];
++        let mut next = values.clone();
++        let mut sweeps = 0;
++        loop {
++            let residual = apply(sweeps, &values, &mut next)?;
++            if sweeps == limit || residual <= tolerance {
++                return Ok((values, sweeps, residual));
++            }
++            std::mem::swap(&mut values, &mut next);
++            sweeps += 1;
++        }
++    }
++}
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum Scans {
++    Dense,
++    Automatic,
++    Screened,
+ }
+ 
+ // Keep the maximizing path streaming. Other rules reuse a single row of storage at every depth.
+@@ -331,7 +459,6 @@
+     rule: BranchRule,
+     priors: Vec<f64>,
+     offsets: Vec<usize>,
+-    choices: Vec<Option<usize>>,
+     scores: Vec<f64>,
+     weights: Vec<f64>,
+ }
+@@ -376,7 +503,6 @@
+             rule,
+             priors,
+             offsets,
+-            choices: Vec::new(),
+             scores: Vec::new(),
+             weights: Vec::new(),
+         })
+@@ -428,10 +554,7 @@
+         let branches = row.expand(None, gamma, values);
+         // Scalar maxima have the same value under either tie rule. Only `value_iteration` requests a winning action.
+         if matches!(self.rule, BranchRule::Weighted(rule) if rule.is_greedy()) {
+-            let (a, q) = crate::root::try_first_max(branches)?.ok_or(Error::Shape)?;
+-            if let Some(choice) = self.choices.get_mut(state) {
+-                *choice = Some(a);
+-            }
++            let (_, q) = crate::root::try_first_max(branches)?.ok_or(Error::Shape)?;
+             Ok(q)
+         } else {
+             self.scores.clear();
+@@ -476,38 +599,4 @@
+         }
+         Ok(())
+     }
+-
+-    fn solve<const SCREEN: bool>(
+-        &mut self,
+-        gamma: f64,
+-        tolerance: f64,
+-        limit: usize,
+-    ) -> Result<Iteration<R>, Error> {
+-        Self::validate(gamma, tolerance, limit)?;
+-        let mut values = vec![0.; self.model.states()];
+-        let mut next = values.clone();
+-        let mut sweeps = 0;
+-        // Delay the optional inspection until the tenth check so it adds at most one outcome read per ten dense visits. Allow at least one more check to benefit from it.
+-        const WARMUP: usize = 9;
+-        let mut rivals = None;
+-        loop {
+-            if SCREEN && sweeps == WARMUP && limit > WARMUP && gamma > 0. {
+-                rivals = _rivals::Rivals::new(self.model, &values);
+-            }
+-            let residual = if let Some(cache) = &mut rivals {
+-                cache.apply(self.model, &mut self.choices, &values, gamma, &mut next)?
+-            } else {
+-                self.apply(&values, gamma, &mut next)?
+-            };
+-            if sweeps == limit || residual <= tolerance {
+-                return Ok(Iteration {
+-                    policy: self.model.policy(gamma, self.readout.clone(), values),
+-                    sweeps,
+-                    residual,
+-                });
+-            }
+-            std::mem::swap(&mut values, &mut next);
+-            sweeps += 1;
+-        }
+-    }
+-}
++}
+--- a/src/rl/mdp/_lookahead/_rivals/_tests.rs
++++ b/src/rl/mdp/_lookahead/_rivals/_tests.rs
+@@ -11,7 +11,7 @@
+ }
+ 
+ fn check(model: &Mdp, limit: usize) -> Solution {
+-    let dense = model.value_iteration(1., 0., limit).unwrap();
++    let dense = model.dense_value_iteration(1., 0., limit).unwrap();
+     let result = model.screened_value_iteration(1., 0., limit).unwrap();
+     assert_eq!(result.actions, dense.actions);
+     assert_eq!(result.sweeps, dense.sweeps);
+--- a/src/root.rs
++++ b/src/root.rs
+@@ -86,6 +86,7 @@
+ pub(crate) use self::{
+     _binary::{average::conditional_mean as exact_conditional_mean, dot as exact_dot},
+     _joint::{exact_reward, joint_value},
++    _winner::rank::scan as try_first_with_losers,
+ };
+ #[cfg(feature = "learning")]
+ pub(crate) use self::{
+--- a/src/root/_winner/rank.rs
++++ b/src/root/_winner/rank.rs
+@@ -28,7 +28,7 @@
+ }
+ 
+ // Each branch is read once. A later winner displaces the previous leader into the same summary as any other loser.
+-fn scan<A, V: PartialOrd, E>(
++pub(crate) fn scan<A, V: PartialOrd, E>(
+     mut scores: impl Iterator<Item = Result<(A, V), E>>,
+     mut lose: impl FnMut(&V),
+ ) -> Result<Option<(A, V)>, E> {

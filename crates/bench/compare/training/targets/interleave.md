@@ -1,0 +1,7 @@
+# Check for clock variation between processes
+
+The corrected implementation matched every stored outcome in the first 22 pairs on HW4. The primary point ratio was 0.980. An unchanged returns fit ranged from 0.996 to 1.548. The sensor recorded changes in graphics clocks within one process. Inspect the graph size in separate instrumented builds. Preserve the independent-process validation and its decision rule.
+
+For diagnosis use the same development grid on HW4. Start one baseline and one corrected worker per input, in the original order. Both models and graphs remain live. Run one then three training repetitions for each process followed by blocks of four in alternating order until both have accumulated 80 ms. Record twelve consecutive paired blocks of seven fits with reversed order after every pair. Compare the median of paired block median ratios and the pooled 95th percentile per process. Keep every fit. Compare all warm outputs and state after the blocks, check the unchanged controls and replay inputs, and inspect measured clocks. No claims on cold time or memory under this two-process arrangement.
+
+Treat a median primary ratio below 0.95 with a reduction in recorded work and no changes to the outcomes as support for the mechanism. Keep these results separate from the validation and independent panels. Stop on load or a failed process. Allow one corrected run in case of a defect in the harness.

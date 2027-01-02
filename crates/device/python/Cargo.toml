@@ -1,0 +1,44 @@
+[package]
+name = "arbolearn-native"
+version = "0.1.0"
+edition = "2024"
+description = "Optional Python interface to Rust search and trajectory returns"
+publish = false
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[features]
+default = ["pool", "vector-tanh"]
+vector-tanh = ["arbolearn-device/vector-tanh"]
+fused-projections = ["arbolearn-device/fused-projections"]
+pool = ["arbolearn-device/pool"]
+cuda = ["arbolearn-device/cuda"]
+
+[dependencies]
+bytemuck = "1"
+bytes = "1"
+arbolearn-device = { path = "..", default-features = false }
+arbolearn = { path = "../../.." }
+pyo3 = { version = "0.29", features = ["abi3-py312"] }
+
+[lints]
+workspace = true
+
+[workspace]
+
+[workspace.lints.clippy]
+expect_used = "deny"
+indexing_slicing = "deny"
+let_underscore_must_use = "deny"
+panic = "deny"
+string_slice = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+unwrap_used = "deny"
+
+# Match the CUDA build profile in the upstream device crate.
+[profile.dev.package.buildid]
+overflow-checks = false

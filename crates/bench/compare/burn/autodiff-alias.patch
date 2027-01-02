@@ -1,0 +1,124 @@
+diff --git a/src/runtime/graph.rs b/src/runtime/graph.rs
+--- a/src/runtime/graph.rs
++++ b/src/runtime/graph.rs
+@@ -110,7 +110,14 @@
+
+     fn backward<B: Backend>(&self, root: AutodiffTensor<B>, mode: BackwardMode) -> Gradients {
+         let node_id = root.node.id;
+-        let graph = GraphMutexClient::graph(root.node.id, &[]);
++        // A failed backward must not recreate a consumed graph or replace
++        // its aliases. Only registration can create a graph.
++        let graph = STATE
++            .lock()
++            .as_ref()
++            .and_then(|state| state.graphs.get(&node_id))
++            .cloned();
++        let graph = graph.unwrap_or_else(|| AutodiffServer::consumed(node_id));
+
+         let grads = {
+             let mut state = graph.state.lock();
+@@ -217,7 +224,7 @@
+         if parents.is_empty() {
+             let graph = match self.graphs.get(&node) {
+                 Some(val) => val.clone(),
+-                None => self.new_graph(node),
++                None => self.register_origin(node),
+             };
+             return GraphAnalysis::NoCollision(graph);
+         };
+@@ -239,7 +246,7 @@
+         if graphs.is_empty() {
+             return match self.graphs.get(&node) {
+                 Some(old) => GraphAnalysis::NoCollision(old.clone()),
+-                None => GraphAnalysis::NoCollision(self.new_graph(node)),
++                None => GraphAnalysis::NoCollision(self.register_origin(node)),
+             };
+         }
+
+@@ -266,7 +273,8 @@
+             self.merge_two(&mut state, &main, graph);
+         }
+
+-        self.graphs.insert(main.origin, main.clone());
++        // Only the new node needs a mapping. Do not recreate a consumed
++        // origin when the graph's surviving branch joins another graph.
+         self.graphs.insert(node, main.clone());
+
+         core::mem::drop(state);
+@@ -291,8 +299,13 @@
+         core::mem::swap(&mut state_old, &mut locked);
+         main_state.server.extend(state_old.server);
+
+-        // Re-map merged origin to the main graph
+-        self.graphs.insert(merged.origin, main.clone());
++        // The old origin becomes an alias. Track it just like its children
++        // so a later merge redirects it too. A backward pass may already
++        // have removed the origin while a separate branch remains live.
++        if let Some(entry) = self.graphs.get_mut(&merged.origin) {
++            *entry = main.clone();
++            self.register_key(main.origin, merged.origin);
++        }
+
+         // Move all keys (node IDs) from the merged graph to the main graph
+         if let Some(locator_keys) = self.keys.remove(&merged.origin) {
+@@ -308,14 +321,17 @@
+         }
+     }
+
+-    /// Creates a new graph for a given node.
+-    fn new_graph(&mut self, origin: NodeId) -> Arc<Graph> {
+-        let graph = Arc::new(Graph {
+-            origin,
+-            state: Mutex::new(GraphState::default()),
+-        });
++    /// An input may be tracked again after its original step was consumed.
++    /// Any surviving alias still points to the graph with this origin.
++    fn register_origin(&mut self, origin: NodeId) -> Arc<Graph> {
++        let graph = match self.keys.entry(origin).or_default().iter().next() {
++            Some(id) => self.graphs[id].clone(),
++            None => Arc::new(Graph {
++                origin,
++                state: Mutex::new(GraphState::default()),
++            }),
++        };
+         self.graphs.insert(origin, graph.clone());
+-        self.keys.insert(origin, HashSet::new());
+         graph
+     }
+
+diff --git a/src/runtime/server.rs b/src/runtime/server.rs
+--- a/src/runtime/server.rs
++++ b/src/runtime/server.rs
+@@ -59,6 +59,16 @@
+         self.actions_builder.insert(node_id, actions);
+     }
+
++    #[cold]
++    pub(super) fn consumed(missing: NodeId) -> ! {
++        panic!(
++            "Cannot run backward: graph tape has already been consumed at {missing}. \
++             Burn does not support retain_graph. Combine losses before backward or \
++             recompute the forward pass. Use detach() only to intentionally sever \
++             gradients through the previous computation."
++        );
++    }
++
+     pub fn backward<NC: NodeCleaner, B: Backend>(
+         &mut self,
+         root_node: NodeRef,
+@@ -70,14 +80,7 @@
+         // ancestry before removing even the root so fresh branches survive the rejection.
+         let nodes = GraphTraversal
+             .collect_steps(node_id, &self.steps)
+-            .unwrap_or_else(|missing| {
+-                panic!(
+-                    "Cannot run backward: graph tape has already been consumed at {missing}. \
+-                     Burn does not support retain_graph. Combine losses before backward or \
+-                     recompute the forward pass. Use detach() only to intentionally sever \
+-                     gradients through the previous computation."
+-                );
+-            });
++            .unwrap_or_else(|missing| Self::consumed(missing));
+
+         let tape_result = self.build_tape(
+             &nodes,
